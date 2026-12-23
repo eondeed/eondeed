@@ -1,0 +1,61 @@
+package rpc
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"sync/atomic"
+	"time"
+)
+
+// Client 是 JSON-RPC 客户端。
+type Client struct {
+	url  string
+	http *http.Client
+	id   atomic.Uint64
+}
+
+// NewClient 创建指向 url 的客户端。
+func NewClient(url string) *Client {
+	return &Client{url: url, http: &http.Client{Timeout: 15 * time.Second}}
+}
+
+// Call 调用一个方法并把结果解到 result。节点返回的错误以 *Error 形式返回。
+func (c *Client) Call(method string, params, result any) error {
+	reqBody := map[string]any{"jsonrpc": "2.0", "id": c.id.Add(1), "method": method}
+	if params != nil {
+		reqBody["params"] = params
+	}
+	data, err := json.Marshal(reqBody)
+	if err != nil {
+		return err
+	}
+	resp, err := c.http.Post(c.url, "application/json", bytes.NewReader(data))
+	if err != nil {
+		return fmt.Errorf("无法连接节点 %s: %w", c.url, err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
+	if err != nil {
+		return err
+	}
+	var env struct {
+		Result json.RawMessage `json:"result"`
+		Error  *Error          `json:"error"`
+	}
+	if err := json.Unmarshal(body, &env); err != nil {
+		return fmt.Errorf("节点返回了无法解析的响应（HTTP %d）", resp.StatusCode)
+	}
+	if env.Error != nil {
+		return env.Error
+	}
+	if result == nil {
+		return nil
+	}
+	if err := json.Unmarshal(env.Result, result); err != nil {
+		return fmt.Errorf("结果无法解析: %w", err)
+	}
+	return nil
+}

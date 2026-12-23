@@ -1,0 +1,198 @@
+package types
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math/bits"
+	"os"
+	"sort"
+
+	"eondeed/internal/codec"
+	"eondeed/internal/crypto"
+)
+
+// UnitsPerRWC 是 1 RWC 对应的最小单位数。
+const UnitsPerRWC = 1_000_000
+
+// Params 是写进创世配置、随实验版本冻结的协议参数。
+type Params struct {
+	_ struct{} `cbor:",toarray"`
+	// BaseFee 是每笔交易手续费的固定部分。最低手续费为 BaseFee 加交易字节数。
+	BaseFee uint64 `json:"base_fee"`
+	// RegisterFee 是 REGISTER 在最低手续费之上额外收取的登记费。
+	RegisterFee uint64 `json:"register_fee"`
+	// BlockReward 是每块新增并记给提议者的数量。
+	BlockReward uint64 `json:"block_reward"`
+	// MaxBlockBytes 是一个区块内交易字节数之和的上限。区块不限制笔数。
+	MaxBlockBytes uint64 `json:"max_block_bytes"`
+	// MaxTxBytes 是单笔交易的字节上限。
+	MaxTxBytes uint64 `json:"max_tx_bytes"`
+	// BlockIntervalMs 是目标出块间隔。
+	BlockIntervalMs uint64 `json:"block_interval_ms"`
+	// DualSigMinDays 是触发双签的最小存证天数。0 表示任何仓单都不要求双签
+	// （实验 A 组），1 表示所有仓单都要求双签（B 组），3650 是分级策略（C 组）。
+	DualSigMinDays uint64 `json:"dual_sig_min_days"`
+}
+
+// DefaultParams 返回实验默认参数。
+func DefaultParams() Params {
+	return Params{
+		BaseFee:         1_000,
+		RegisterFee:     10_000,
+		BlockReward:     1 * UnitsPerRWC,
+		MaxBlockBytes:   2 << 20,
+		MaxTxBytes:      16 << 10,
+		BlockIntervalMs: 2_000,
+		DualSigMinDays:  3_650,
+	}
+}
+
+// Validate 检查参数是否自洽。
+func (p *Params) Validate() error {
+	if p.MaxTxBytes < 14<<10 {
+		// 双签的 REGISTER 约 12.9 KB，上限太小会让账户无法登记。
+		return errors.New("max_tx_bytes 不能小于 14336")
+	}
+	if p.MaxBlockBytes < p.MaxTxBytes {
+		return errors.New("max_block_bytes 不能小于 max_tx_bytes")
+	}
+	if p.BlockIntervalMs == 0 {
+		return errors.New("block_interval_ms 必须为正")
+	}
+	return nil
+}
+
+// Validator 是一个验证者：收取奖励的操作账户、共识公钥（ML-DSA-65）和投票权。
+type Validator struct {
+	_            struct{}       `cbor:",toarray"`
+	Operator     Address        `json:"operator"`
+	ConsensusPub codec.HexBytes `json:"consensus_pubkey"`
+	Power        uint64         `json:"power"`
+}
+
+// ValidatorSetHash 返回验证者集合的哈希。集合先按操作账户地址排序，
+// 所以哈希与列表顺序无关。
+func ValidatorSetHash(vals []Validator) codec.Hash {
+	sorted := append([]Validator(nil), vals...)
+	sort.Slice(sorted, func(i, j int) bool {
+		return bytes.Compare(sorted[i].Operator[:], sorted[j].Operator[:]) < 0
+	})
+	return codec.Sum(codec.TagValSet, codec.MustMarshal(sorted))
+}
+
+// GenesisAccount 是创世分配的一个账户。Keys 可省略，省略时账户只有余额，
+// 之后需要自己发 REGISTER。
+type GenesisAccount struct {
+	_       struct{}     `cbor:",toarray"`
+	Address Address      `json:"address"`
+	Balance uint64       `json:"balance"`
+	Keys    *AccountKeys `json:"keys,omitempty"`
+}
+
+// Genesis 是创世配置。文件用 JSON 保存便于阅读，哈希按规范编码计算。
+type Genesis struct {
+	_          struct{}         `cbor:",toarray"`
+	ChainID    string           `json:"chain_id"`
+	TimeMs     int64            `json:"genesis_time_ms"`
+	Params     Params           `json:"params"`
+	Alloc      []GenesisAccount `json:"alloc"`
+	Validators []Validator      `json:"validators"`
+}
+
+// Hash 返回创世哈希，第 1 块的 PrevHash 指向它。
+func (g *Genesis) Hash() codec.Hash {
+	return codec.Sum(codec.TagGenesis, codec.MustMarshal(g))
+}
+
+// Validate 检查创世配置。
+func (g *Genesis) Validate() error {
+	if len(g.ChainID) == 0 || len(g.ChainID) > MaxChainIDLen {
+		return errors.New("chain_id 长度必须在 1 到 32 字节之间")
+	}
+	for _, c := range []byte(g.ChainID) {
+		if c < 0x21 || c > 0x7e {
+			return errors.New("chain_id 只能包含可见 ASCII 字符")
+		}
+	}
+	if err := g.Params.Validate(); err != nil {
+		return err
+	}
+	if len(g.Validators) == 0 {
+		return errors.New("至少需要一个验证者")
+	}
+	seenOp := map[Address]bool{}
+	seenKey := map[string]bool{}
+	var totalPower uint64
+	for i, v := range g.Validators {
+		if v.Power == 0 {
+			return fmt.Errorf("验证者 %d 的投票权为 0", i)
+		}
+		if seenOp[v.Operator] {
+			return fmt.Errorf("验证者 %d 的操作账户重复", i)
+		}
+		seenOp[v.Operator] = true
+		if err := crypto.ValidatePublicKey(crypto.AlgMLDSA65, v.ConsensusPub); err != nil {
+			return fmt.Errorf("验证者 %d: %w", i, err)
+		}
+		if seenKey[string(v.ConsensusPub)] {
+			return fmt.Errorf("验证者 %d 的共识公钥重复", i)
+		}
+		seenKey[string(v.ConsensusPub)] = true
+		var carry uint64
+		totalPower, carry = bits.Add64(totalPower, v.Power, 0)
+		if carry != 0 {
+			return errors.New("投票权总和溢出")
+		}
+	}
+	seenAddr := map[Address]bool{}
+	var supply uint64
+	for i, a := range g.Alloc {
+		if seenAddr[a.Address] {
+			return fmt.Errorf("创世分配 %d 的地址重复", i)
+		}
+		seenAddr[a.Address] = true
+		if a.Keys != nil {
+			if err := a.Keys.Validate(); err != nil {
+				return fmt.Errorf("创世分配 %d: %w", i, err)
+			}
+			if a.Keys.Address() != a.Address {
+				return fmt.Errorf("创世分配 %d 的地址与公钥不符", i)
+			}
+		}
+		var carry uint64
+		supply, carry = bits.Add64(supply, a.Balance, 0)
+		if carry != 0 {
+			return errors.New("创世总量溢出")
+		}
+	}
+	return nil
+}
+
+// LoadGenesis 读取并检查创世文件。
+func LoadGenesis(path string) (*Genesis, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	var g Genesis
+	if err := dec.Decode(&g); err != nil {
+		return nil, fmt.Errorf("创世文件格式错误: %w", err)
+	}
+	if err := g.Validate(); err != nil {
+		return nil, fmt.Errorf("创世配置无效: %w", err)
+	}
+	return &g, nil
+}
+
+// Save 把创世配置写成带缩进的 JSON。
+func (g *Genesis) Save(path string) error {
+	data, err := json.MarshalIndent(g, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, append(data, '\n'), 0o644)
+}
