@@ -1,0 +1,29 @@
+# 构建产物
+/bin/
+*.test
+*.out
+
+# 本地节点和钱包数据
+/data/
+/.localnet/
+*.keystore.json
+
+# 实验中间产物（原始 CSV 保留在 bench/results/）
+/bench/workloads/
+/bench/tmp/
+
+.DS_Store
+
+# 本地密钥、口令和测试数据
+*.key.json
+node_key.json
+validator_key.json
+wallet-password
+*.pem
+*.p12
+*.pfx
+.env
+.env.*
+!.env.example
+!.env.mock
+/output/

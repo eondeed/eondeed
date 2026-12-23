@@ -1,0 +1,13 @@
+{
+  "context": "rwa/v1/tx-sig",
+  "generated_at": "2026-12-23T15:43:06Z",
+  "go_version": "go1.27.5",
+  "logical_cpus": 20,
+  "message_bytes": 256,
+  "modules": {
+    "github.com/cloudflare/circl": "v1.6.5"
+  },
+  "note": "单线程顺序测量；验签耗时包含公钥解析",
+  "os_arch": "darwin/arm64",
+  "signing_mode": "deterministic"
+}
