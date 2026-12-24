@@ -6,6 +6,8 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"runtime"
+	"syscall"
 	"time"
 
 	"eondeed/internal/chain"
@@ -46,8 +48,9 @@ type Node struct {
 	// Operator 是本节点作为验证者的操作账户地址，只跟随的节点为零值。
 	Operator types.Address
 
-	cfg Config
-	log *slog.Logger
+	cfg     Config
+	log     *slog.Logger
+	started time.Time
 }
 
 // New 装配节点。网络层此时已开始监听，共识在 Run 里启动。
@@ -63,7 +66,7 @@ func New(cfg Config) (*Node, error) {
 	if err != nil {
 		return nil, err
 	}
-	n := &Node{Chain: c, cfg: cfg, log: cfg.Log}
+	n := &Node{Chain: c, cfg: cfg, log: cfg.Log, started: time.Now()}
 
 	var signer consensus.Signer
 	if cfg.ValidatorKey != nil {
@@ -164,4 +167,34 @@ func (n *Node) NetInfo() rpc.NetInfo {
 		info.Peers = append(info.Peers, rpc.Peer{ID: p.ID, Addr: p.Addr, Connected: p.Connected, Height: p.Height})
 	}
 	return info
+}
+
+// Metrics 实现 rpc.Backend：进程启动以来的资源用量。
+func (n *Node) Metrics() rpc.NodeMetrics {
+	m := rpc.NodeMetrics{
+		UptimeMs:     uint64(time.Since(n.started).Milliseconds()),
+		CPUs:         runtime.GOMAXPROCS(0),
+		DiskBytes:    n.cfg.Store.DiskUsage(),
+		SigCacheSize: n.cfg.Chain.SigCacheSize,
+		Protocols:    []rpc.ProtocolBytes{},
+	}
+	io := n.cfg.Store.IOStats()
+	m.SyncWrites, m.SyncMs, m.SyncMaxMs = io.Syncs, uint64(io.SyncTime.Milliseconds()), uint64(io.SyncMax.Milliseconds())
+	m.DBStalls, m.DBStallMs = io.Stalls, uint64(io.StallTime.Milliseconds())
+	var ru syscall.Rusage
+	if err := syscall.Getrusage(syscall.RUSAGE_SELF, &ru); err == nil {
+		m.CPUUserMs = uint64(ru.Utime.Sec)*1000 + uint64(ru.Utime.Usec)/1000
+		m.CPUSysMs = uint64(ru.Stime.Sec)*1000 + uint64(ru.Stime.Usec)/1000
+	}
+	if n.Net != nil {
+		var by []p2p.ProtocolTraffic
+		m.P2PInBytes, m.P2POutBytes, by = n.Net.Traffic()
+		for _, p := range by {
+			m.Protocols = append(m.Protocols, rpc.ProtocolBytes{Protocol: p.Protocol, In: p.In, Out: p.Out})
+		}
+	}
+	for _, v := range crypto.VerifyStats() {
+		m.SigVerify = append(m.SigVerify, rpc.SigVerify{Alg: v.Alg.String(), Count: v.Count, TotalUs: v.Nanos / 1000})
+	}
+	return m
 }

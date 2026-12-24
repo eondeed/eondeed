@@ -31,6 +31,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/control"
 	lcrypto "github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/host"
+	"github.com/libp2p/go-libp2p/core/metrics"
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/core/peerstore"
@@ -230,6 +231,7 @@ type Node struct {
 
 	out     chan outMsg
 	serving chan struct{}
+	traffic *metrics.BandwidthCounter
 	dropped atomic.Uint64
 
 	mu       sync.Mutex
@@ -260,6 +262,7 @@ func New(cfg Config, c *chain.Chain, cons Consensus) (*Node, error) {
 		gate:     &gater{blocked: map[peer.ID]bool{}},
 		out:      make(chan outMsg, 4096),
 		serving:  make(chan struct{}, maxServing),
+		traffic:  metrics.NewBandwidthCounter(),
 		heights:  map[peer.ID]uint64{},
 		valPeer:  map[types.Address]peer.ID{},
 		fetching: map[codec.Hash]bool{},
@@ -277,6 +280,7 @@ func New(cfg Config, c *chain.Chain, cons Consensus) (*Node, error) {
 		libp2p.ConnectionGater(n.gate),
 		libp2p.DisableRelay(),
 		libp2p.DisableMetrics(),
+		libp2p.BandwidthReporter(n.traffic),
 		libp2p.WithDialTimeout(dialTimeout),
 		libp2p.UserAgent("rwad"),
 	}
@@ -449,6 +453,23 @@ type PeerInfo struct {
 	Height uint64 `json:"height"`
 }
 
+// ProtocolTraffic 是一个协议收发的字节数。
+type ProtocolTraffic struct {
+	Protocol string
+	In, Out  uint64
+}
+
+// Traffic 返回启动以来节点间各协议收发的字节数，按协议名排序。
+// 计的是协议流上的字节，不含加密、多路复用和 TCP 的开销。
+func (n *Node) Traffic() (in, out uint64, byProtocol []ProtocolTraffic) {
+	total := n.traffic.GetBandwidthTotals()
+	for id, st := range n.traffic.GetBandwidthByProtocol() {
+		byProtocol = append(byProtocol, ProtocolTraffic{Protocol: string(id), In: uint64(st.TotalIn), Out: uint64(st.TotalOut)})
+	}
+	sort.Slice(byProtocol, func(i, j int) bool { return byProtocol[i].Protocol < byProtocol[j].Protocol })
+	return uint64(total.TotalIn), uint64(total.TotalOut), byProtocol
+}
+
 // Peers 返回静态节点和其他已连接节点的情况。
 func (n *Node) Peers() []PeerInfo {
 	n.mu.Lock()
@@ -567,6 +588,12 @@ func decodeConsensus(data []byte) (*decoded, error) {
 	return nil, errors.New("未知的消息种类")
 }
 
+// own 报告一条消息是不是本节点自己发布的。
+//
+// 不能用 msg.Local 判断：它只在用"仅本地投递"选项发布时为真，正常发布的
+// 消息即使出自本节点也是假。
+func (n *Node) own(msg *pubsub.Message) bool { return msg.ReceivedFrom == n.host.ID() }
+
 // validateConsensus 决定一条共识消息是否值得转发和处理。签名不对的消息到此为止。
 func (n *Node) validateConsensus(_ context.Context, _ peer.ID, msg *pubsub.Message) pubsub.ValidationResult {
 	d, err := decodeConsensus(msg.Data)
@@ -574,7 +601,7 @@ func (n *Node) validateConsensus(_ context.Context, _ peer.ID, msg *pubsub.Messa
 		return pubsub.ValidationReject
 	}
 	msg.ValidatorData = d
-	if msg.Local {
+	if n.own(msg) {
 		return pubsub.ValidationAccept
 	}
 	switch {
@@ -593,7 +620,9 @@ func (n *Node) validateConsensus(_ context.Context, _ peer.ID, msg *pubsub.Messa
 // validateTx 把收到的交易放进本节点的交易池。放不进去的不转发：可能是重复的，
 // 也可能只是本节点的状态暂时还不接受它。
 func (n *Node) validateTx(_ context.Context, _ peer.ID, msg *pubsub.Message) pubsub.ValidationResult {
-	if msg.Local {
+	// 本节点发布的交易已经在自己的交易池里。再走一遍入池检查会被当成重复的
+	// 而丢弃，发布随之中止，交易就到不了别的节点。
+	if n.own(msg) {
 		return pubsub.ValidationAccept
 	}
 	if _, err := n.chain.SubmitTx(msg.Data); err != nil {
@@ -617,7 +646,7 @@ func (n *Node) readConsensus(sub *pubsub.Subscription) {
 			return
 		}
 		d, _ := msg.ValidatorData.(*decoded)
-		if d == nil || msg.Local {
+		if d == nil || n.own(msg) {
 			continue
 		}
 		origin := msg.GetFrom()

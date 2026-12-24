@@ -11,8 +11,12 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"log/slog"
+	"sync/atomic"
+	"time"
 
 	"github.com/cockroachdb/pebble/v2"
+	"github.com/cockroachdb/pebble/v2/bloom"
 	"github.com/cockroachdb/pebble/v2/vfs"
 
 	"eondeed/internal/codec"
@@ -55,29 +59,147 @@ type TxLocation struct {
 
 // Store 包装一个 Pebble 数据库。
 type Store struct {
-	db *pebble.DB
+	db  *pebble.DB
+	log atomic.Pointer[slog.Logger]
+
+	// 同步写入和暂停写入的统计，见 IOStats。
+	syncs, syncNanos, syncMaxNanos atomic.Uint64
+	stalls, stallNanos             atomic.Uint64
+	stallSince                     atomic.Int64
+}
+
+// slowWrite 是一次同步写入的耗时警戒线。共识在发出每张投票前都要等一次
+// 同步写入，写入慢了，这个节点的投票就晚了。
+const slowWrite = 500 * time.Millisecond
+
+// IOStats 是进程启动以来的磁盘写入统计。
+type IOStats struct {
+	// Syncs 是同步写入的次数：每个区块一次，每条共识签名记录一次。
+	Syncs uint64
+	// SyncTime 是这些写入一共等了多久，SyncMax 是其中最久的一次。
+	SyncTime time.Duration
+	SyncMax  time.Duration
+	// Stalls 是数据库暂停接受写入的次数，StallTime 是暂停的总时长。
+	// 落盘跟不上写入时数据库会这样做。
+	Stalls    uint64
+	StallTime time.Duration
+}
+
+// 数据库参数。Pebble 的默认值（4 MB 内存表、8 MB 缓存、不建布隆过滤器）
+// 是为小数据库准备的，不适合这条链的读写方式：
+//
+//   - 状态树节点按哈希存取，读哪个节点完全随机。执行一个区块要读几千个节点，
+//     没有布隆过滤器时每次读取都要到每一层的文件里各找一遍。
+//   - 一个区块的正文可以有 2 MiB，读一次就占掉默认缓存的四分之一，把状态树
+//     节点所在的数据块挤出去。
+//   - 一个区块的写入就能填满半个默认大小的内存表，内存表不断落盘，
+//     最近写入的节点也要到文件里去读。
+//
+// 用默认值时，区块装满后校验一个区块偶尔要用 3 秒，超过了等提议的时间。
+const (
+	cacheBytes    = 256 << 20
+	memTableBytes = 64 << 20
+	// 每个键 10 位的布隆过滤器，误判率约 1%。
+	bloomBitsPerKey = 10
+)
+
+func (s *Store) options() *pebble.Options {
+	opts := s.baseOptions()
+	opts.CacheSize = cacheBytes
+	opts.MemTableSize = memTableBytes
+	opts.MemTableStopWritesThreshold = 4
+	// 第 0 层设了之后，其余各层沿用同一个过滤器。
+	opts.Levels[0].FilterPolicy = bloom.FilterPolicy(bloomBitsPerKey)
+	return opts
+}
+
+func (s *Store) baseOptions() *pebble.Options {
+	return &pebble.Options{
+		Logger: quietLogger{},
+		EventListener: &pebble.EventListener{
+			WriteStallBegin: func(info pebble.WriteStallBeginInfo) {
+				s.stalls.Add(1)
+				s.stallSince.Store(time.Now().UnixNano())
+				if l := s.log.Load(); l != nil {
+					l.Warn("数据库暂停写入", "reason", info.Reason)
+				}
+			},
+			WriteStallEnd: func() {
+				since := s.stallSince.Swap(0)
+				if since == 0 {
+					return
+				}
+				d := time.Duration(time.Now().UnixNano() - since)
+				s.stallNanos.Add(uint64(d))
+				if l := s.log.Load(); l != nil {
+					l.Warn("数据库恢复写入", "stalled_ms", d.Milliseconds())
+				}
+			},
+		},
+	}
 }
 
 // Open 打开目录下的数据库，不存在时创建。
 func Open(dir string) (*Store, error) {
-	db, err := pebble.Open(dir, &pebble.Options{Logger: quietLogger{}})
+	s := &Store{}
+	db, err := pebble.Open(dir, s.options())
 	if err != nil {
 		return nil, fmt.Errorf("store: 打开数据库失败: %w", err)
 	}
-	return &Store{db: db}, nil
+	s.db = db
+	return s, nil
 }
 
 // OpenMem 打开一个纯内存数据库，供测试使用。
 func OpenMem() (*Store, error) {
-	db, err := pebble.Open("", &pebble.Options{FS: vfs.NewMem(), Logger: quietLogger{}})
+	s := &Store{}
+	opts := s.options()
+	opts.FS = vfs.NewMem()
+	db, err := pebble.Open("", opts)
 	if err != nil {
 		return nil, err
 	}
-	return &Store{db: db}, nil
+	s.db = db
+	return s, nil
+}
+
+// SetLogger 指定记录慢写入和暂停写入的日志。不指定时只计数，不记日志。
+func (s *Store) SetLogger(l *slog.Logger) { s.log.Store(l) }
+
+// IOStats 返回磁盘写入统计。
+func (s *Store) IOStats() IOStats {
+	return IOStats{
+		Syncs:     s.syncs.Load(),
+		SyncTime:  time.Duration(s.syncNanos.Load()),
+		SyncMax:   time.Duration(s.syncMaxNanos.Load()),
+		Stalls:    s.stalls.Load(),
+		StallTime: time.Duration(s.stallNanos.Load()),
+	}
+}
+
+// synced 记下一次同步写入的耗时。
+func (s *Store) synced(what string, start time.Time) {
+	d := time.Since(start)
+	s.syncs.Add(1)
+	s.syncNanos.Add(uint64(d))
+	for {
+		old := s.syncMaxNanos.Load()
+		if uint64(d) <= old || s.syncMaxNanos.CompareAndSwap(old, uint64(d)) {
+			break
+		}
+	}
+	if d >= slowWrite {
+		if l := s.log.Load(); l != nil {
+			l.Warn("同步写入用了很久", "what", what, "ms", d.Milliseconds())
+		}
+	}
 }
 
 // Close 关闭数据库。
 func (s *Store) Close() error { return s.db.Close() }
+
+// DiskUsage 返回数据库在磁盘上占用的字节数，包括预写日志和还没清理的旧文件。
+func (s *Store) DiskUsage() uint64 { return s.db.Metrics().DiskSpaceUsage() }
 
 type quietLogger struct{}
 
@@ -146,6 +268,7 @@ func journalKey(height uint64, name string) []byte {
 // PutJournal 同步写入一条共识签名记录。返回后记录已在磁盘上。
 // 调用方必须在把对应的消息发到网络之前调用它。
 func (s *Store) PutJournal(height uint64, name string, value []byte) error {
+	defer s.synced("签名记录", time.Now())
 	if err := s.db.Set(journalKey(height, name), value, pebble.Sync); err != nil {
 		return fmt.Errorf("store: 写入签名记录失败: %w", err)
 	}
@@ -309,11 +432,12 @@ func (s *Store) Holdings(holder types.Address, limit int) ([]codec.Hash, error) 
 
 // Batch 收集一次提交的全部写入。
 type Batch struct {
+	s *Store
 	b *pebble.Batch
 }
 
 // NewBatch 开始一个批次。
-func (s *Store) NewBatch() *Batch { return &Batch{b: s.db.NewBatch()} }
+func (s *Store) NewBatch() *Batch { return &Batch{s: s, b: s.db.NewBatch()} }
 
 // SetGenesis 保存创世配置。
 func (b *Batch) SetGenesis(raw []byte) { _ = b.b.Set(keyGenesis, raw, nil) }
@@ -379,6 +503,7 @@ func (b *Batch) DeleteHolding(holder types.Address, id codec.Hash) {
 
 // Commit 同步落盘。返回后数据已写入磁盘。
 func (b *Batch) Commit() error {
+	defer b.s.synced("区块", time.Now())
 	if err := b.b.Commit(pebble.Sync); err != nil {
 		return fmt.Errorf("store: 提交失败: %w", err)
 	}

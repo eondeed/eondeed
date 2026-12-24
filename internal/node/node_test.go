@@ -56,6 +56,13 @@ type recorder struct {
 	votes     int
 }
 
+// count 返回到目前为止记下的共识消息条数。观察节点还在收消息，要在锁里读。
+func (r *recorder) count() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.votes
+}
+
 func (r *recorder) note(kind string, val types.Address, height uint64, round uint32, id codec.Hash) {
 	key := fmt.Sprintf("%s/%d/%d/%s", val, height, round, kind)
 	r.mu.Lock()
@@ -458,7 +465,8 @@ func (c *cluster) noEquivocation() {
 	c.t.Helper()
 	c.obs.mu.Lock()
 	defer c.obs.mu.Unlock()
-	if c.obs.votes == 0 {
+	if c.obs.votes == 0 { // 已经持锁，直接读
+
 		c.t.Fatal("观察节点一条共识消息都没有收到")
 	}
 	for _, s := range c.obs.conflicts {
@@ -544,10 +552,66 @@ func TestNetworkHappyPath(t *testing.T) {
 		}
 	}
 	c.noEquivocation()
-	t.Logf("%d 个区块里有 %d 个不是在第 0 轮确认的；观察节点共收到 %d 条共识消息", target, rounds, c.obs.votes)
+	t.Logf("%d 个区块里有 %d 个不是在第 0 轮确认的；观察节点共收到 %d 条共识消息", target, rounds, c.obs.count())
 }
 
 // M3 通过条件：停掉当轮提议者可换轮继续。
+// 交易提交给一个节点后要广播给其他节点：别的节点出块时也能把它打包。
+//
+// 做法：把交易提交给刚出过块的那个验证者。四个验证者轮流提议，它下一次
+// 提议在四个高度之后。广播正常时，交易会进接下来由别人提议的区块；
+// 广播不通时，交易只能等它自己再轮到，所在区块的提议者就是它自己。
+func TestNetworkTxGossip(t *testing.T) {
+	c := newCluster(t, 4)
+	c.startAll()
+	c.waitHeight(2, 30*time.Second, c.all()...)
+	alice, bob := c.users[0], c.users[1]
+
+	for nonce := uint64(0); nonce < 4; nonce++ {
+		head, err := c.m[0].node.Chain.BlockAt(c.m[0].node.Chain.Head().Height)
+		if err != nil {
+			t.Fatal(err)
+		}
+		submitter := -1
+		for i, m := range c.m {
+			if m.node.Operator == head.Header.Proposer {
+				submitter = i
+			}
+		}
+		if submitter < 0 {
+			t.Fatal("链头区块的提议者不是任何一个节点")
+		}
+		tx := c.pay(alice, nonce, bob.Address, types.UnitsPerRWC)
+		id, err := c.m[submitter].node.SubmitTx(tx.Raw())
+		if err != nil {
+			t.Fatalf("节点 %d 拒绝了交易: %v", submitter, err)
+		}
+		// 广播是即时的：不用等出块，别的节点的交易池里很快就该有它。
+		deadline := time.Now().Add(10 * time.Second)
+		for {
+			info, err := c.m[submitter].node.Chain.Tx(id)
+			if err == nil && info.Confirmed {
+				b, err := c.m[submitter].node.Chain.BlockAt(info.Height)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if b.Header.Proposer == c.m[submitter].node.Operator {
+					t.Fatalf("第 %d 笔交易提交给节点 %d，只在它自己提议的区块（高度 %d）里才被打包：交易没有广播给其他节点",
+						nonce, submitter, info.Height)
+				}
+				t.Logf("第 %d 笔提交给节点 %d（刚提议过高度 %d），在别的节点提议的高度 %d 被打包",
+					nonce, submitter, head.Header.Height, info.Height)
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("第 %d 笔交易 10 秒内没有确认", nonce)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	c.stopAll()
+}
+
 func TestNetworkProposerDown(t *testing.T) {
 	c := newCluster(t, 4)
 	c.startAll()
@@ -648,5 +712,5 @@ func TestNetworkRestarts(t *testing.T) {
 	c.waitHeight(target, 60*time.Second, c.all()...)
 	c.checkChains(target)
 	c.noEquivocation()
-	t.Logf("8 次重启后全部节点确认到高度 %d；观察节点共收到 %d 条共识消息，没有矛盾", target, c.obs.votes)
+	t.Logf("8 次重启后全部节点确认到高度 %d；观察节点共收到 %d 条共识消息，没有矛盾", target, c.obs.count())
 }

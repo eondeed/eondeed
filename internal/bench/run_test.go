@@ -1,0 +1,234 @@
+package bench
+
+import (
+	"context"
+	"crypto/sha3"
+	"encoding/csv"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"eondeed/internal/chain"
+	"eondeed/internal/consensus"
+	"eondeed/internal/crypto"
+	"eondeed/internal/node"
+	"eondeed/internal/rpc"
+	"eondeed/internal/store"
+	"eondeed/internal/types"
+)
+
+// startNode 在进程里起一个只有一个验证者的节点，返回它的 RPC 地址。
+func startNode(t *testing.T, w *Workload, interval time.Duration) string {
+	t.Helper()
+	cons, err := crypto.GenerateSigner(crypto.AlgMLDSA65)
+	if err != nil {
+		t.Fatal(err)
+	}
+	op := types.Address(sha3.Sum384([]byte("rwa-bench/test-operator")))
+	gen, err := w.Genesis([]types.Validator{{Operator: op, ConsensusPub: cons.Public(), Power: 1}}, time.Now().UnixMilli())
+	if err != nil {
+		t.Fatal(err)
+	}
+	gen.Params.BlockIntervalMs = uint64(interval.Milliseconds())
+	st, err := store.OpenMem()
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, err := node.New(node.Config{
+		Genesis:      gen,
+		Store:        st,
+		Chain:        chain.DefaultConfig(),
+		ValidatorKey: cons,
+		Consensus:    consensus.DefaultConfig(gen.ChainID, interval),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = n.Run(ctx)
+	}()
+	srv := rpc.NewServer(n.Chain, 0, nil)
+	srv.SetBackend(n)
+	hs := httptest.NewServer(srv)
+	t.Cleanup(func() {
+		hs.Close()
+		cancel()
+		<-done
+		n.Close()
+		st.Close()
+	})
+	return hs.URL
+}
+
+func readCSV(t *testing.T, path string) [][]string {
+	t.Helper()
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	rows, err := csv.NewReader(f).ReadAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return rows
+}
+
+// 对着一个真实的节点跑一遍：按到达率发送，每笔都确认，结果里的数字互相对得上。
+func TestRunAgainstNode(t *testing.T) {
+	spec := smallSpec(3650, 0.25)
+	spec.Lanes, spec.Txs = 40, 240
+	w := mustGenerate(t, spec)
+	url := startNode(t, w, 200*time.Millisecond)
+
+	res, err := Run(context.Background(), w, RunConfig{
+		RPC: []string{url}, Rate: 40, Warmup: time.Second, Duration: 3 * time.Second, Drain: 5 * time.Second,
+		Poll: 10 * time.Millisecond, Labels: map[string]string{"group": "C"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &res.Summary
+	t.Logf("发出 %d 笔，窗口内确认 %d 笔（%.1f 笔每秒），P50 %.0f 毫秒，P95 %.0f 毫秒，%d 个区块",
+		s.Sent, s.ConfirmedInWindow, s.ConfirmedTPS, s.Latency.P50, s.Latency.P95, s.Blocks)
+
+	// 每秒 40 笔发 3 秒，应当发出 120 笔左右，全部被接受并确认。
+	if s.Sent < 110 || s.Sent > 125 {
+		t.Fatalf("窗口内发出 %d 笔，应在 120 笔左右", s.Sent)
+	}
+	if s.Rejected != 0 || s.TimedOut != 0 || s.DeadLanes != 0 || s.Confirmed != s.Sent {
+		t.Fatalf("应当全部确认：发出 %d，被拒 %d，超时 %d，确认 %d", s.Sent, s.Rejected, s.TimedOut, s.Confirmed)
+	}
+	if s.StarvedSends != 0 || s.WorkloadExhausted {
+		t.Fatalf("到达率远低于处理能力，不应被确认速度拖住（推迟 %d 次，发完=%v）", s.StarvedSends, s.WorkloadExhausted)
+	}
+	if s.ConfirmedTPS < 30 || s.ConfirmedTPS > 50 {
+		t.Fatalf("确认的吞吐是 %.1f 笔每秒，应当接近到达率 40", s.ConfirmedTPS)
+	}
+	// 0.2 秒一块：确认时间应当在一个出块间隔上下，不会到 1 秒。
+	if s.Latency.N != s.Confirmed || s.Latency.P50 <= 0 || s.Latency.P95 > 1000 || s.Latency.P50 > s.Latency.P95 {
+		t.Fatalf("确认时间不合理: %+v", s.Latency)
+	}
+	if s.LatencySingle.N+s.LatencyDual.N != s.Latency.N || s.LatencyDual.N == 0 || s.LatencySingle.N == 0 {
+		t.Fatalf("单签和双签的笔数应加起来等于总数，且都不为 0: %d + %d ≠ %d", s.LatencySingle.N, s.LatencyDual.N, s.Latency.N)
+	}
+	// 平均签名字节数由双签的占比决定。
+	share := float64(s.ConfirmedDual) / float64(s.ConfirmedInWindow)
+	want := float64(crypto.MLDSA44SigSize) + float64(crypto.SLHDSASigSize)*share
+	if diff := s.AvgSigBytes - want; diff > 0.01 || diff < -0.01 {
+		t.Fatalf("平均签名 %.2f 字节，按双签占比 %.3f 应为 %.2f", s.AvgSigBytes, share, want)
+	}
+	if s.ConfirmedSingle+s.ConfirmedDual != s.ConfirmedInWindow {
+		t.Fatal("单签和双签的确认笔数加起来不等于总数")
+	}
+	// 区块：约 15 个；账本字节数不小于交易字节数；一个验证者的证书每块约 3.4 KB。
+	if s.Blocks < 12 || s.Blocks > 17 {
+		t.Fatalf("3 秒窗口、0.2 秒一块，应有 15 个左右的区块，实际 %d", s.Blocks)
+	}
+	if s.LedgerBytes <= s.TxBytes || s.CommitBytes == 0 || s.CommitShare <= 0 || s.CommitShare >= 1 {
+		t.Fatalf("区块字节数不合理: 账本 %d，交易 %d，证书 %d", s.LedgerBytes, s.TxBytes, s.CommitBytes)
+	}
+	// 节点资源：每笔交易至少验一次 ML-DSA-44 签名。指标是在窗口两端另外取的，
+	// 和发送不在同一瞬间，边界上的几笔可能算到窗口外，所以留几笔的余量。
+	var mldsa, slh uint64
+	for _, v := range s.Verify {
+		switch v.Alg {
+		case crypto.AlgMLDSA44.String():
+			mldsa = v.Count
+		case crypto.AlgSLHDSA128s.String():
+			slh = v.Count
+		}
+	}
+	if mldsa+5 < uint64(s.Sent) || slh == 0 {
+		t.Fatalf("验签次数不合理: ML-DSA-44 %d 次，SLH-DSA %d 次，窗口内发出 %d 笔", mldsa, slh, s.Sent)
+	}
+	if s.CPUCoresMean <= 0 || s.TxVerifyMsPerTx <= 0 {
+		t.Fatalf("没有取到节点的 CPU 或验签用量: %+v", s)
+	}
+
+	// 原始数据落盘，行数对得上。
+	dir := filepath.Join(t.TempDir(), "out")
+	if err := res.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	txRows := readCSV(t, filepath.Join(dir, TxCSV))
+	measured := 0
+	for _, row := range txRows[1:] {
+		if row[8] == "measure" {
+			measured++
+		}
+	}
+	if measured != s.Sent {
+		t.Fatalf("tx.csv 里窗口内的交易有 %d 行，汇总里是 %d", measured, s.Sent)
+	}
+	blockRows := readCSV(t, filepath.Join(dir, BlocksCSV))
+	inWindow := 0
+	for _, row := range blockRows[1:] {
+		if row[11] == "1" {
+			inWindow++
+		}
+	}
+	if inWindow != s.Blocks {
+		t.Fatalf("blocks.csv 里窗口内的区块有 %d 行，汇总里是 %d", inWindow, s.Blocks)
+	}
+	if rows := readCSV(t, filepath.Join(dir, NodesCSV)); len(rows) != 2 {
+		t.Fatalf("nodes.csv 应有 1 个节点，实际 %d 行", len(rows)-1)
+	}
+	if _, err := os.Stat(filepath.Join(dir, SummaryFile)); err != nil {
+		t.Fatal(err)
+	}
+
+	// 同一条链不能再跑第二遍。
+	if _, err := Run(context.Background(), w, RunConfig{RPC: []string{url}, Rate: 10, Duration: time.Second}); err == nil {
+		t.Fatal("链已经执行过这份负载，第二次运行应当被拒绝")
+	}
+}
+
+// 不限速时发送被确认速度拖住：同时在途的不超过序列条数，没有交易被拒绝。
+func TestRunUnlimitedRate(t *testing.T) {
+	spec := smallSpec(0, 0)
+	spec.Lanes, spec.Txs = 20, 3000
+	w := mustGenerate(t, spec)
+	url := startNode(t, w, 200*time.Millisecond)
+	res, err := Run(context.Background(), w, RunConfig{
+		RPC: []string{url}, Rate: 0, Warmup: 500 * time.Millisecond, Duration: 2 * time.Second, Drain: 5 * time.Second,
+		Poll: 10 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &res.Summary
+	t.Logf("不限速：窗口内发出 %d 笔，确认 %.1f 笔每秒，交易池最多 %d 笔", s.Sent, s.ConfirmedTPS, s.MaxMempoolTxs)
+	if s.Rejected != 0 || s.TimedOut != 0 {
+		t.Fatalf("被拒 %d 笔，超时 %d 笔，应当都是 0", s.Rejected, s.TimedOut)
+	}
+	// 20 条序列、0.2 秒一块：每块最多 20 笔，吞吐在每秒 100 笔以内，且不应远低于它。
+	if s.ConfirmedTPS > 105 || s.ConfirmedTPS < 50 {
+		t.Fatalf("吞吐 %.1f 笔每秒，20 条序列、0.2 秒一块时应在 50 到 100 之间", s.ConfirmedTPS)
+	}
+	if s.MaxMempoolTxs > spec.Lanes {
+		t.Fatalf("交易池里同时有 %d 笔，超过了序列条数 %d", s.MaxMempoolTxs, spec.Lanes)
+	}
+}
+
+// 负载和链对不上时，在发出任何交易之前就报错。
+func TestRunPreflight(t *testing.T) {
+	spec := smallSpec(3650, 0.25)
+	w := mustGenerate(t, spec)
+	url := startNode(t, w, 200*time.Millisecond)
+
+	otherPolicy := smallSpec(0, 0.25)
+	if _, err := Run(context.Background(), mustGenerate(t, otherPolicy), RunConfig{RPC: []string{url}, Duration: time.Second}); err == nil {
+		t.Fatal("负载的签名策略与链不一致，应当报错")
+	}
+	otherSeed := smallSpec(3650, 0.25)
+	otherSeed.Seed = 99
+	if _, err := Run(context.Background(), mustGenerate(t, otherSeed), RunConfig{RPC: []string{url}, Duration: time.Second}); err == nil {
+		t.Fatal("负载的账户不在创世分配里，应当报错")
+	}
+}

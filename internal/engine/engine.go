@@ -90,8 +90,10 @@ type Engine struct {
 	mu    sync.RWMutex
 	cands map[codec.Hash]*types.Block // 当前高度上可以提供给别的节点的候选区块
 
-	snap    atomic.Pointer[consensus.Snapshot]
-	dropped atomic.Uint64
+	snap atomic.Pointer[consensus.Snapshot]
+	// heightStart 是上一个区块确认的时刻，只在事件循环里读写。
+	heightStart time.Time
+	dropped     atomic.Uint64
 }
 
 // New 创建引擎。signer 为 nil 时节点只跟随，不参与投票。net 为 nil 时不联网。
@@ -185,6 +187,7 @@ func (e *Engine) Run(ctx context.Context) error {
 		return err
 	}
 	e.core = core
+	e.heightStart = time.Now()
 	e.execute(outs)
 	e.publish()
 	for {
@@ -210,6 +213,17 @@ func (e *Engine) handle(ev event) {
 	now := time.Now()
 	var outs []consensus.Output
 	var err error
+	prev := e.snap.Load()
+	defer func() {
+		// 进入第 0 轮以外的轮次说明上一轮没有确认区块，记下来便于事后排查。
+		if cur := e.core.Snapshot(); prev != nil && cur.Round > 0 && (cur.Height != prev.Height || cur.Round != prev.Round) {
+			e.log.Info("换轮", "height", cur.Height, "round", cur.Round, "proposer", cur.Proposer.Short(),
+				"waited_ms", time.Since(e.heightStart).Milliseconds())
+		}
+		if spent := time.Since(now); spent > slowEvent {
+			e.log.Warn("处理一个共识事件用了很久", "kind", ev.kind(), "ms", spent.Milliseconds())
+		}
+	}()
 	switch {
 	case ev.timer != nil:
 		outs = e.core.HandleTimeout(*ev.timer, now)
@@ -233,6 +247,26 @@ func (e *Engine) handle(ev event) {
 		ev.reply <- err
 	}
 	e.execute(outs)
+}
+
+// slowEvent 是处理单个共识事件的耗时警戒线。事件是逐个处理的，一个事件慢了，
+// 后面的投票和超时都要等。
+const slowEvent = 500 * time.Millisecond
+
+func (ev *event) kind() string {
+	switch {
+	case ev.timer != nil:
+		return "超时"
+	case ev.proposal != nil:
+		return "提议"
+	case ev.vote != nil:
+		return "投票"
+	case ev.block != nil && ev.commit != nil:
+		return "已确认的区块"
+	case ev.block != nil:
+		return "区块正文"
+	}
+	return "未知"
 }
 
 func (e *Engine) remember(b *types.Block) {
@@ -272,6 +306,7 @@ func (e *Engine) execute(outs []consensus.Output) {
 				"state", h.StateRoot.Short(),
 				"proposer", h.Proposer.Short(),
 				"signers", len(o.Commit.Sigs))
+			e.heightStart = time.Now()
 			e.net.Committed(h.Height)
 		case consensus.WantBlock:
 			e.net.FetchBlock(o.Height, o.BlockID, o.Holders)

@@ -149,6 +149,7 @@ func runTestnet(args []string) error {
 	operators := fs.String("operators", "", "各验证者收取出块奖励的账户地址，逗号分隔（必填）。地址的个数就是验证者的个数")
 	hosts := fs.String("hosts", "", "各节点的主机名或 IP，逗号分隔。省略时都用 127.0.0.1")
 	port := fs.Int("p2p-port", 26656, "节点间网络的端口。各节点主机相同时依次加 1")
+	proposeMs := fs.Uint64("timeout-propose-ms", 0, "等提议的时间（毫秒），写进各节点的 config.json。0 表示用默认值。区块大、网络慢时要调大")
 	gf := addGenesisFlags(fs)
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -225,6 +226,9 @@ func runTestnet(args []string) error {
 			P2PListen: fmt.Sprintf("/ip4/0.0.0.0/tcp/%d", ports[i]),
 			Peers:     []string{},
 			Consensus: defaultTiming(),
+		}
+		if *proposeMs > 0 {
+			conf.Consensus.TimeoutProposeMs = *proposeMs
 		}
 		for j := 0; j < n; j++ {
 			if j != i {

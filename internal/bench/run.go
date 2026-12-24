@@ -1,0 +1,527 @@
+package bench
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"runtime"
+	"sync"
+	"time"
+
+	"eondeed/internal/codec"
+	"eondeed/internal/rpc"
+	"eondeed/internal/types"
+)
+
+// RunConfig 是一次压测的参数。
+type RunConfig struct {
+	// RPC 是各节点的 JSON-RPC 地址。序列 i 的交易固定提交给第 i mod n 个节点。
+	RPC []string
+	// Rate 是每秒发送的笔数，发送时刻等间隔。为 0 时不限速：有空闲的序列就发，
+	// 用来测饱和吞吐。
+	Rate float64
+	// Warmup 期间照常发送，但这段时间发出的交易和出的块不计入结果。
+	Warmup time.Duration
+	// Duration 是测量窗口的长度。
+	Duration time.Duration
+	// Drain 是停止发送后最多再等多久。到时仍未确认的交易记为超时。
+	Drain time.Duration
+	// Poll 是查询各节点链头的间隔，也是确认时间的分辨率。
+	Poll time.Duration
+	// Workers 是同时进行的提交请求数的上限。
+	Workers int
+	// Labels 原样写进结果，用来标明组别、占比、轮次和网络条件。
+	Labels map[string]string
+	// Logf 可为 nil。
+	Logf func(format string, args ...any)
+}
+
+func (c *RunConfig) normalize() error {
+	if len(c.RPC) == 0 {
+		return errors.New("至少要有一个节点的 RPC 地址")
+	}
+	if c.Rate < 0 {
+		return errors.New("到达率不能为负")
+	}
+	if c.Duration <= 0 {
+		return errors.New("测量窗口的长度必须为正")
+	}
+	if c.Warmup < 0 || c.Drain < 0 {
+		return errors.New("预热和等待时间不能为负")
+	}
+	if c.Poll <= 0 {
+		c.Poll = 50 * time.Millisecond
+	}
+	if c.Workers <= 0 {
+		c.Workers = 64
+	}
+	if c.Logf == nil {
+		c.Logf = func(string, ...any) {}
+	}
+	return nil
+}
+
+// txState 是一笔交易在本次运行里的经过。时间都是相对运行开始的偏移。
+type txState struct {
+	node   int
+	sent   bool
+	submit time.Duration // 发出提交请求之前的时刻
+	ack    time.Duration // 节点应答的时刻
+	acked  bool
+	err    string
+	height uint64 // 所在区块的高度，0 表示还没确认
+	// doneAll 表示所在区块已在所有节点上确认。
+	doneAll bool
+}
+
+// blockState 是运行期间出的一个区块。
+type blockState struct {
+	info rpc.Block
+	// seen[n] 是第一次看到节点 n 的链头达到这个高度的时刻，-1 表示还没看到。
+	seen []time.Duration
+	txs  []int // 区块里属于负载的交易
+}
+
+type runner struct {
+	w       *Workload
+	cfg     RunConfig
+	clients []*rpc.Client
+	start   time.Time
+	ids     map[codec.Hash]int
+	fees    []uint64
+
+	mu          sync.Mutex
+	tx          []txState
+	laneNext    []int
+	ready       chan int
+	outstanding int // 已被节点接受、还没在所有节点上确认的笔数
+	deadLanes   int
+
+	blocks     map[uint64]*blockState
+	base       uint64 // 运行开始时各节点链头的最小值
+	fetched    uint64
+	doneUpTo   uint64
+	nodeHeight []uint64
+	maxMempool []int
+	measuring  bool
+	fatal      error
+}
+
+func (r *runner) now() time.Duration { return time.Since(r.start) }
+
+// Run 把负载发给节点并采集指标。链必须刚从创世启动、还没执行过这份负载。
+func Run(ctx context.Context, w *Workload, cfg RunConfig) (*Result, error) {
+	if err := cfg.normalize(); err != nil {
+		return nil, err
+	}
+	spec := &w.Manifest.Spec
+	r := &runner{
+		w: w, cfg: cfg,
+		ids:        make(map[codec.Hash]int, len(w.Entries)),
+		fees:       make([]uint64, len(w.Entries)),
+		tx:         make([]txState, len(w.Entries)),
+		laneNext:   make([]int, spec.Lanes),
+		ready:      make(chan int, spec.Lanes),
+		blocks:     map[uint64]*blockState{},
+		nodeHeight: make([]uint64, len(cfg.RPC)),
+		maxMempool: make([]int, len(cfg.RPC)),
+	}
+	for _, url := range cfg.RPC {
+		r.clients = append(r.clients, rpc.NewClient(url))
+	}
+	var firstSender types.Address
+	for g := range w.Entries {
+		tx, err := types.DecodeTx(w.Entries[g].Raw)
+		if err != nil {
+			return nil, fmt.Errorf("负载的第 %d 笔无法解码: %w", g, err)
+		}
+		r.ids[tx.ID()] = g
+		r.fees[g] = tx.Body.Fee
+		r.tx[g].node = int(w.Entries[g].Lane) % len(cfg.RPC)
+		if g == 0 {
+			firstSender = tx.Body.Sender
+		}
+	}
+
+	params, validators, err := r.preflight(firstSender)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.Rate > 0 {
+		if need := int(cfg.Rate * (cfg.Warmup + cfg.Duration).Seconds()); need > len(w.Entries) {
+			cfg.Logf("注意：按 %.0f 笔每秒发 %.0f 秒需要 %d 笔，负载只有 %d 笔，会提前发完",
+				cfg.Rate, (cfg.Warmup + cfg.Duration).Seconds(), need, len(w.Entries))
+		}
+	}
+	for lane := 0; lane < spec.Lanes; lane++ {
+		r.ready <- lane
+	}
+
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	r.start = time.Now()
+	startedAt := r.start.UTC()
+	measureFrom, measureTo := cfg.Warmup, cfg.Warmup+cfg.Duration
+
+	// 观察：每个节点一个轮询线程，一个线程汇总。
+	obsCh := make(chan observation, 256)
+	var pollers sync.WaitGroup
+	for n := range r.clients {
+		pollers.Add(1)
+		go func() {
+			defer pollers.Done()
+			r.poll(ctx, n, obsCh)
+		}()
+	}
+	collectorDone := make(chan struct{})
+	go func() {
+		defer close(collectorDone)
+		for o := range obsCh {
+			r.observe(o)
+		}
+	}()
+
+	// 资源用量：测量窗口的两端各取一次。
+	var before, after []rpc.NodeMetrics
+	var metricsErr error
+	metricsDone := make(chan struct{})
+	go func() {
+		defer close(metricsDone)
+		if !sleepUntil(ctx, r.start.Add(measureFrom)) {
+			return
+		}
+		r.mu.Lock()
+		r.measuring = true
+		r.mu.Unlock()
+		if before, metricsErr = r.metrics(); metricsErr != nil {
+			return
+		}
+		if !sleepUntil(ctx, r.start.Add(measureTo)) {
+			return
+		}
+		after, metricsErr = r.metrics()
+		r.mu.Lock()
+		r.measuring = false
+		r.mu.Unlock()
+	}()
+
+	// 发送。
+	jobs := make(chan int, cfg.Workers)
+	var workers sync.WaitGroup
+	for i := 0; i < cfg.Workers; i++ {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			for g := range jobs {
+				r.submit(g)
+			}
+		}()
+	}
+	starved, exhausted := r.dispatch(ctx, jobs, measureFrom, measureTo)
+	close(jobs)
+	workers.Wait()
+	<-metricsDone
+
+	// 等在途的交易确认。
+	deadline := time.Now().Add(cfg.Drain)
+	for time.Now().Before(deadline) && ctx.Err() == nil {
+		r.mu.Lock()
+		left, fatal := r.outstanding, r.fatal
+		r.mu.Unlock()
+		if left == 0 || fatal != nil {
+			break
+		}
+		time.Sleep(cfg.Poll)
+	}
+	cancel()
+	pollers.Wait()
+	close(obsCh)
+	<-collectorDone
+
+	if r.fatal != nil {
+		return nil, r.fatal
+	}
+	if metricsErr != nil {
+		return nil, fmt.Errorf("取节点指标失败: %w", metricsErr)
+	}
+	if before == nil || after == nil {
+		return nil, errors.New("运行被中断，没有取到测量窗口两端的节点指标")
+	}
+	res := r.result(params, validators, before, after, measureFrom, measureTo)
+	res.Summary.StartedAt = startedAt.Format(time.RFC3339)
+	res.Summary.StarvedSends = starved
+	res.Summary.WorkloadExhausted = exhausted
+	return res, nil
+}
+
+// preflight 确认各节点跑的是负载对应的那条链，而且链还没执行过这份负载。
+func (r *runner) preflight(firstSender types.Address) (types.Params, int, error) {
+	spec := &r.w.Manifest.Spec
+	var cp rpc.ChainParams
+	if err := r.clients[0].Call(rpc.MethodParams, nil, &cp); err != nil {
+		return types.Params{}, 0, err
+	}
+	if cp.Params.DualSigMinDays != spec.DualSigMinDays || cp.Params.BaseFee != spec.BaseFee {
+		return types.Params{}, 0, fmt.Errorf("链的参数（dual_sig_min_days=%d，base_fee=%d）与负载（%d，%d）不一致",
+			cp.Params.DualSigMinDays, cp.Params.BaseFee, spec.DualSigMinDays, spec.BaseFee)
+	}
+	r.base = ^uint64(0)
+	for n, c := range r.clients {
+		var st rpc.Status
+		if err := c.Call(rpc.MethodStatus, nil, &st); err != nil {
+			return types.Params{}, 0, err
+		}
+		if st.ChainID != spec.ChainID {
+			return types.Params{}, 0, fmt.Errorf("节点 %d 的链 ID 是 %s，负载是给 %s 生成的", n, st.ChainID, spec.ChainID)
+		}
+		r.base = min(r.base, st.Height)
+	}
+	for n := range r.nodeHeight {
+		r.nodeHeight[n] = r.base
+	}
+	r.fetched, r.doneUpTo = r.base, r.base
+
+	var acc rpc.Account
+	if err := r.clients[0].Call(rpc.MethodAccount, rpc.AddressParam{Address: firstSender}, &acc); err != nil {
+		return types.Params{}, 0, err
+	}
+	if !acc.Registered {
+		return types.Params{}, 0, errors.New("负载的账户不在这条链的创世分配里：创世时要用负载目录里的 accounts.json")
+	}
+	if acc.Nonce != 0 || acc.PendingNonce != 0 {
+		return types.Params{}, 0, errors.New("这条链已经执行过这份负载。每次运行要从创世重新启动")
+	}
+	return cp.Params, len(cp.Validators), nil
+}
+
+// dispatch 按到达率把交易分给提交线程，直到测量窗口结束或负载发完。
+// 返回因为没有空闲序列而推迟的发送次数，以及负载是否提前发完。
+func (r *runner) dispatch(ctx context.Context, jobs chan<- int, measureFrom, measureTo time.Duration) (starved int, exhausted bool) {
+	lanes := r.w.Manifest.Spec.Lanes
+	end := r.start.Add(measureTo)
+	finished := 0
+	stop := time.NewTimer(time.Until(end))
+	defer stop.Stop()
+	for sent := 0; ; {
+		if r.cfg.Rate > 0 {
+			due := r.start.Add(time.Duration(float64(sent) / r.cfg.Rate * float64(time.Second)))
+			if !due.Before(end) || !sleepUntil(ctx, due) {
+				return starved, false
+			}
+		}
+		var lane int
+		select {
+		case lane = <-r.ready:
+		default:
+			// 所有序列都有交易在途。等其中一条确认。
+			if r.cfg.Rate > 0 && r.now() >= measureFrom {
+				starved++
+			}
+			select {
+			case lane = <-r.ready:
+			case <-stop.C:
+				return starved, false
+			case <-ctx.Done():
+				return starved, false
+			}
+		}
+		if !time.Now().Before(end) {
+			return starved, false
+		}
+		g := lane + r.laneNext[lane]*lanes
+		if g >= len(r.w.Entries) {
+			if finished++; finished == lanes-r.dead() {
+				return starved, true
+			}
+			continue
+		}
+		r.laneNext[lane]++
+		select {
+		case jobs <- g:
+			sent++
+		case <-ctx.Done():
+			return starved, false
+		}
+	}
+}
+
+func (r *runner) dead() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.deadLanes
+}
+
+func sleepUntil(ctx context.Context, t time.Time) bool {
+	d := time.Until(t)
+	if d <= 0 {
+		return ctx.Err() == nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+// submit 提交一笔交易。被节点拒绝时，它所在的序列不再继续。
+func (r *runner) submit(g int) {
+	st := &r.tx[g]
+	e := &r.w.Entries[g]
+	submit := r.now()
+	var res rpc.SubmitResult
+	err := r.clients[st.node].Call(rpc.MethodSubmit, rpc.SubmitParam{Tx: e.Raw}, &res)
+	ack := r.now()
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	st.sent, st.submit, st.ack, st.acked = true, submit, ack, true
+	if err != nil {
+		st.err = err.Error()
+		r.deadLanes++
+		return
+	}
+	if st.doneAll {
+		r.ready <- int(e.Lane)
+		return
+	}
+	r.outstanding++
+}
+
+type observation struct {
+	node    int
+	at      time.Duration
+	height  uint64
+	mempool int
+}
+
+func (r *runner) poll(ctx context.Context, n int, out chan<- observation) {
+	ticker := time.NewTicker(r.cfg.Poll)
+	defer ticker.Stop()
+	failures := 0
+	for {
+		var st rpc.Status
+		err := r.clients[n].Call(rpc.MethodStatus, nil, &st)
+		at := r.now()
+		if err != nil {
+			if failures++; failures == 20 && ctx.Err() == nil {
+				r.cfg.Logf("节点 %d 连续 20 次查询失败: %v", n, err)
+			}
+		} else {
+			failures = 0
+			select {
+			case out <- observation{node: n, at: at, height: st.Height, mempool: st.MempoolTxs}:
+			case <-ctx.Done():
+				return
+			}
+		}
+		select {
+		case <-ticker.C:
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+// observe 处理一次链头观察：取回新出的区块，记下各节点确认它的时刻，
+// 区块在所有节点上都确认之后，放行里面各笔交易所在的序列。
+func (r *runner) observe(o observation) {
+	r.mu.Lock()
+	if r.measuring && o.mempool > r.maxMempool[o.node] {
+		r.maxMempool[o.node] = o.mempool
+	}
+	fatal := r.fatal
+	r.mu.Unlock()
+	if fatal != nil || o.height <= r.nodeHeight[o.node] {
+		return
+	}
+	for h := r.fetched + 1; h <= o.height; h++ {
+		b, err := r.fetch(o.node, h)
+		if err != nil {
+			r.mu.Lock()
+			r.fatal = fmt.Errorf("取不到高度 %d 的区块: %w", h, err)
+			r.mu.Unlock()
+			return
+		}
+		bs := &blockState{info: *b, seen: make([]time.Duration, len(r.clients))}
+		for n := range bs.seen {
+			bs.seen[n] = -1
+		}
+		r.mu.Lock()
+		for _, id := range b.TxIDs {
+			if g, ok := r.ids[id]; ok {
+				r.tx[g].height = h
+				bs.txs = append(bs.txs, g)
+			}
+		}
+		r.mu.Unlock()
+		r.blocks[h] = bs
+		r.fetched = h
+	}
+	for h := r.nodeHeight[o.node] + 1; h <= o.height; h++ {
+		r.blocks[h].seen[o.node] = o.at
+	}
+	r.nodeHeight[o.node] = o.height
+
+	lowest := o.height
+	for _, h := range r.nodeHeight {
+		lowest = min(lowest, h)
+	}
+	if lowest <= r.doneUpTo {
+		return
+	}
+	r.mu.Lock()
+	for h := r.doneUpTo + 1; h <= lowest; h++ {
+		for _, g := range r.blocks[h].txs {
+			st := &r.tx[g]
+			st.doneAll = true
+			if st.acked && st.err == "" {
+				r.outstanding--
+				r.ready <- int(r.w.Entries[g].Lane)
+			}
+		}
+	}
+	r.mu.Unlock()
+	r.doneUpTo = lowest
+}
+
+func (r *runner) fetch(node int, height uint64) (*rpc.Block, error) {
+	var err error
+	for attempt := 0; attempt < 5; attempt++ {
+		var b rpc.Block
+		if err = r.clients[node].Call(rpc.MethodBlock, rpc.BlockParam{Height: &height}, &b); err == nil {
+			return &b, nil
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return nil, err
+}
+
+func (r *runner) metrics() ([]rpc.NodeMetrics, error) {
+	out := make([]rpc.NodeMetrics, len(r.clients))
+	errs := make([]error, len(r.clients))
+	var wg sync.WaitGroup
+	for n, c := range r.clients {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs[n] = c.Call(rpc.MethodMetrics, nil, &out[n])
+		}()
+	}
+	wg.Wait()
+	return out, errors.Join(errs...)
+}
+
+// Env 是运行压测工具的环境。
+type Env struct {
+	GoVersion   string            `json:"go_version"`
+	OSArch      string            `json:"os_arch"`
+	LogicalCPUs int               `json:"logical_cpus"`
+	Modules     map[string]string `json:"modules"`
+}
+
+func currentEnv() Env {
+	return Env{GoVersion: runtime.Version(), OSArch: runtime.GOOS + "/" + runtime.GOARCH, LogicalCPUs: runtime.NumCPU(), Modules: Modules()}
+}

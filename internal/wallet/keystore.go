@@ -6,6 +6,7 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
+	"crypto/sha3"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -45,6 +46,31 @@ func NewAccount(name string) (*Account, error) {
 		return nil, err
 	}
 	k, err := crypto.GenerateKEM()
+	if err != nil {
+		return nil, err
+	}
+	return assemble(name, m, s, k), nil
+}
+
+// DeriveAccount 从种子确定地导出一个账户：同一个种子总是得到同样的三把密钥
+// 和同一个地址。只用于生成可复现的实验负载，不要用它创建真实账户。
+func DeriveAccount(name string, seed []byte) (*Account, error) {
+	m, err := crypto.DeriveSigner(crypto.AlgMLDSA44, seed)
+	if err != nil {
+		return nil, err
+	}
+	s, err := crypto.DeriveSigner(crypto.AlgSLHDSA128s, seed)
+	if err != nil {
+		return nil, err
+	}
+	x := sha3.NewSHAKE256()
+	x.Write([]byte("rwa/v1/derive-kem"))
+	x.Write(seed)
+	kemSeed := make([]byte, crypto.KEMSeedSize)
+	if _, err := x.Read(kemSeed); err != nil {
+		return nil, err
+	}
+	k, err := crypto.NewKEM(kemSeed)
 	if err != nil {
 		return nil, err
 	}

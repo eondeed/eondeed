@@ -210,6 +210,11 @@ func (s *Server) dispatch(method string, params json.RawMessage) (any, *Error) {
 			}
 		}
 		return nil, &Error{CodeNotFound, "共识尚未启动"}
+	case MethodMetrics:
+		if s.backend == nil {
+			return nil, &Error{CodeNotFound, "这个节点不提供运行指标"}
+		}
+		return s.backend.Metrics(), nil
 	case MethodNetInfo:
 		info := NetInfo{}
 		if s.backend != nil {
@@ -326,6 +331,8 @@ func (s *Server) block(p BlockParam) (any, *Error) {
 		TxBytes: b.TxBytes(),
 		TxIDs:   make([]codec.Hash, 0, len(b.Txs)),
 	}
+	encoded := b.Encode()
+	out.BlockBytes, out.LastCommitBytes = len(encoded), len(b.LastCommit)
 	for _, raw := range b.Txs {
 		tx, err := types.DecodeTx(raw)
 		if err != nil {
@@ -344,7 +351,7 @@ func (s *Server) block(p BlockParam) (any, *Error) {
 		return nil, s.internal(err)
 	}
 	if p.Raw {
-		out.Raw = b.Encode()
+		out.Raw = encoded
 	}
 	return out, nil
 }

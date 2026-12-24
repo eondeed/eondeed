@@ -10,8 +10,11 @@ package crypto
 import (
 	"crypto/mldsa"
 	"crypto/rand"
+	"crypto/sha3"
 	"errors"
 	"fmt"
+	"sync/atomic"
+	"time"
 
 	"github.com/cloudflare/circl/sign/slhdsa"
 )
@@ -151,6 +154,35 @@ func GenerateSigner(alg AlgID) (*Signer, error) {
 	}
 }
 
+// DeriveSigner 从种子确定地导出一把密钥：同一个算法和种子总是得到同一把。
+// 只用于生成可复现的实验负载。钱包和验证者的密钥用 GenerateSigner。
+func DeriveSigner(alg AlgID, seed []byte) (*Signer, error) {
+	x := sha3.NewSHAKE256()
+	x.Write([]byte("rwa/v1/derive-signer"))
+	x.Write([]byte{byte(alg)})
+	x.Write(seed)
+	switch alg {
+	case AlgMLDSA44, AlgMLDSA65:
+		secret := make([]byte, MLDSASeedSize)
+		if _, err := x.Read(secret); err != nil {
+			return nil, err
+		}
+		return NewSigner(alg, secret)
+	case AlgSLHDSA128s:
+		_, priv, err := slhdsa.GenerateKey(x, slhdsa.SHA2_128s)
+		if err != nil {
+			return nil, err
+		}
+		secret, err := priv.MarshalBinary()
+		if err != nil {
+			return nil, err
+		}
+		return NewSigner(alg, secret)
+	default:
+		return nil, ErrUnknownAlg
+	}
+}
+
 // NewSigner 从私钥材料恢复签名器。
 // ML-DSA 的材料是 32 字节种子，SLH-DSA 的材料是 64 字节私钥。
 func NewSigner(alg AlgID, secret []byte) (*Signer, error) {
@@ -204,12 +236,36 @@ func (s *Signer) Sign(msg []byte, ctx string) ([]byte, error) {
 	return slhdsa.SignDeterministic(s.slh, slhdsa.NewMessage(msg), []byte(ctx))
 }
 
+// VerifyStat 是进程启动以来某个算法的验签次数和累计耗时。
+type VerifyStat struct {
+	Alg   AlgID
+	Count uint64
+	Nanos uint64
+}
+
+var verifyCount, verifyNanos [4]atomic.Uint64
+
+// VerifyStats 返回各算法的验签统计。计数覆盖本进程里所有的验签：
+// 交易、投票、提议和证书。耗时包含公钥解析。
+func VerifyStats() []VerifyStat {
+	out := make([]VerifyStat, 0, 3)
+	for _, alg := range []AlgID{AlgMLDSA44, AlgSLHDSA128s, AlgMLDSA65} {
+		out = append(out, VerifyStat{Alg: alg, Count: verifyCount[alg].Load(), Nanos: verifyNanos[alg].Load()})
+	}
+	return out
+}
+
 // Verify 检查 sig 是否是 pub 对 msg 在上下文 ctx 下的有效签名。
 // 公钥或签名长度不对、算法未知、验签不过都返回错误。
 func Verify(alg AlgID, pub, msg, sig []byte, ctx string) error {
 	if !alg.Valid() {
 		return ErrUnknownAlg
 	}
+	start := time.Now()
+	defer func() {
+		verifyCount[alg].Add(1)
+		verifyNanos[alg].Add(uint64(time.Since(start)))
+	}()
 	if len(pub) != alg.PubKeySize() {
 		return fmt.Errorf("crypto: %s 公钥应为 %d 字节，实际 %d", alg, alg.PubKeySize(), len(pub))
 	}

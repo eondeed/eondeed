@@ -2,6 +2,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"encoding/json"
@@ -140,16 +141,18 @@ func runInit(args []string) error {
 
 // genesisFlags 是 init 和 testnet 共用的创世参数。
 type genesisFlags struct {
-	allocs   allocFlag
-	interval *uint64
-	dualDays *uint64
-	maxBlock *uint64
+	allocs    allocFlag
+	allocFile *string
+	interval  *uint64
+	dualDays  *uint64
+	maxBlock  *uint64
 }
 
 func addGenesisFlags(fs *flag.FlagSet) *genesisFlags {
 	g := &genesisFlags{}
 	defaults := types.DefaultParams()
 	fs.Var(&g.allocs, "alloc", "创世分配，格式为 地址:金额，可重复。金额可写最小单位或带 rwc 后缀")
+	g.allocFile = fs.String("alloc-file", "", "创世分配文件：JSON 数组，每项有 address、balance，可带 keys（带了的账户在创世即已登记）。rwabench gen 生成的 accounts.json 就是这个格式")
 	g.interval = fs.Uint64("block-interval-ms", defaults.BlockIntervalMs, "出块间隔（毫秒）")
 	g.dualDays = fs.Uint64("dual-sig-min-days", defaults.DualSigMinDays, "触发双签的最小存证天数；0 表示从不双签，1 表示总是双签")
 	g.maxBlock = fs.Uint64("max-block-bytes", defaults.MaxBlockBytes, "区块内交易字节数上限")
@@ -183,6 +186,19 @@ func (g *genesisFlags) genesis(chainID string, vals []types.Validator) (*types.G
 			return nil, fmt.Errorf("--alloc %q: %w", a, err)
 		}
 		gen.Alloc = append(gen.Alloc, types.GenesisAccount{Address: addr, Balance: amount})
+	}
+	if *g.allocFile != "" {
+		data, err := os.ReadFile(*g.allocFile)
+		if err != nil {
+			return nil, err
+		}
+		var extra []types.GenesisAccount
+		dec := json.NewDecoder(bytes.NewReader(data))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&extra); err != nil {
+			return nil, fmt.Errorf("--alloc-file %s 无法解析: %w", *g.allocFile, err)
+		}
+		gen.Alloc = append(gen.Alloc, extra...)
 	}
 	if err := gen.Validate(); err != nil {
 		return nil, fmt.Errorf("创世配置无效: %w", err)
@@ -289,6 +305,7 @@ func runStart(args []string) error {
 		return err
 	}
 	defer st.Close()
+	st.SetLogger(log)
 	ccfg := chain.DefaultConfig()
 	ccfg.SigCacheSize = *sigCache
 	nd, err := node.New(node.Config{

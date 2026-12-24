@@ -17,9 +17,13 @@ type Client struct {
 	id   atomic.Uint64
 }
 
-// NewClient 创建指向 url 的客户端。
+// NewClient 创建指向 url 的客户端。连接会被复用；压测工具并发提交时
+// 同时打开的连接多，所以空闲连接的上限比标准库的默认值（2）高。
 func NewClient(url string) *Client {
-	return &Client{url: url, http: &http.Client{Timeout: 15 * time.Second}}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.MaxIdleConns = 512
+	tr.MaxIdleConnsPerHost = 256
+	return &Client{url: url, http: &http.Client{Timeout: 15 * time.Second, Transport: tr}}
 }
 
 // Call 调用一个方法并把结果解到 result。节点返回的错误以 *Error 形式返回。

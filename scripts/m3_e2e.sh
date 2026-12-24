@@ -2,7 +2,8 @@
 # M3 端到端验收：四个验证者各跑在一个容器里，用真实的 rwad 和 rwa 走一遍。
 #
 #   生成测试网 -> 启动四个容器 -> 核对四条链一致、每块带提交证书
-#   -> 仓单业务分别提交给不同的节点 -> 停掉一个验证者，换轮继续 -> 重启后追上
+#   -> 仓单业务分别提交给不同的节点 -> 交易广播到其余节点的交易池
+#   -> 停掉一个验证者，换轮继续 -> 重启后追上
 #   -> 2 对 2 分区，停止确认 -> 恢复后收敛 -> 强杀并重启，不双投 -> 从创世重放
 #
 # 需要 Docker 和 Docker Compose。测试网占用 10.77.0.0/24 网段和宿主机
@@ -199,6 +200,28 @@ for i in "${NODES[@]}"; do
 done
 rwa_n 0 asset audit "$ASSET" >"$WORK/out.txt" || fail "node0 上的审计核验没有通过：$(cat "$WORK/out.txt")"
 ok "签发交给 node1，转移交给 node2，四个节点上持有人都是 bob，高度 $TR_H 的状态根相同；node0 上审计核验通过"
+
+step "交易广播：交给一个节点的交易，出块之前就在其余节点的交易池里"
+# 只看最后是否确认是查不出广播问题的：交易交给谁，等它轮到出块时照样会打包。
+# 所以直接问其余三个节点：这笔交易是不是在它们的交易池里等着。碰巧已经出块的
+# 那一次不算数，换一笔再试。
+SEEN=0
+for attempt in 1 2 3 4 5 6; do
+  TXID="$(rwa_n 0 --json pay --from alice --to bob --amount 1rwc | field txid)"
+  [[ -n "$TXID" ]] || fail "node0 没有接受转账"
+  for _ in 1 2 3 4 5; do
+    SEEN=0
+    for i in 1 2 3; do
+      [[ "$(rwa_n "$i" --json tx "$TXID" 2>/dev/null | field status)" == "pending" ]] && SEEN=$((SEEN + 1))
+    done
+    (( SEEN == 3 )) && break
+    [[ "$(rwa_n 0 --json tx "$TXID" 2>/dev/null | field status)" == "confirmed" ]] && break
+    sleep 0.05
+  done
+  (( SEEN == 3 )) && break
+done
+(( SEEN == 3 )) || fail "交给 node0 的转账没有出现在其余三个节点的交易池里（试了 $attempt 笔），交易没有广播出去"
+ok "交给 node0 的转账在确认之前已经在 node1、node2、node3 的交易池里（第 $attempt 笔）"
 
 step "停掉一个验证者：轮到它提议的高度换轮后继续"
 H0="$(max_height "${NODES[@]}")"

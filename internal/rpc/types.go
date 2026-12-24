@@ -31,6 +31,7 @@ const (
 
 	MethodConsensus = "consensus_state"
 	MethodNetInfo   = "net_info"
+	MethodMetrics   = "node_metrics"
 )
 
 // 错误码。前四个是 JSON-RPC 2.0 规定的，后面是本项目自定义的。
@@ -98,6 +99,48 @@ type Backend interface {
 	// ConsensusState 在共识尚未启动时返回 nil。
 	ConsensusState() *ConsensusState
 	NetInfo() NetInfo
+	Metrics() NodeMetrics
+}
+
+// NodeMetrics 是 node_metrics 的结果。各项都是进程启动以来的累计值，
+// 实验工具在测量窗口的两端各取一次，相减得到窗口内的用量。
+type NodeMetrics struct {
+	UptimeMs uint64 `json:"uptime_ms"`
+	// CPUUserMs 和 CPUSysMs 是进程占用的 CPU 时间，所有线程相加。
+	CPUUserMs uint64 `json:"cpu_user_ms"`
+	CPUSysMs  uint64 `json:"cpu_sys_ms"`
+	CPUs      int    `json:"cpus"`
+	// DiskBytes 是数据库在磁盘上占用的字节数。
+	DiskBytes uint64 `json:"disk_bytes"`
+	// P2PInBytes 和 P2POutBytes 是节点间各协议收发的字节数，
+	// 不含加密和多路复用的开销，也不含 RPC。
+	P2PInBytes  uint64          `json:"p2p_in_bytes"`
+	P2POutBytes uint64          `json:"p2p_out_bytes"`
+	Protocols   []ProtocolBytes `json:"protocols"`
+	// SigVerify 是各算法的验签次数和累计耗时，包含共识消息的验签。
+	SigVerify    []SigVerify `json:"sig_verify"`
+	SigCacheSize int         `json:"sigcache_size"`
+	// 磁盘同步写入：每个区块一次，每条共识签名记录一次。SyncMaxMs 是启动以来
+	// 最久的一次，不能相减。DBStalls 是数据库因落盘跟不上而暂停写入的次数。
+	SyncWrites uint64 `json:"sync_writes"`
+	SyncMs     uint64 `json:"sync_ms"`
+	SyncMaxMs  uint64 `json:"sync_max_ms"`
+	DBStalls   uint64 `json:"db_stalls"`
+	DBStallMs  uint64 `json:"db_stall_ms"`
+}
+
+// ProtocolBytes 是一个节点间协议收发的字节数。
+type ProtocolBytes struct {
+	Protocol string `json:"protocol"`
+	In       uint64 `json:"in_bytes"`
+	Out      uint64 `json:"out_bytes"`
+}
+
+// SigVerify 是一个签名算法的验签统计。
+type SigVerify struct {
+	Alg     string `json:"alg"`
+	Count   uint64 `json:"count"`
+	TotalUs uint64 `json:"total_us"`
 }
 
 // ChainParams 是 chain_params 的结果。
@@ -280,7 +323,11 @@ type Block struct {
 	Header  types.Header `json:"header"`
 	TxCount int          `json:"tx_count"`
 	TxBytes uint64       `json:"tx_bytes"`
-	TxIDs   []codec.Hash `json:"txids"`
+	// BlockBytes 是整个区块的编码长度。LastCommitBytes 是其中上一块提交证书
+	// 占的部分，第 1 块为 0。
+	BlockBytes      int          `json:"block_bytes"`
+	LastCommitBytes int          `json:"last_commit_bytes"`
+	TxIDs           []codec.Hash `json:"txids"`
 	// Commit 是确认这个区块的提交证书的摘要。证书本身在下一个区块里。
 	Commit *BlockCommit   `json:"commit,omitempty"`
 	Raw    codec.HexBytes `json:"raw,omitempty"`
