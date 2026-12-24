@@ -1,11 +1,21 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { nodeErrorText } from "./client";
-import { formatAmount, formatBytes, formatDuration, retentionLabel, shortHash, splitHash, timeAgo } from "./format";
+import { consensusStepLabel, formatAmount, formatBytes, formatDuration, retentionLabel, shortHash, splitHash, timeAgo } from "./format";
 import { getLang, setLang } from "./i18n";
 import { createMockApi } from "./mock";
 
 it("默认语言是英文", () => {
   expect(getLang()).toBe("en");
+});
+
+it("节点会返回的共识阶段都有两种语言的名字", () => {
+  // 与 internal/consensus/types.go 的 Step.String 一致。
+  for (const step of ["new-height", "propose", "prevote", "precommit", "unknown"]) {
+    setLang("zh");
+    expect(consensusStepLabel(step)).toMatch(/^\p{Script=Han}+$/u);
+    setLang("en");
+    expect(consensusStepLabel(step)).toMatch(/^[A-Z][a-z ]+$/);
+  }
 });
 
 describe("formatAmount", () => {

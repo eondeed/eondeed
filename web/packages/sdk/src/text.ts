@@ -20,7 +20,7 @@ const zh = {
   txType: { REGISTER: "登记", PAY: "转账", ISSUE: "签发", TRANSFER: "转让", REDEEM: "核销" },
   tier: { single: "单签", dual: "双签" },
   status: { active: "有效", redeemed: "已核销" },
-  consensusStep: { propose: "提议", prevote: "预投票", precommit: "预提交", commit: "确认" },
+  consensusStep: { "new-height": "等待开始", propose: "提议", prevote: "预投票", precommit: "预提交", commit: "确认", unknown: "未知阶段" },
   sigRole: {
     "ML-DSA-44": "每笔交易都带",
     "SLH-DSA-SHA2-128s": "长期仓单加签",
@@ -52,7 +52,7 @@ const en: typeof zh = {
   txType: { REGISTER: "Register", PAY: "Payment", ISSUE: "Issue", TRANSFER: "Transfer", REDEEM: "Redeem" },
   tier: { single: "Single-signed", dual: "Dual-signed" },
   status: { active: "Active", redeemed: "Redeemed" },
-  consensusStep: { propose: "Propose", prevote: "Prevote", precommit: "Precommit", commit: "Commit" },
+  consensusStep: { "new-height": "Waiting to start", propose: "Propose", prevote: "Prevote", precommit: "Precommit", commit: "Commit", unknown: "Unknown step" },
   sigRole: {
     "ML-DSA-44": "On every transaction",
     "SLH-DSA-SHA2-128s": "Added for long-term receipts",
