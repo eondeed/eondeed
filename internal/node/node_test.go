@@ -757,3 +757,53 @@ func TestNetworkResendAfterReconnect(t *testing.T) {
 	}
 	c.stopAll()
 }
+
+// 四个节点一起停下，只回来三个：不论缺的是哪一个，剩下的三个都能继续出块；
+// 第四个回来之后追上，全程没有节点对同一位置签出不同内容。
+//
+// 停下的时刻各不相同，有的落在提议之后、确认之前，那时节点各自带着锁。
+// 锁定区块的提议者没回来时，其余节点要靠自己记下的区块正文把它重新提出来。
+// 各种锁的状态由共识仿真测试逐一构造，这里是在真实的网络和存储上走一遍。
+func TestNetworkAllRestartOneMissing(t *testing.T) {
+	c := newCluster(t, 4)
+	c.startAll()
+	c.startObserver()
+	c.waitHeight(3, 30*time.Second, c.all()...)
+	alice, bob := c.users[0], c.users[1]
+
+	for cycle := 0; cycle < 4; cycle++ {
+		missing := cycle
+		// 池里留一笔交易，让停下时正在进行的区块不是空的。
+		tx := c.pay(alice, uint64(cycle), bob.Address, types.UnitsPerRWC)
+		if _, err := c.m[(cycle+1)%4].node.SubmitTx(tx.Raw()); err != nil {
+			t.Fatalf("第 %d 轮提交交易: %v", cycle, err)
+		}
+		time.Sleep(time.Duration(40+cycle*90) * time.Millisecond)
+		for i := range c.m {
+			c.stop(i)
+		}
+		before := c.maxHeight()
+		var back []int
+		for i := range c.m {
+			if i != missing {
+				c.start(i)
+				back = append(back, i)
+			}
+		}
+		c.waitHeight(before+2, 120*time.Second, back...)
+		c.start(missing)
+		c.waitHeight(c.maxHeight()+1, 60*time.Second, c.all()...)
+		t.Logf("第 %d 轮：停在高度 %d，节点 %d 缺席时其余三个继续出块，它回来后追上", cycle, before, missing)
+	}
+	target := c.maxHeight() + 2
+	c.waitHeight(target, 60*time.Second, c.all()...)
+	c.checkChains(target)
+	c.noEquivocation()
+	for i := range c.m {
+		acc, err := c.m[i].node.Chain.View().Account(alice.Address)
+		if err != nil || acc.Nonce != 4 {
+			t.Fatalf("节点 %d 上四笔交易应当都已确认，实际序号 %d（%v）", i, acc.Nonce, err)
+		}
+	}
+	c.stopAll()
+}
