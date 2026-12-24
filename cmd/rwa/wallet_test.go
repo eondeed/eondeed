@@ -1,0 +1,546 @@
+package main
+
+// 钱包命令的测试：一条内存里的链，前面接一个真实的 RPC 服务，命令照常执行。
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"eondeed/internal/chain"
+	"eondeed/internal/crypto"
+	"eondeed/internal/material"
+	"eondeed/internal/rpc"
+	"eondeed/internal/store"
+	"eondeed/internal/types"
+	"eondeed/internal/wallet"
+)
+
+// testNode 是一条单验证者的内存链和它的 RPC 服务。
+type testNode struct {
+	t     *testing.T
+	gen   *types.Genesis
+	op    types.Address
+	key   *crypto.Signer
+	chain *chain.Chain
+	url   string
+	clock int64
+}
+
+func (n *testNode) mine() {
+	n.t.Helper()
+	n.clock += 2000
+	b, err := n.chain.BuildBlock(n.op, n.clock)
+	if err != nil {
+		n.t.Fatal(err)
+	}
+	cm, err := types.SignCommit(n.gen.ChainID, b.Header.Height, 0, b.Header.ID(), map[types.Address]*crypto.Signer{n.op: n.key})
+	if err != nil {
+		n.t.Fatal(err)
+	}
+	if err := n.chain.CommitBlock(b, cm); err != nil {
+		n.t.Fatal(err)
+	}
+}
+
+func (n *testNode) balance(addr types.Address) uint64 {
+	n.t.Helper()
+	acc, err := n.chain.View().Account(addr)
+	if err != nil {
+		n.t.Fatal(err)
+	}
+	return acc.Balance
+}
+
+// walletEnv 是一个钱包目录、里面的账户 alice，和同一份创世配置下的节点。
+type walletEnv struct {
+	t    *testing.T
+	ap   *app
+	acc  *wallet.Account
+	gen  *types.Genesis
+	op   types.Address
+	key  *crypto.Signer
+	home string
+}
+
+func newWalletEnv(t *testing.T) *walletEnv {
+	t.Helper()
+	old := probeGap
+	probeGap = time.Millisecond
+	t.Cleanup(func() { probeGap = old })
+
+	home := t.TempDir()
+	ap := &app{home: home, jsonOut: true}
+	ks, err := ap.keystore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	acc, err := wallet.NewAccount("alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("RWA_PASSWORD", "only-for-this-test")
+	if err := ks.Save(acc, []byte("only-for-this-test")); err != nil {
+		t.Fatal(err)
+	}
+	key, err := crypto.GenerateSigner(crypto.AlgMLDSA65)
+	if err != nil {
+		t.Fatal(err)
+	}
+	op := types.Address{1}
+	gen := &types.Genesis{
+		ChainID: "wallet-test", TimeMs: 1000, Params: types.DefaultParams(),
+		Validators: []types.Validator{{Operator: op, ConsensusPub: key.Public(), Power: 1}},
+		Alloc:      []types.GenesisAccount{{Address: acc.Address, Balance: 10_000_000_000_000_000, Keys: &acc.Keys}},
+	}
+	return &walletEnv{t: t, ap: ap, acc: acc, gen: gen, op: op, key: key, home: home}
+}
+
+// node 启动一个新节点。同一个环境里的节点创世相同，但互不相连。
+func (e *walletEnv) node() *testNode {
+	e.t.Helper()
+	st, err := store.OpenMem()
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	e.t.Cleanup(func() { st.Close() })
+	c, err := chain.Open(st, e.gen, chain.DefaultConfig())
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	svr := httptest.NewServer(rpc.NewServer(c, 0, nil))
+	e.t.Cleanup(svr.Close)
+	return &testNode{t: e.t, gen: e.gen, op: e.op, key: e.key, chain: c, url: svr.URL, clock: 1000}
+}
+
+// run 执行一条钱包命令，返回它的标准输出和错误。
+func (e *walletEnv) run(cmd string, args ...string) (string, error) {
+	e.t.Helper()
+	f, err := os.CreateTemp(e.t.TempDir(), "stdout")
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	defer f.Close()
+	prev := os.Stdout
+	os.Stdout = f
+	runErr := e.ap.run(cmd, args)
+	os.Stdout = prev
+	if _, err := f.Seek(0, 0); err != nil {
+		e.t.Fatal(err)
+	}
+	out, err := io.ReadAll(f)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return string(out), runErr
+}
+
+func (e *walletEnv) mustRun(cmd string, args ...string) map[string]any {
+	e.t.Helper()
+	out, err := e.run(cmd, args...)
+	if err != nil {
+		e.t.Fatalf("rwa %s %v: %v", cmd, args, err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal([]byte(out), &m); err != nil {
+		e.t.Fatalf("rwa %s 的输出不是 JSON 对象: %v\n%s", cmd, err, out)
+	}
+	return m
+}
+
+func (e *walletEnv) pendingCount() int {
+	e.t.Helper()
+	all, err := e.ap.listPending()
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return len(all)
+}
+
+func (e *walletEnv) writeDoc(name, content string) string {
+	e.t.Helper()
+	path := filepath.Join(e.home, name)
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		e.t.Fatal(err)
+	}
+	return path
+}
+
+// 已确认仓单的资料包不会被之后的签发覆盖或删除。
+//
+// 第一张仓单在节点 A 上确认。然后向同一条链上还没同步的节点 B 再签发：
+// B 报告的序号还是原来那个，算出来的资产 ID 相同，资料包的默认文件名也相同。
+func TestIssueNeverOverwritesPackage(t *testing.T) {
+	e := newWalletEnv(t)
+	a, lagging := e.node(), e.node()
+	doc := e.writeDoc("doc.json", `{"qty":20}`)
+	args := []string{"issue", "--from", "alice", "--holder", "alice", "--days", "365", "--doc", doc}
+
+	e.ap.rpcURL = a.url
+	first := e.mustRun("asset", args...)
+	a.mine()
+	id := types.NewAssetID(e.gen.ChainID, e.acc.Address, 0)
+	onchain, err := a.chain.AssetAt(id, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path, _ := first["package"].(string)
+	check := func(when string) {
+		t.Helper()
+		pkg, err := material.LoadPackage(path)
+		if err != nil {
+			t.Fatalf("%s：第一张仓单的资料包读不出来了: %v", when, err)
+		}
+		if pkg.Commitment != onchain.Commitment {
+			t.Fatalf("%s：第一张仓单的资料包被换成了别的内容", when)
+		}
+	}
+	check("签发之后")
+
+	e.ap.rpcURL = lagging.url
+	// 节点明确拒绝（手续费高过余额）。
+	if _, err := e.run("asset", append(args, "--tip", "20000000000000000")...); err == nil {
+		t.Fatal("余额不够付手续费，节点却接受了")
+	}
+	check("向落后的节点重试被拒绝之后")
+	left, _ := filepath.Glob(filepath.Join(e.home, "packages", "*.json"))
+	if len(left) != 1 {
+		t.Fatalf("被拒绝的那次签发应当只清掉它自己新建的文件，现在目录里有 %v", left)
+	}
+
+	// 落后的节点接受了重试：新的资料包另存，原来的不动。
+	second := e.mustRun("asset", append(args, "--new")...)
+	check("向落后的节点重试被接受之后")
+	other, _ := second["package"].(string)
+	if other == "" || other == path {
+		t.Fatalf("第二次签发的资料包应当另存，实际 %q", other)
+	}
+	if pkg, err := material.LoadPackage(other); err != nil || pkg.Commitment == onchain.Commitment {
+		t.Fatalf("另存的资料包不对: %v", err)
+	}
+
+	// 用 --out 指定已有的文件时拒绝。
+	if _, err := e.run("asset", append(args, "--new", "--out", path)...); err == nil || !strings.Contains(err.Error(), "已存在") {
+		t.Fatalf("--out 指向已有的资料包时应当拒绝，实际 %v", err)
+	}
+	check("--out 指向它之后")
+}
+
+// 审计命令里用户给出的条件都要核对，对不上就不能输出通过。
+func TestAuditHonorsFlags(t *testing.T) {
+	e := newWalletEnv(t)
+	n := e.node()
+	e.ap.rpcURL = n.url
+	doc := e.writeDoc("doc.json", `{"qty":20}`)
+	issued := e.mustRun("asset", "issue", "--from", "alice", "--holder", "alice", "--days", "365", "--doc", doc)
+	n.mine()
+	id, _ := issued["asset_id"].(string)
+	bundle := filepath.Join(e.home, "bundle.json")
+	good := e.mustRun("asset", "audit", id, "--out", bundle)
+	root, _ := good["state_root"].(string)
+	zero := strings.Repeat("0", 96)
+
+	for _, tc := range []struct {
+		name string
+		args []string
+		ok   bool
+	}{
+		{"在线，状态根不对", []string{"audit", id, "--root", zero}, false},
+		{"在线，状态根正确", []string{"audit", id, "--root", root}, true},
+		{"在线，高度正确", []string{"audit", id, "--height", "1"}, true},
+		{"证据包，高度不对", []string{"audit", "--file", bundle, "--height", "17"}, false},
+		{"证据包，高度正确", []string{"audit", "--file", bundle, "--height", "1"}, true},
+		{"证据包，状态根不对", []string{"audit", "--file", bundle, "--root", zero}, false},
+		{"证据包，状态根正确", []string{"audit", "--file", bundle, "--root", root}, true},
+		{"证据包，向节点比对区块头", []string{"audit", "--file", bundle}, true},
+	} {
+		out, err := e.run("asset", tc.args...)
+		switch {
+		case tc.ok && err != nil:
+			t.Errorf("%s：应当通过，实际 %v", tc.name, err)
+		case !tc.ok && err == nil:
+			t.Errorf("%s：应当失败，却输出了 %s", tc.name, out)
+		case !tc.ok && strings.Contains(out, `"valid": true`):
+			t.Errorf("%s：失败了却仍然输出了通过", tc.name)
+		}
+	}
+	checks, _ := good["checks"].(map[string]any)
+	if checks["step_headers"] != "same_node_as_evidence" || checks["state_root_source"] != "node" {
+		t.Errorf("在线审计应当说明区块头取自同一个节点，实际 %v", checks)
+	}
+}
+
+// 超过 2^53 的金额在查询结果里不能变。
+func TestTxQueryKeepsLargeAmount(t *testing.T) {
+	e := newWalletEnv(t)
+	n := e.node()
+	e.ap.rpcURL = n.url
+	const amount = 9007199254740993
+	sent := e.mustRun("pay", "--from", "alice", "--to", e.op.String(), "--amount", "9007199254740993")
+	n.mine()
+	txid, _ := sent["txid"].(string)
+	out, err := e.run("tx", txid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, `"amount": 9007199254740993`) {
+		t.Fatalf("查询结果里的金额不是原值:\n%s", out)
+	}
+	var view struct{ Payload rpc.PayView }
+	if err := json.Unmarshal([]byte(out), &view); err != nil || view.Payload.Amount != amount {
+		t.Fatalf("查询结果里的金额是 %d: %v", view.Payload.Amount, err)
+	}
+}
+
+// lossy 是放在节点前面的一层转发，用来模拟答复丢失和请求丢失。
+type lossy struct {
+	real http.Handler
+	// submitArrives 为 false 时，提交请求到不了节点。
+	submitArrives atomic.Bool
+	// submitAnswers 为 false 时，提交请求得不到答复，别的请求正常。
+	submitAnswers atomic.Bool
+	// cutAtSubmit 为 true 时，连接在提交那一刻断开：提交得不到答复，
+	// 之后的任何请求也得不到答复，直到 restore。
+	cutAtSubmit atomic.Bool
+	cut         atomic.Bool
+}
+
+func (l *lossy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	data, _ := io.ReadAll(r.Body)
+	r.Body = io.NopCloser(bytes.NewReader(data))
+	var msg struct{ Method string }
+	_ = json.Unmarshal(data, &msg)
+	isSubmit := msg.Method == rpc.MethodSubmit
+	if isSubmit && l.cutAtSubmit.Load() {
+		l.cut.Store(true)
+	}
+	if isSubmit && !l.submitArrives.Load() {
+		return // 空答复：客户端读不出结果
+	}
+	if l.cut.Load() || (isSubmit && !l.submitAnswers.Load()) {
+		l.real.ServeHTTP(httptest.NewRecorder(), r)
+		return
+	}
+	l.real.ServeHTTP(w, r)
+}
+
+// restore 让网络恢复正常。
+func (l *lossy) restore() {
+	l.submitArrives.Store(true)
+	l.submitAnswers.Store(true)
+	l.cutAtSubmit.Store(false)
+	l.cut.Store(false)
+}
+
+func (e *walletEnv) lossyNode() (*testNode, *lossy) {
+	n := e.node()
+	l := &lossy{real: rpc.NewServer(n.chain, 0, nil)}
+	l.restore()
+	svr := httptest.NewServer(l)
+	e.t.Cleanup(svr.Close)
+	e.ap.rpcURL = svr.URL
+	return n, l
+}
+
+// 提交的答复丢了，但节点还连得上：钱包查一下就知道交易到了，照常给出回执。
+func TestLostAnswerResolvedByQuery(t *testing.T) {
+	e := newWalletEnv(t)
+	n, l := e.lossyNode()
+	dest := types.Address{9}
+	l.submitAnswers.Store(false)
+	receipt := e.mustRun("pay", "--from", "alice", "--to", dest.String(), "--amount", "1000")
+	if receipt["txid"] == nil {
+		t.Fatal("回执里没有交易 ID")
+	}
+	if e.pendingCount() != 0 {
+		t.Fatal("结果已经清楚了，钱包里不该还留着这笔交易")
+	}
+	n.mine()
+	if got := n.balance(dest); got != 1000 {
+		t.Fatalf("收款方应收到 1000，实际 %d", got)
+	}
+}
+
+// 提交之后节点完全没有答复：结果未知。重新执行同样的命令不会变成两笔。
+func TestUnknownResultThenRerun(t *testing.T) {
+	for _, arrived := range []bool{true, false} {
+		name := "交易其实到了节点"
+		if !arrived {
+			name = "交易没有到节点"
+		}
+		t.Run(name, func(t *testing.T) {
+			e := newWalletEnv(t)
+			n, l := e.lossyNode()
+			dest := types.Address{9}
+			cmd := []string{"--from", "alice", "--to", dest.String(), "--amount", "1000"}
+
+			l.submitArrives.Store(arrived)
+			l.cutAtSubmit.Store(true)
+			_, err := e.run("pay", cmd...)
+			var unknown *unknownResult
+			if !errors.As(err, &unknown) {
+				t.Fatalf("应当报告结果未知，实际 %v", err)
+			}
+			if !strings.Contains(err.Error(), unknown.id.String()) {
+				t.Fatal("结果未知的错误里没有给出交易 ID")
+			}
+			if e.pendingCount() != 1 {
+				t.Fatal("结果未知的交易应当留在钱包里")
+			}
+			if count, _ := n.chain.Pool().Stats(); (count == 1) != arrived {
+				t.Fatalf("场景没有搭起来：交易池里有 %d 笔", count)
+			}
+
+			// 节点还是没有答复时，重跑不能绕过去发新的。
+			if _, err := e.run("pay", cmd...); err == nil {
+				t.Fatal("问不清上一笔的结果，却又发了一笔")
+			}
+			if count, _ := n.chain.Pool().Stats(); count > 1 {
+				t.Fatalf("交易池里出现了 %d 笔", count)
+			}
+
+			// 网络恢复。重跑同样的命令：到了的不再发，没到的原样重发。
+			l.restore()
+			again := e.mustRun("pay", cmd...)
+			if again["txid"] != unknown.id.String() {
+				t.Fatalf("重跑应当接着处理原来那笔 %s，实际 %v", unknown.id.Short(), again["txid"])
+			}
+			if e.pendingCount() != 0 {
+				t.Fatal("结果清楚之后，钱包里不该还留着这笔交易")
+			}
+			n.mine()
+			if got := n.balance(dest); got != 1000 {
+				t.Fatalf("同一个请求执行了两次命令，收款方应收到 1000，实际 %d", got)
+			}
+
+			// 这时再执行一次，才是另一笔付款。
+			e.mustRun("pay", cmd...)
+			n.mine()
+			if got := n.balance(dest); got != 2000 {
+				t.Fatalf("明确再付一次之后收款方应有 2000，实际 %d", got)
+			}
+		})
+	}
+}
+
+// 结果未知之后做别的操作：先说明那一笔的状态，再照常执行。加 --new 时
+// 即使是同样的请求也另发一笔。
+func TestUnknownResultThenOtherRequest(t *testing.T) {
+	e := newWalletEnv(t)
+	n, l := e.lossyNode()
+	dest := types.Address{9}
+	cmd := []string{"--from", "alice", "--to", dest.String(), "--amount", "1000"}
+	l.cutAtSubmit.Store(true)
+	if _, err := e.run("pay", cmd...); err == nil {
+		t.Fatal("应当报告结果未知")
+	}
+	l.restore()
+
+	// 另一个金额是另一个请求：两笔都生效。
+	e.mustRun("pay", "--from", "alice", "--to", dest.String(), "--amount", "5")
+	if e.pendingCount() != 0 {
+		t.Fatal("上一笔的结果已经问清楚，钱包里不该还留着它")
+	}
+	n.mine()
+	if got := n.balance(dest); got != 1005 {
+		t.Fatalf("两个不同的请求都应生效，收款方应有 1005，实际 %d", got)
+	}
+
+	// 再来一次结果未知，然后用 --new 明确另发一笔。
+	l.cutAtSubmit.Store(true)
+	if _, err := e.run("pay", cmd...); err == nil {
+		t.Fatal("应当报告结果未知")
+	}
+	l.restore()
+	e.mustRun("pay", append(cmd, "--new")...)
+	n.mine()
+	if got := n.balance(dest); got != 3005 {
+		t.Fatalf("--new 应当另发一笔，收款方应有 3005，实际 %d", got)
+	}
+}
+
+// 结果未知的签发：重跑接着用原来的交易和原来的资料包，不另造一张仓单。
+func TestUnknownResultIssueKeepsPackage(t *testing.T) {
+	e := newWalletEnv(t)
+	n, l := e.lossyNode()
+	doc := e.writeDoc("doc.json", `{"qty":20}`)
+	args := []string{"issue", "--from", "alice", "--holder", "alice", "--days", "365", "--doc", doc}
+	l.submitArrives.Store(false)
+	l.cutAtSubmit.Store(true)
+	_, err := e.run("asset", args...)
+	var unknown *unknownResult
+	if !errors.As(err, &unknown) {
+		t.Fatalf("应当报告结果未知，实际 %v", err)
+	}
+	pkgs, _ := filepath.Glob(filepath.Join(e.home, "packages", "*.json"))
+	if len(pkgs) != 1 {
+		t.Fatalf("结果未知时资料包应当留着，实际 %v", pkgs)
+	}
+	l.restore()
+	again := e.mustRun("asset", args...)
+	if again["txid"] != unknown.id.String() || again["package"] != pkgs[0] {
+		t.Fatalf("重跑应当沿用原来的交易和资料包，实际 %v", again)
+	}
+	n.mine()
+	now, _ := filepath.Glob(filepath.Join(e.home, "packages", "*.json"))
+	if len(now) != 1 {
+		t.Fatalf("重跑不该再生成资料包，实际 %v", now)
+	}
+	id := types.NewAssetID(e.gen.ChainID, e.acc.Address, 0)
+	onchain, err := n.chain.AssetAt(id, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pkg, err := material.LoadPackage(pkgs[0]); err != nil || pkg.Commitment != onchain.Commitment {
+		t.Fatalf("资料包与链上的承诺对不上: %v", err)
+	}
+}
+
+// 同一笔交易重复提交给节点不算错；已经确认的也一样。
+func TestResubmitIsIdempotent(t *testing.T) {
+	e := newWalletEnv(t)
+	n := e.node()
+	tx, err := e.acc.Pay(e.gen.ChainID, 0, types.Address{9}, 1000, wallet.FeeInputs{BaseFee: e.gen.Params.BaseFee})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := rpc.NewClient(n.url)
+	for i, want := range []string{"", rpc.TxPending, rpc.TxPending} {
+		var res rpc.SubmitResult
+		if err := c.Call(rpc.MethodSubmit, rpc.SubmitParam{Tx: tx.Raw()}, &res); err != nil {
+			t.Fatalf("第 %d 次提交: %v", i+1, err)
+		}
+		if res.TxID != tx.ID() || res.Status != want {
+			t.Fatalf("第 %d 次提交应返回状态 %q，实际 %q", i+1, want, res.Status)
+		}
+	}
+	if count, _ := n.chain.Pool().Stats(); count != 1 {
+		t.Fatalf("重复提交后交易池里应当只有 1 笔，实际 %d", count)
+	}
+	n.mine()
+	var res rpc.SubmitResult
+	if err := c.Call(rpc.MethodSubmit, rpc.SubmitParam{Tx: tx.Raw()}, &res); err != nil || res.Status != rpc.TxConfirmed {
+		t.Fatalf("已确认的交易再提交应返回 confirmed，实际 %q %v", res.Status, err)
+	}
+	n.mine()
+	if got := n.balance(types.Address{9}); got != 1000 {
+		t.Fatalf("重复提交不该让交易执行两次，收款方有 %d", got)
+	}
+	// 序号用过了、但不是这笔交易用掉的：照常拒绝。
+	other, err := e.acc.Pay(e.gen.ChainID, 0, types.Address{9}, 7, wallet.FeeInputs{BaseFee: e.gen.Params.BaseFee})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Call(rpc.MethodSubmit, rpc.SubmitParam{Tx: other.Raw()}, &res); err == nil {
+		t.Fatal("序号已被别的交易用掉，节点却接受了")
+	}
+}

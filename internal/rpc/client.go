@@ -63,7 +63,11 @@ func (c *Client) Call(method string, params, result any) error {
 	if result == nil {
 		return nil
 	}
-	if err := json.Unmarshal(env.Result, result); err != nil {
+	// 结果里没有固定类型的部分（例如交易的载荷）按原样保留数字。默认的做法是
+	// 把它们解成浮点数，超过 2^53 的金额再输出时末位会变。
+	dec := json.NewDecoder(bytes.NewReader(env.Result))
+	dec.UseNumber()
+	if err := dec.Decode(result); err != nil {
 		return fmt.Errorf("结果无法解析: %w", err)
 	}
 	return nil

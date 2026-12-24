@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -152,6 +153,73 @@ func TestCanonicalizeRejects(t *testing.T) {
 	// 负数和 64 位无符号上限是允许的。
 	if _, err := Canonicalize([]byte(`{"a": -5, "b": 18446744073709551615}`)); err != nil {
 		t.Fatalf("合法的整数被拒绝: %v", err)
+	}
+}
+
+// 同一个对象里重复的键要拒绝，并指出位置。标准库的做法是后一个盖掉前一个：
+// 资料写着数量 10 和数量 20，算出的承诺却和只写数量 20 的一样。
+func TestCanonicalizeRejectsDuplicateKeys(t *testing.T) {
+	for doc, where := range map[string]string{
+		`{"数量": 10, "数量": 20}`:                          `"数量"`,
+		`{"货物": {"数量": 10, "单位": "千克", "数量": 20}}`:      `"货物.数量"`,
+		`{"货物": [{"品名": "铜"}, {"品名": "铝", "品名": "铝"}]}`: `"货物[1].品名"`,
+		`{"a": 1, "b": {"a": 2}, "a": 1}`:               `"a"`,
+	} {
+		_, err := Canonicalize([]byte(doc))
+		if err == nil {
+			t.Fatalf("%s：重复的键应被拒绝", doc)
+		}
+		if !strings.Contains(err.Error(), where) {
+			t.Fatalf("%s：错误里应指出 %s，实际 %v", doc, where, err)
+		}
+	}
+	// 不同对象里同名的键、数组里相同的值都不算重复。
+	ok := `{"a": 1, "b": {"a": 2}, "c": [{"a": 3}, {"a": 3}], "d": [1, 1]}`
+	if _, err := Canonicalize([]byte(ok)); err != nil {
+		t.Fatalf("合法的资料被拒绝: %v", err)
+	}
+	// 明文资料文件走的是同一条路。
+	plain := PlainFile{Salt: make([]byte, SaltSize), Document: json.RawMessage(`{"数量": 10, "数量": 20}`)}
+	if _, err := plain.Content(); err == nil {
+		t.Fatal("明文资料文件里重复的键应被拒绝")
+	}
+}
+
+// 新签发的资料包只能存成新文件；已有的文件不会被它盖掉。
+// 追加授权后的写回是整个替换，不会留下半个文件。
+func TestPackageSaveNewIsExclusive(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "p.json")
+	who := newParty(t)
+	seal := func() *Package {
+		t.Helper()
+		pkg, _, _ := sealSample(t, who)
+		return pkg
+	}
+	first, second := seal(), seal()
+	if err := first.SaveNew(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := second.SaveNew(path); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("文件已存在时 SaveNew 应当拒绝，实际 %v", err)
+	}
+	got, err := LoadPackage(path)
+	if err != nil || got.Commitment != first.Commitment {
+		t.Fatalf("被拒绝的保存改动了原文件: %v", err)
+	}
+	if err := second.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := LoadPackage(path); err != nil || got.Commitment != second.Commitment {
+		t.Fatalf("Save 应当整个换成新内容: %v", err)
+	}
+	info, err := os.Stat(path)
+	if err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("资料包应当只有本人可读: %v", info.Mode())
+	}
+	left, _ := filepath.Glob(filepath.Join(dir, "*"))
+	if len(left) != 1 {
+		t.Fatalf("目录里留下了临时文件: %v", left)
 	}
 }
 

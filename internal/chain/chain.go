@@ -214,6 +214,7 @@ func (c *Chain) StateRootAt(height uint64) (codec.Hash, error) {
 }
 
 // SubmitTx 解码一笔交易并放入交易池，返回交易 ID。
+// 交易能解码但没有进入交易池时，交易 ID 仍然返回，调用方可以据此查它的状态。
 func (c *Chain) SubmitTx(raw []byte) (codec.Hash, error) {
 	if uint64(len(raw)) > c.gen.Params.MaxTxBytes {
 		return codec.Hash{}, state.ErrTxTooLarge
@@ -223,7 +224,7 @@ func (c *Chain) SubmitTx(raw []byte) (codec.Hash, error) {
 		return codec.Hash{}, err
 	}
 	if err := c.pool.Add(tx); err != nil {
-		return codec.Hash{}, err
+		return tx.ID(), err
 	}
 	return tx.ID(), nil
 }

@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 
 	"eondeed/internal/codec"
 	"eondeed/internal/crypto"
@@ -306,11 +307,112 @@ func LoadPackage(path string) (*Package, error) {
 	return &p, nil
 }
 
-// Save 把资料包写入文件。资料包本身是密文，但文件权限仍设为仅本人可读。
-func (p *Package) Save(path string) error {
+func (p *Package) fileBytes() ([]byte, error) {
 	data, err := json.MarshalIndent(p, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	return append(data, '\n'), nil
+}
+
+// writeTemp 把数据写进 path 所在目录下的一个临时文件并同步到磁盘，返回它的路径。
+// 资料包本身是密文，但文件权限仍设为仅本人可读。
+func writeTemp(path string, data []byte) (string, error) {
+	f, err := os.CreateTemp(filepath.Dir(path), ".pkg-*.tmp")
+	if err != nil {
+		return "", err
+	}
+	tmp := f.Name()
+	_, err = f.Write(data)
+	if err == nil {
+		err = f.Chmod(0o600)
+	}
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		_ = os.Remove(tmp)
+		return "", err
+	}
+	return tmp, nil
+}
+
+// syncDir 把目录项的变化同步到磁盘。有的系统不支持对目录这样做，失败不算错。
+func syncDir(path string) {
+	if d, err := os.Open(filepath.Dir(path)); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
+}
+
+// SaveNew 把资料包写成一个新文件。path 已经存在时返回的错误满足
+// errors.Is(err, os.ErrExist)，原文件不受影响。
+//
+// 新签发的资料包必须用它保存。盐只存在于资料包里：覆盖掉一张已上链仓单的
+// 资料包，就再也无法证明资料与链上的承诺相符。内容先完整写进临时文件并
+// 同步到磁盘，再以“不存在才创建”的方式起名，中途断电不会留下半个文件。
+func (p *Package) SaveNew(path string) error {
+	data, err := p.fileBytes()
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, append(data, '\n'), 0o600)
+	tmp, err := writeTemp(path, data)
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp)
+	err = os.Link(tmp, path)
+	switch {
+	case err == nil:
+		syncDir(path)
+		return nil
+	case errors.Is(err, os.ErrExist):
+		return fmt.Errorf("%s 已存在: %w", path, os.ErrExist)
+	}
+	// 文件系统不支持硬链接：直接以独占方式创建。
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return fmt.Errorf("%s 已存在: %w", path, os.ErrExist)
+		}
+		return err
+	}
+	_, err = f.Write(data)
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		_ = os.Remove(path)
+		return err
+	}
+	syncDir(path)
+	return nil
+}
+
+// Save 把资料包写入文件，文件已存在时整个换成新内容。用于给已有的资料包
+// 追加授权之后写回；新签发的资料包要用 SaveNew。
+//
+// 新内容先写进临时文件并同步到磁盘，再改名顶替原文件。任何时刻断电，
+// path 上要么是完整的旧文件，要么是完整的新文件。
+func (p *Package) Save(path string) error {
+	data, err := p.fileBytes()
+	if err != nil {
+		return err
+	}
+	tmp, err := writeTemp(path, data)
+	if err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	syncDir(path)
+	return nil
 }

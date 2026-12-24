@@ -13,6 +13,8 @@ import (
 
 	"eondeed/internal/chain"
 	"eondeed/internal/codec"
+	"eondeed/internal/mempool"
+	"eondeed/internal/state"
 	"eondeed/internal/types"
 )
 
@@ -157,14 +159,28 @@ func (s *Server) dispatch(method string, params json.RawMessage) (any, *Error) {
 			return nil, e
 		}
 		id, err := s.c.SubmitTx(p.Tx)
-		if err != nil {
+		res := SubmitResult{TxID: id}
+		var stale *state.NonceError
+		switch {
+		case err == nil:
+		case errors.Is(err, mempool.ErrKnown):
+			// 重复提交同一笔交易不算错，并且再广播一次：上一次广播时这个节点
+			// 可能正好没有连着别的节点。
+			res.Status = TxPending
+		case errors.As(err, &stale):
+			// 序号已经用过。如果用掉它的正是这笔交易，说明它早已确认。
+			if info, terr := s.c.Tx(id); terr == nil && info.Confirmed {
+				return SubmitResult{TxID: id, Status: TxConfirmed}, nil
+			}
+			return nil, &Error{CodeTxRejected, err.Error()}
+		default:
 			// 交易被拒绝的原因直接告诉提交者。
 			return nil, &Error{CodeTxRejected, err.Error()}
 		}
 		if s.backend != nil {
 			s.backend.BroadcastTx(p.Tx)
 		}
-		return SubmitResult{TxID: id}, nil
+		return res, nil
 	case MethodTx:
 		var p TxParam
 		if e := decodeParams(params, &p); e != nil {

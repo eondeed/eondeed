@@ -111,6 +111,30 @@ func (a *app) packagePath(id codec.Hash) (string, error) {
 	return filepath.Join(dir, id.String()+".json"), nil
 }
 
+// savePackage 把新签发的资料包存进钱包目录，返回路径。已有的文件从不覆盖。
+//
+// 文件以资产 ID 命名，而资产 ID 由发行人和序号决定。同名文件已经存在，说明这个
+// 序号上签发过一次：那笔交易可能已经上链，只是这次问的节点还没同步到，或者
+// 另一个钱包进程正在用同一个序号。原文件里的盐是核对那张仓单的唯一依据，
+// 所以这一次的资料包换一个带承诺的名字另存。
+func (a *app) savePackage(pkg *material.Package, id codec.Hash) (string, error) {
+	path, err := a.packagePath(id)
+	if err != nil {
+		return "", err
+	}
+	err = pkg.SaveNew(path)
+	if !errors.Is(err, os.ErrExist) {
+		return path, err
+	}
+	alt := filepath.Join(filepath.Dir(path), fmt.Sprintf("%s.%s.json", id, pkg.Commitment.String()[:16]))
+	if err := pkg.SaveNew(alt); err != nil {
+		return "", err
+	}
+	fmt.Fprintf(os.Stderr, "注意：钱包里已经有这个资产 ID 的资料包 %s。\n"+
+		"这个序号上签发过一次，节点可能还没同步到那笔交易。原资料包没有改动，这一次的另存为 %s。\n", path, alt)
+	return alt, nil
+}
+
 func (a *app) assetIssue(args []string) error {
 	fs := flag.NewFlagSet("asset issue", flag.ExitOnError)
 	from := fs.String("from", "", "发行人账户名")
@@ -120,6 +144,7 @@ func (a *app) assetIssue(args []string) error {
 	outPath := fs.String("out", "", "资料包的保存位置，默认在钱包目录的 packages 下")
 	tip := fs.Uint64("tip", 0, "在最低手续费之上多付的数额（最小单位）")
 	wait := fs.Bool("wait", false, "等待交易确认")
+	fresh := fs.Bool("new", false, newFlagUsage)
 	_ = fs.Parse(args)
 	if *holder == "" || *docPath == "" {
 		return errors.New("--holder 和 --doc 必填")
@@ -145,6 +170,12 @@ func (a *app) assetIssue(args []string) error {
 	}
 	acc, err := a.loadAccount(*from)
 	if err != nil {
+		return err
+	}
+	// 同一份资料、同一个持有人、同样的天数算同一个请求。上一次发出后结果未知时，
+	// 接着处理那一笔（连同它的资料包），不另造一张仓单。
+	intent := intentOf("issue", holderAddr, *days, codec.Sum("rwa/wallet/intent", doc))
+	if done, err := a.resumePending(acc.Address, intent, *wait, *fresh); done {
 		return err
 	}
 	ctx, err := a.txContext(acc.Address, *tip)
@@ -194,21 +225,17 @@ func (a *app) assetIssue(args []string) error {
 	}
 
 	// 先把资料包落盘再提交交易：盐只存在于资料包里，交易上链之后它才丢失就
-	// 再也无法证明资料与承诺相符。
+	// 再也无法证明资料与承诺相符。保存从不覆盖已有的文件。
 	path := *outPath
 	if path == "" {
-		// 默认路径以资产 ID 命名。同名文件只可能来自同一个 Nonce 上没有成功的
-		// 上一次尝试，可以覆盖。
-		if path, err = a.packagePath(id); err != nil {
-			return err
-		}
-	} else if _, statErr := os.Stat(path); statErr == nil {
+		path, err = a.savePackage(pkg, id)
+	} else if err = pkg.SaveNew(path); errors.Is(err, os.ErrExist) {
 		return fmt.Errorf("%s 已存在，请换一个文件名", path)
 	}
-	if err := pkg.Save(path); err != nil {
+	if err != nil {
 		return fmt.Errorf("保存资料包失败: %w", err)
 	}
-	err = a.submit(tx, *wait,
+	err = a.submit(tx, intent, *wait,
 		field{"asset_id", "资产 ID   ", id},
 		field{"retention_days", "存证天数  ", *days},
 		field{"tier", "签名等级  ", tier.String()},
@@ -219,7 +246,7 @@ func (a *app) assetIssue(args []string) error {
 	case err == nil, isSubmitted(err):
 		// 交易已被节点接受，资料包留着。
 	case isRejected(err):
-		// 节点明确拒绝，这笔交易不会上链，资料包没有用处。
+		// 节点明确拒绝，这笔交易不会上链。path 是这一次新建的文件，没有用处了。
 		_ = os.Remove(path)
 	default:
 		// 连接中断之类：交易可能已经到了节点。宁可多留一个文件。
@@ -260,6 +287,7 @@ func (a *app) assetMove(args []string, transfer bool) error {
 	tip := fs.Uint64("tip", 0, "在最低手续费之上多付的数额（最小单位）")
 	wait := fs.Bool("wait", false, "等待交易确认")
 	omit := fs.Bool("omit-slhdsa", false, "演示用：即使仓单要求双签也只带 ML-DSA-44 签名，节点应当拒绝")
+	fresh := fs.Bool("new", false, newFlagUsage)
 	_ = fs.Parse(args)
 	id, err := codec.ParseHash(*idHex)
 	if err != nil {
@@ -280,6 +308,15 @@ func (a *app) assetMove(args []string, transfer bool) error {
 	}
 	acc, err := a.loadAccount(*from)
 	if err != nil {
+		return err
+	}
+	intent := intentOf("redeem", id)
+	if transfer {
+		intent = intentOf("transfer", id, toAddr)
+	}
+	// 放在下面的检查之前：上一次的转移其实已经生效时，应当报告那一笔，
+	// 而不是说“这个账户不是当前持有人”。
+	if done, err := a.resumePending(acc.Address, intent, *wait, *fresh); done {
 		return err
 	}
 	asset, err := a.fetchAsset(id, nil)
@@ -325,7 +362,7 @@ func (a *app) assetMove(args []string, transfer bool) error {
 	if err != nil {
 		return err
 	}
-	return a.submit(tx, *wait,
+	return a.submit(tx, intent, *wait,
 		field{"asset_id", "资产 ID   ", id},
 		field{"asset_version", "资产版本  ", fmt.Sprintf("%d → %d", asset.Version, asset.Version+1)},
 		field{"tier", "签名等级  ", asset.Tier},
@@ -490,11 +527,11 @@ func (s rpcSource) AssetProof(id codec.Hash, height uint64) ([]byte, *smt.Proof,
 }
 
 func (a *app) assetAudit(args []string) error {
-	const usageLine = "用法: rwa asset audit <资产 ID> [--height H] [--out 证据包] | --file <证据包> [--root 状态根]"
+	const usageLine = "用法: rwa asset audit <资产 ID> [--height H] [--root 状态根] [--out 证据包] | --file <证据包> [--height H] [--root 状态根]"
 	fs := flag.NewFlagSet("asset audit", flag.ExitOnError)
 	file := fs.String("file", "", "核验已保存的证据包，而不是向节点取")
-	rootHex := fs.String("root", "", "从可信渠道取得的状态根（十六进制），与 --file 一起用")
-	height := fs.Int64("height", -1, "取到哪个高度为止，默认取链头")
+	rootHex := fs.String("root", "", "从可信渠道取得的状态根（十六进制）。证据截止高度的状态根必须与它相同")
+	height := fs.Int64("height", -1, "取到哪个高度为止，默认取链头。与 --file 一起用时，证据包必须正好截止在这个高度")
 	out := fs.String("out", "", "把证据包写入文件")
 	var idArg string
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
@@ -546,17 +583,24 @@ func (a *app) assetAudit(args []string) error {
 	if err != nil {
 		return fmt.Errorf("核验失败：%w", err)
 	}
+	// 用户给出的每个条件都要核对，对不上就不能说通过。
+	if *height >= 0 && rep.FinalHeight != uint64(*height) {
+		return fmt.Errorf("核验失败：证据截止在高度 %d，不是 --height 给出的 %d", rep.FinalHeight, *height)
+	}
 
 	// 核验确认了证据与区块头相符。区块头本身是否可信，还要找一个依据。
-	var anchor string
+	// headers 说明各步所在的区块头有没有另外核对过。
+	var anchor, headers string
 	switch {
-	case *file == "":
-		anchor = fmt.Sprintf("节点 %s（证据刚从它取得，共 %d 个区块头）", a.rpcURL, len(rep.Anchors))
 	case *rootHex != "":
 		if anchor, err = a.trustRoot(rep.FinalHeight, rep.StateRoot, *rootHex); err != nil {
 			return err
 		}
 		anchor += "。各步所在的区块头没有另外核对"
+		headers = "not_checked"
+	case *file == "":
+		anchor = fmt.Sprintf("节点 %s（证据刚从它取得，共 %d 个区块头）", a.rpcURL, len(rep.Anchors))
+		headers = "same_node_as_evidence"
 	default:
 		for _, an := range rep.Anchors {
 			var b rpc.Block
@@ -569,6 +613,7 @@ func (a *app) assetAudit(args []string) error {
 			}
 		}
 		anchor = fmt.Sprintf("节点 %s（%d 个区块头逐个比对一致）", a.rpcURL, len(rep.Anchors))
+		headers = "compared_with_node"
 	}
 
 	if *out != "" {
@@ -595,6 +640,14 @@ func (a *app) assetAudit(args []string) error {
 			"valid": true, "asset": view, "steps": steps,
 			"tx_bytes": rep.TxBytes, "sig_bytes": rep.SigBytes,
 			"state_root": rep.StateRoot, "anchor": anchor,
+			// 分项结论。valid 为 true 只说明证据自身一致；区块头可信到什么程度看后两项。
+			"checks": map[string]any{
+				"signatures_and_tiers": true,
+				"final_state_matches":  true,
+				"final_height":         rep.FinalHeight,
+				"state_root_source":    map[bool]string{true: "flag", false: "node"}[*rootHex != ""],
+				"step_headers":         headers,
+			},
 		})
 	}
 	fmt.Println("核验通过")

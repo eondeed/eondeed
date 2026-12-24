@@ -174,8 +174,14 @@ type SubmitParam struct {
 }
 
 // SubmitResult 是 tx_submit 的结果。
+//
+// 同一笔交易可以重复提交：提交者没收到上一次的答复时只能这样做。
+// 节点已经有它时不报错，Status 说明它在哪里。
 type SubmitResult struct {
 	TxID codec.Hash `json:"txid"`
+	// Status 在交易是新收下的时为空；交易早已在交易池里时是 pending，
+	// 早已确认时是 confirmed。
+	Status string `json:"status,omitempty"`
 }
 
 // TxParam 是 tx_get 的参数。
