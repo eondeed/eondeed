@@ -453,6 +453,8 @@ func (s *sim) exec(n *simNode, outs []consensus.Output) {
 			})
 		case consensus.Decided:
 			s.onDecided(n, o)
+		case consensus.HaveBlock:
+			n.held[o.Block.Header.ID()] = o.Block
 		case consensus.WantBlock:
 			s.fetch(n, o.BlockID)
 		case consensus.Misbehavior:

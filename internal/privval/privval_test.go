@@ -91,11 +91,11 @@ func TestNoDoubleSign(t *testing.T) {
 		}
 		// 别的阶段、别的轮、别的高度是不同的位置，可以签。
 		for _, v := range []*types.Vote{
-			f.vote(types.VotePrecommit, 5, 0, y),
+			f.vote(types.VotePrecommit, 5, 0, codec.Hash{}),
 			f.vote(types.VotePrevote, 5, 1, y),
 			f.vote(types.VotePrevote, 6, 0, y),
 		} {
-			if err := signer.SignVote(v); err != nil && !errors.Is(err, consensus.ErrConflict) {
+			if err := signer.SignVote(v); err != nil {
 				t.Fatalf("%s：不同位置的投票应当能签: %v", name, err)
 			}
 		}
@@ -145,7 +145,7 @@ func TestProposalJournal(t *testing.T) {
 	if err := restarted.SignVote(f.vote(types.VotePrevote, 3, 0, bx.Header.ID())); err != nil {
 		t.Fatal(err)
 	}
-	if err := restarted.SignVote(f.vote(types.VotePrecommit, 3, 0, bx.Header.ID())); err != nil {
+	if err := restarted.SignPrecommit(f.vote(types.VotePrecommit, 3, 0, bx.Header.ID()), &consensus.Lock{Block: bx}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -156,6 +156,19 @@ func TestProposalJournal(t *testing.T) {
 	}
 	if len(rec.Votes) != 2 || len(rec.Proposals) != 1 {
 		t.Fatalf("应取回 2 张投票和 1 份提议，实际 %d 和 %d", len(rec.Votes), len(rec.Proposals))
+	}
+	// 自己提议的区块，预提交的依据里不必再存一遍正文，但取回时要带上。
+	if len(rec.Locks) != 1 || rec.Locks[0].Block == nil || rec.Locks[0].Block.Header.ID() != bx.Header.ID() {
+		t.Fatal("取回的预提交依据没有带上区块正文")
+	}
+	names, values, err := st.Journal(3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, name := range names {
+		if name == "l/00000000" && len(values[i]) >= len(bx.Encode()) {
+			t.Fatalf("提议者的预提交依据里重复保存了正文（%d 字节）", len(values[i]))
+		}
 	}
 	got := rec.Proposals[0]
 	if got.Block == nil || got.Block.Header.ID() != bx.Header.ID() || string(got.Block.Txs[0]) != "x" {
@@ -199,6 +212,134 @@ func TestJournalPrunedOnCommit(t *testing.T) {
 		if len(names) != want {
 			t.Fatalf("高度 %d 应剩 %d 条签名记录，实际 %d 条", h, want, len(names))
 		}
+	}
+}
+
+// failingJournal 在 fail 为 true 时拒绝写入。
+type failingJournal struct {
+	*privval.MemJournal
+	fail bool
+}
+
+func (j *failingJournal) PutJournal(h uint64, name string, value []byte) error {
+	if j.fail {
+		return errors.New("磁盘写不进去")
+	}
+	return j.MemJournal.PutJournal(h, name, value)
+}
+
+func (j *failingJournal) PutJournalBatch(h uint64, names []string, values [][]byte) error {
+	if j.fail {
+		return errors.New("磁盘写不进去")
+	}
+	return j.MemJournal.PutJournalBatch(h, names, values)
+}
+
+// 对一个区块的预提交和它的依据一起落盘：区块正文和当时的预投票。
+// 不是提议者的节点重启后也能取回正文。
+func TestPrecommitKeepsBlockAndPrevotes(t *testing.T) {
+	st, err := store.OpenMem()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	f := newFixture(t)
+	pv := f.pv(t, st)
+	bx, by := testBlock(7, "x"), testBlock(7, "y")
+	id := bx.Header.ID()
+
+	prevote := f.vote(types.VotePrevote, 7, 2, id)
+	if err := pv.SignVote(prevote); err != nil {
+		t.Fatal(err)
+	}
+	// 不带依据的预提交不签，依据对不上的也不签。
+	if err := pv.SignVote(f.vote(types.VotePrecommit, 7, 2, id)); err == nil {
+		t.Fatal("没有依据却签了支持区块的预提交")
+	}
+	for what, lock := range map[string]*consensus.Lock{
+		"没有依据":   nil,
+		"没有正文":   {Round: 2},
+		"另一个区块":  {Round: 2, Block: by},
+		"另一轮的依据": {Round: 1, Block: bx},
+	} {
+		v := f.vote(types.VotePrecommit, 7, 2, id)
+		if err := pv.SignPrecommit(v, lock); err == nil || len(v.Signature) != 0 {
+			t.Fatalf("%s：不该签出预提交", what)
+		}
+	}
+	if err := pv.SignPrecommit(f.vote(types.VotePrecommit, 7, 2, codec.Hash{}), &consensus.Lock{Round: 2, Block: bx}); err == nil {
+		t.Fatal("空的预提交不该走 SignPrecommit")
+	}
+
+	lock := &consensus.Lock{Round: 2, Block: bx, Prevotes: []*types.Vote{prevote}}
+	precommit := f.vote(types.VotePrecommit, 7, 2, id)
+	if err := pv.SignPrecommit(precommit, lock); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.vals.VerifyVote(chainID, precommit); err != nil {
+		t.Fatalf("签出的预提交无效: %v", err)
+	}
+
+	restarted := f.pv(t, st)
+	rec, err := restarted.Recover(7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rec.Locks) != 1 {
+		t.Fatalf("应取回 1 份预提交的依据，实际 %d 份", len(rec.Locks))
+	}
+	got := rec.Locks[0]
+	if got.Round != 2 || got.Block == nil || got.Block.Header.ID() != id || string(got.Block.Txs[0]) != "x" {
+		t.Fatal("取回的依据里区块正文不对")
+	}
+	if len(got.Prevotes) != 1 || f.vals.VerifyVote(chainID, got.Prevotes[0]) != nil {
+		t.Fatal("取回的依据里预投票不对")
+	}
+	// 同一位置：相同内容返回原签名，另一个区块拒绝。
+	again := f.vote(types.VotePrecommit, 7, 2, id)
+	if err := restarted.SignPrecommit(again, lock); err != nil || string(again.Signature) != string(precommit.Signature) {
+		t.Fatalf("重签同一张预提交应返回原签名: %v", err)
+	}
+	other := f.vote(types.VotePrecommit, 7, 2, by.Header.ID())
+	if err := restarted.SignPrecommit(other, &consensus.Lock{Round: 2, Block: by}); !errors.Is(err, consensus.ErrConflict) {
+		t.Fatalf("同一位置预提交另一个区块应被拒绝，实际 %v", err)
+	}
+}
+
+// 签名记录写不进去时不交出签名，磁盘上也不留下半份记录；之后能写了，
+// 同样的内容可以再签。
+func TestJournalWriteFailure(t *testing.T) {
+	f := newFixture(t)
+	j := &failingJournal{MemJournal: privval.NewMemJournal(), fail: true}
+	pv := f.pv(t, j)
+	bx := testBlock(4, "x")
+	lock := &consensus.Lock{Block: bx}
+
+	prevote := f.vote(types.VotePrevote, 4, 0, bx.Header.ID())
+	if err := pv.SignVote(prevote); err == nil || errors.Is(err, consensus.ErrConflict) || len(prevote.Signature) != 0 {
+		t.Fatalf("写不进签名记录时不该交出签名: %v", err)
+	}
+	precommit := f.vote(types.VotePrecommit, 4, 0, bx.Header.ID())
+	if err := pv.SignPrecommit(precommit, lock); err == nil || len(precommit.Signature) != 0 {
+		t.Fatalf("写不进签名记录时不该交出签名: %v", err)
+	}
+	if names, _, _ := j.Journal(4); len(names) != 0 {
+		t.Fatalf("写入失败后签名记录里留下了 %v", names)
+	}
+	rec, err := pv.Recover(4)
+	if err != nil || len(rec.Votes)+len(rec.Locks) != 0 {
+		t.Fatalf("写入失败的内容不该出现在恢复结果里: %v", err)
+	}
+
+	j.fail = false
+	if err := pv.SignVote(prevote); err != nil {
+		t.Fatal(err)
+	}
+	if err := pv.SignPrecommit(precommit, lock); err != nil {
+		t.Fatal(err)
+	}
+	if names, _, _ := j.Journal(4); len(names) != 3 {
+		t.Fatalf("应有预投票、预提交和依据三条记录，实际 %v", names)
 	}
 }
 

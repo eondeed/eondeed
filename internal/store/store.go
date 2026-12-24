@@ -275,6 +275,26 @@ func (s *Store) PutJournal(height uint64, name string, value []byte) error {
 	return nil
 }
 
+// PutJournalBatch 在一次同步写入里写下同一高度的几条共识签名记录。
+// 它们要么都在磁盘上，要么都不在。
+func (s *Store) PutJournalBatch(height uint64, names []string, values [][]byte) error {
+	if len(names) != len(values) {
+		return errors.New("store: 签名记录的名称和内容个数不同")
+	}
+	defer s.synced("签名记录", time.Now())
+	b := s.db.NewBatch()
+	defer b.Close()
+	for i, name := range names {
+		if err := b.Set(journalKey(height, name), values[i], nil); err != nil {
+			return fmt.Errorf("store: 写入签名记录失败: %w", err)
+		}
+	}
+	if err := b.Commit(pebble.Sync); err != nil {
+		return fmt.Errorf("store: 写入签名记录失败: %w", err)
+	}
+	return nil
+}
+
 // Journal 返回本节点在指定高度的全部签名记录，按名称排序。
 func (s *Store) Journal(height uint64) (names []string, values [][]byte, err error) {
 	lower := heightKey(prefixJournal, height)

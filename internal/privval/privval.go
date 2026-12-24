@@ -7,6 +7,10 @@
 //   - 内容相同：返回原来的签名。
 //   - 内容不同：拒绝。
 //
+// 对一个区块的预提交还带着它的依据一起落盘：区块正文，和让它得到足够预投票的
+// 那些票。预提交发出去之后这个区块就可能被确认，确认需要正文；全部节点同时
+// 重启时，正文只能从磁盘上找回来。
+//
 // 签名记录按高度保存。一个高度的区块提交之后，链在同一个写入批次里
 // 把这个高度的记录删掉。
 package privval
@@ -22,9 +26,11 @@ import (
 	"eondeed/internal/types"
 )
 
-// Journal 是签名记录的存储。PutJournal 必须在返回之前把数据同步写到磁盘上。
+// Journal 是签名记录的存储。两个写入方法都必须在返回之前把数据同步写到磁盘上。
+// PutJournalBatch 写入的几条记录要么都在，要么都不在。
 type Journal interface {
 	PutJournal(height uint64, name string, value []byte) error
+	PutJournalBatch(height uint64, names []string, values [][]byte) error
 	Journal(height uint64) (names []string, values [][]byte, err error)
 }
 
@@ -40,6 +46,17 @@ type PV struct {
 	loaded    bool
 	votes     map[string]*types.Vote
 	proposals map[uint32]*savedProposal
+	locks     map[uint32]*savedLock
+}
+
+// savedLock 是签名记录里一张预提交的依据。
+type savedLock struct {
+	_       struct{} `cbor:",toarray"`
+	Round   uint32
+	BlockID codec.Hash
+	// Block 是区块的编码。本节点提议过这个区块时为空：正文已经在提议的记录里。
+	Block    []byte
+	Prevotes []types.Vote
 }
 
 // savedProposal 是签名记录里的一份提议和它的区块。
@@ -68,6 +85,10 @@ func proposalName(round uint32) string {
 	return fmt.Sprintf("p/%08x", round)
 }
 
+func lockName(round uint32) string {
+	return fmt.Sprintf("l/%08x", round)
+}
+
 // load 把某个高度的签名记录读进内存。
 func (pv *PV) load(height uint64) error {
 	if pv.loaded && pv.height == height {
@@ -79,6 +100,7 @@ func (pv *PV) load(height uint64) error {
 	}
 	votes := map[string]*types.Vote{}
 	proposals := map[uint32]*savedProposal{}
+	locks := map[uint32]*savedLock{}
 	for i, name := range names {
 		switch {
 		case strings.HasPrefix(name, "v/"):
@@ -93,14 +115,49 @@ func (pv *PV) load(height uint64) error {
 				return fmt.Errorf("签名记录 %s 损坏: %w", name, err)
 			}
 			proposals[sp.Proposal.Round] = &sp
+		case strings.HasPrefix(name, "l/"):
+			var sl savedLock
+			if err := codec.Unmarshal(values[i], &sl); err != nil {
+				return fmt.Errorf("签名记录 %s 损坏: %w", name, err)
+			}
+			locks[sl.Round] = &sl
 		}
 	}
-	pv.height, pv.loaded, pv.votes, pv.proposals = height, true, votes, proposals
+	pv.height, pv.loaded, pv.votes, pv.proposals, pv.locks = height, true, votes, proposals, locks
+	return nil
+}
+
+// proposedBlock 返回本节点在当前高度提议过的某个区块的编码，没有时返回 nil。
+func (pv *PV) proposedBlock(id codec.Hash) []byte {
+	for _, sp := range pv.proposals {
+		if sp.Proposal.BlockID == id {
+			return sp.Block
+		}
+	}
 	return nil
 }
 
 // SignVote 实现 consensus.Signer。
 func (pv *PV) SignVote(v *types.Vote) error {
+	if v.Type == types.VotePrecommit && !v.IsNil() {
+		return errors.New("支持区块的预提交要带着依据，用 SignPrecommit")
+	}
+	return pv.signVote(v, nil)
+}
+
+// SignPrecommit 实现 consensus.Signer。
+func (pv *PV) SignPrecommit(v *types.Vote, lock *consensus.Lock) error {
+	if v.Type != types.VotePrecommit || v.IsNil() {
+		return errors.New("SignPrecommit 只用于支持区块的预提交")
+	}
+	if lock == nil || lock.Block == nil || lock.Round != v.Round ||
+		lock.Block.Header.Height != v.Height || lock.Block.Header.ID() != v.BlockID {
+		return errors.New("预提交的依据与投票不符")
+	}
+	return pv.signVote(v, lock)
+}
+
+func (pv *PV) signVote(v *types.Vote, lock *consensus.Lock) error {
 	if v.Validator != pv.addr {
 		return errors.New("投票的验证者不是本节点")
 	}
@@ -119,12 +176,35 @@ func (pv *PV) SignVote(v *types.Vote) error {
 		return err
 	}
 	// 先落盘，再把签名交出去。
-	if err := pv.journal.PutJournal(v.Height, name, codec.MustMarshal(v)); err != nil {
+	names, values := []string{name}, [][]byte{codec.MustMarshal(v)}
+	var sl *savedLock
+	if lock != nil {
+		sl = &savedLock{Round: lock.Round, BlockID: v.BlockID}
+		if pv.proposedBlock(v.BlockID) == nil {
+			sl.Block = lock.Block.Encode()
+		}
+		for _, pvote := range lock.Prevotes {
+			sl.Prevotes = append(sl.Prevotes, *pvote)
+		}
+		// 依据排在前面。两条在同一次写入里，顺序只影响读的人。
+		names = []string{lockName(lock.Round), name}
+		values = [][]byte{codec.MustMarshal(sl), values[0]}
+	}
+	var err error
+	if len(names) == 1 {
+		err = pv.journal.PutJournal(v.Height, names[0], values[0])
+	} else {
+		err = pv.journal.PutJournalBatch(v.Height, names, values)
+	}
+	if err != nil {
 		v.Signature = nil
 		return err
 	}
 	saved := *v
 	pv.votes[name] = &saved
+	if sl != nil {
+		pv.locks[sl.Round] = sl
+	}
 	return nil
 }
 
@@ -176,6 +256,28 @@ func (pv *PV) Recover(height uint64) (*consensus.Recovered, error) {
 		}
 		rec.Proposals = append(rec.Proposals, consensus.SignedProposal{Proposal: &p, Block: b})
 	}
+	for _, sl := range pv.locks {
+		raw := sl.Block
+		if len(raw) == 0 {
+			raw = pv.proposedBlock(sl.BlockID)
+		}
+		lock := &consensus.Lock{Round: sl.Round}
+		if len(raw) > 0 {
+			b, err := types.DecodeBlock(raw)
+			if err != nil {
+				return nil, fmt.Errorf("签名记录里的区块损坏: %w", err)
+			}
+			if b.Header.ID() != sl.BlockID {
+				return nil, errors.New("签名记录里的区块与预提交的不是同一个")
+			}
+			lock.Block = b
+		}
+		for i := range sl.Prevotes {
+			vote := sl.Prevotes[i]
+			lock.Prevotes = append(lock.Prevotes, &vote)
+		}
+		rec.Locks = append(rec.Locks, lock)
+	}
 	return rec, nil
 }
 
@@ -196,6 +298,16 @@ func (m *MemJournal) PutJournal(height uint64, name string, value []byte) error 
 		m.data[height] = map[string][]byte{}
 	}
 	m.data[height][name] = append([]byte(nil), value...)
+	return nil
+}
+
+// PutJournalBatch 实现 Journal。
+func (m *MemJournal) PutJournalBatch(height uint64, names []string, values [][]byte) error {
+	for i, name := range names {
+		if err := m.PutJournal(height, name, values[i]); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 

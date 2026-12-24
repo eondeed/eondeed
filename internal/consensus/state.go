@@ -16,6 +16,8 @@ const (
 	maxRoundAhead = 100
 	// maxFuturePerValidator 限制为下一个高度暂存的消息里每个验证者占几条。
 	maxFuturePerValidator = 6
+	// signAttempts 是签名记录写不进磁盘时一共试几次。都失败就停下状态机。
+	signAttempts = 3
 )
 
 // blockEntry 是当前高度上一个候选区块的正文和校验结果。
@@ -168,6 +170,7 @@ type State struct {
 
 	// 锁：本节点预提交过的最近一个区块。之后的轮次里，除非看到更晚一轮里
 	// 另一个区块得到了足够的预投票，否则只给这个区块预投票。
+	// 轮次只增不减，锁所在的轮次因此也只增不减，重启前后都是如此。
 	lockedRound int32
 	lockedID    codec.Hash
 	// 本节点见过的、得到足够预投票的最近一个区块。轮到自己提议时重新提议它。
@@ -282,23 +285,29 @@ func (s *State) enterHeight(now, prevStart time.Time) {
 	s.wanted = map[codec.Hash]bool{}
 	s.lastProgress = now
 
-	s.recover()
+	at := s.recover()
 	if s.err != nil {
 		return
 	}
 
-	startAt := now
-	if !prevStart.IsZero() {
-		if t := prevStart.Add(s.cfg.BlockInterval); t.After(now) {
-			startAt = t
-		}
-	}
-	s.heightStart = startAt
 	s.emit(StartTimer{Timer: Timer{Height: s.height, Kind: TimerRebroadcast}, After: s.cfg.Rebroadcast})
-	if startAt.After(now) {
-		s.emit(StartTimer{Timer: Timer{Height: s.height, Kind: TimerNewHeight}, After: startAt.Sub(now)})
+	if at != nil {
+		// 重启之前已经在这个高度签过消息，接着那时的位置走。
+		s.heightStart = now
+		s.resume(at, now)
 	} else {
-		s.startRound(0, now)
+		startAt := now
+		if !prevStart.IsZero() {
+			if t := prevStart.Add(s.cfg.BlockInterval); t.After(now) {
+				startAt = t
+			}
+		}
+		s.heightStart = startAt
+		if startAt.After(now) {
+			s.emit(StartTimer{Timer: Timer{Height: s.height, Kind: TimerNewHeight}, After: startAt.Sub(now)})
+		} else {
+			s.startRound(0, now)
+		}
 	}
 
 	// 上一个高度期间收到的、属于本高度的消息现在可以处理了。
@@ -314,23 +323,49 @@ func (s *State) enterHeight(now, prevStart time.Time) {
 	}
 }
 
-// recover 把本节点在这个高度签过的消息装回来。
+// resumePoint 是重启前本节点在这个高度走到的位置：签过消息的最靠后的一轮，
+// 以及在那一轮里签过哪些票。
+type resumePoint struct {
+	round     uint32
+	prevote   bool
+	precommit bool
+}
+
+// recover 把本节点在这个高度签过的消息装回来，返回重启前走到的位置。
+// 这个高度上什么都没签过时返回 nil。
 //
-// 进程重启后内存里什么都没有，但签过的票已经发出去了。把它们装回来有两个作用：
-// 锁定状态得以恢复，不会给与锁冲突的区块投票；只有一个验证者时，
-// 靠自己签过的提议和投票就能把没走完的这个高度走完。
-func (s *State) recover() {
+// 进程重启后内存里什么都没有，但签过的票已经发出去了。把它们装回来有三个作用：
+// 锁定状态得以恢复，不会给与锁冲突的区块投票；回到签过消息的最靠后的一轮，
+// 不会在更早的轮次里再签出新的消息；预提交过的区块的正文和当时的预投票都在，
+// 即使别的节点都丢了正文，这个高度也能走完。
+func (s *State) recover() *resumePoint {
 	me, ok := s.me()
 	if !ok {
-		return
+		return nil
 	}
 	rec, err := s.signer.Recover(s.height)
 	if err != nil {
 		s.fail(fmt.Errorf("读取签名记录失败: %w", err))
-		return
+		return nil
 	}
 	if rec == nil {
-		return
+		return nil
+	}
+	var at *resumePoint
+	// seen 记下在某一轮签过消息，返回那一轮是不是目前最靠后的一轮。
+	seen := func(round uint32) bool {
+		if at == nil || round > at.round {
+			at = &resumePoint{round: round}
+		}
+		return round == at.round
+	}
+	hold := func(b *types.Block) {
+		id := b.Header.ID()
+		if e := s.blocks[id]; e == nil || e.block == nil {
+			// 正文重新校验一遍，不沿用重启前的结论。
+			s.blocks[id] = &blockEntry{block: b}
+			s.emit(HaveBlock{Block: b})
+		}
 	}
 	for _, sp := range rec.Proposals {
 		p := sp.Proposal
@@ -340,9 +375,9 @@ func (s *State) recover() {
 		rs := s.roundState(p.Round)
 		rs.proposal = p
 		rs.senders[me] = true
+		seen(p.Round)
 		if sp.Block != nil && sp.Block.Header.ID() == p.BlockID {
-			// 正文重新校验一遍，不沿用重启前的结论。
-			s.blocks[p.BlockID] = &blockEntry{block: sp.Block}
+			hold(sp.Block)
 		}
 	}
 	for _, v := range rec.Votes {
@@ -350,19 +385,67 @@ func (s *State) recover() {
 			continue
 		}
 		s.addVote(v, false)
-		// 锁只在预提交一个区块时才会变，所以最近一次对非空区块的预提交就是锁。
+		if seen(v.Round) {
+			if v.Type == types.VotePrevote {
+				at.prevote = true
+			} else {
+				at.precommit = true
+			}
+		}
+		// 锁只在预提交一个区块时才会变，所以最靠后的一次对非空区块的预提交就是锁。
 		if v.Type == types.VotePrecommit && !v.IsNil() && int32(v.Round) > s.lockedRound {
 			s.lockedRound, s.lockedID = int32(v.Round), v.BlockID
+		}
+	}
+	for _, l := range rec.Locks {
+		if l == nil {
+			continue
+		}
+		if b := l.Block; b != nil && b.Header.Height == s.height {
+			hold(b)
+		}
+		// 这些票在保存之前验过签名。磁盘上的东西再验一遍，坏了的丢掉。
+		for _, v := range l.Prevotes {
+			if v == nil || v.Type != types.VotePrevote || v.Height != s.height || v.Round != l.Round {
+				continue
+			}
+			if s.vals.VerifyVote(s.cfg.ChainID, v) != nil {
+				continue
+			}
+			s.addVote(v, true)
 		}
 	}
 	if s.lockedRound >= 0 {
 		// 锁定的那一刻，这个区块也是本节点见过的、得到足够预投票的最近一个区块。
 		s.validRound, s.validID = s.lockedRound, s.lockedID
 		if e := s.blocks[s.lockedID]; e == nil || e.block == nil {
-			// 正文只在自己是提议者时才记在签名记录里，否则要向别的节点再要一次。
+			// 预提交时正文是一起落盘的，走到这里说明签名记录不完整。向别的节点要。
 			s.want(s.lockedID)
 		}
 	}
+	return at
+}
+
+// resume 回到重启前的位置。
+//
+// 回到的是签过消息的最靠后的一轮，而不是第 0 轮。从第 0 轮重新走的话，
+// 迟到的旧轮次消息会让节点在那些轮次里再签出新的票：它在后面的轮次里已经
+// 预提交过另一个区块，这等于同一个节点先后支持了两个区块，足以让两个区块
+// 都凑够票数。
+func (s *State) resume(at *resumePoint, now time.Time) {
+	if !at.prevote && !at.precommit {
+		// 这一轮只签过提议：从这一轮的开头接着走，提议会原样重发。
+		s.startRound(at.round, now)
+		return
+	}
+	s.round = at.round
+	if at.precommit {
+		s.setStep(StepPrecommit, now)
+	} else {
+		s.setStep(StepPrevote, now)
+	}
+	// 重启前发出的消息别的节点不一定收到了，马上再发一遍。
+	s.resendOwn(at.round)
 }
 
 // startRound 进入新的一轮（论文第 11 行）。
@@ -410,7 +493,10 @@ func (s *State) propose(now time.Time) {
 		Height: s.height, Round: s.round, ValidRound: validRound,
 		BlockID: block.Header.ID(), Proposer: me,
 	}
-	if err := s.signer.SignProposal(p, block); err != nil {
+	if err := s.sign(func() error { return s.signer.SignProposal(p, block) }); err != nil {
+		if !errors.Is(err, ErrConflict) {
+			s.fail(fmt.Errorf("高度 %d 第 %d 轮的提议没能写进签名记录: %w", s.height, s.round, err))
+		}
 		return
 	}
 	rs.proposal = p
@@ -436,20 +522,52 @@ func sortVotes(vs []*types.Vote) {
 	})
 }
 
-// vote 在当前轮投一张票。
-func (s *State) vote(t types.VoteType, id codec.Hash) {
+// sign 调用签名器。签名记录写不进磁盘时再试几次：每次的内容相同，
+// 重复写没有害处。返回 ErrConflict 时不重试。
+func (s *State) sign(fn func() error) error {
+	var err error
+	for i := 0; i < signAttempts; i++ {
+		if err = fn(); err == nil || errors.Is(err, ErrConflict) {
+			return err
+		}
+	}
+	return err
+}
+
+func voteLabel(t types.VoteType) string {
+	if t == types.VotePrevote {
+		return "预投票"
+	}
+	return "预提交"
+}
+
+// vote 在当前轮投一张票，返回它有没有签出来。lock 不为空时这是一张支持
+// 区块的预提交，lock 是它的依据，与它一起落盘。
+//
+// 签不出来有两种情况。这个位置在重启之前签过别的内容：那张票已经由 recover
+// 装回来，这里什么都不发。签名记录写不进磁盘：票不能发，状态机停下并报错。
+// 不停下的话节点会一直占着这个阶段却没有票，只有一个验证者时链就无声地停了。
+func (s *State) vote(t types.VoteType, id codec.Hash, lock *Lock) bool {
 	me, ok := s.me()
 	if !ok {
-		return
+		return false
 	}
 	v := &types.Vote{Type: t, Height: s.height, Round: s.round, BlockID: id, Validator: me}
-	if err := s.signer.SignVote(v); err != nil {
-		// 这个位置在重启之前已经签过别的内容，或者签名记录写不进磁盘。
-		// 两种情况都不能把这张票发出去。
-		return
+	err := s.sign(func() error {
+		if lock != nil {
+			return s.signer.SignPrecommit(v, lock)
+		}
+		return s.signer.SignVote(v)
+	})
+	if err != nil {
+		if !errors.Is(err, ErrConflict) {
+			s.fail(fmt.Errorf("高度 %d 第 %d 轮的%s没能写进签名记录: %w", s.height, s.round, voteLabel(t), err))
+		}
+		return false
 	}
 	s.addVote(v, false)
 	s.emit(SendVote{Vote: v})
+	return true
 }
 
 // addVote 把一张已经验过签名的票计入。proof 的含义见 voteSet.add。
@@ -674,21 +792,28 @@ func (s *State) resendVotes(round uint32) {
 	}
 }
 
+// resendOwn 重发自己在某一轮的提议和投票。
+func (s *State) resendOwn(round uint32) {
+	me, ok := s.me()
+	if !ok {
+		return
+	}
+	rs := s.rounds[round]
+	if rs != nil && rs.proposal != nil && rs.proposal.Proposer == me {
+		if e := s.blocks[rs.proposal.BlockID]; e != nil && e.block != nil {
+			s.emit(SendProposal{Proposal: rs.proposal, Block: e.block, POL: s.pol(rs.proposal)})
+		}
+	}
+	s.resendVotes(round)
+}
+
 // rebroadcast 在一段时间没有进展时重发自己在当前轮的消息，并重新索要还没取到的区块。
 // 广播网络不保证送达：分区恢复之后，分区期间发出的消息不会自动补上。
 func (s *State) rebroadcast(now time.Time) {
 	if now.Sub(s.lastProgress) < s.cfg.Rebroadcast {
 		return
 	}
-	if me, ok := s.me(); ok {
-		rs := s.rounds[s.round]
-		if rs != nil && rs.proposal != nil && rs.proposal.Proposer == me {
-			if e := s.blocks[rs.proposal.BlockID]; e != nil && e.block != nil {
-				s.emit(SendProposal{Proposal: rs.proposal, Block: e.block, POL: s.pol(rs.proposal)})
-			}
-		}
-		s.resendVotes(s.round)
-	}
+	s.resendOwn(s.round)
 	ids := make([]codec.Hash, 0, len(s.wanted))
 	for id := range s.wanted {
 		ids = append(ids, id)
@@ -712,13 +837,13 @@ func (s *State) HandleTimeout(t Timer, now time.Time) []Output {
 	case TimerPropose:
 		// 论文第 57 行：这一轮没等到提议。
 		if t.Round == s.round && s.step == StepPropose {
-			s.vote(types.VotePrevote, codec.Hash{})
+			s.vote(types.VotePrevote, codec.Hash{}, nil)
 			s.setStep(StepPrevote, now)
 		}
 	case TimerPrevote:
 		// 第 61 行：预投票过了三分之二，但没有集中到一个区块上。
 		if t.Round == s.round && s.step == StepPrevote {
-			s.vote(types.VotePrecommit, codec.Hash{})
+			s.vote(types.VotePrecommit, codec.Hash{}, nil)
 			s.setStep(StepPrecommit, now)
 		}
 	case TimerPrecommit:
@@ -830,7 +955,7 @@ func (s *State) stepOnce(now time.Time) bool {
 				if unlocked && s.valid(e) {
 					id = p.BlockID
 				}
-				s.vote(types.VotePrevote, id)
+				s.vote(types.VotePrevote, id, nil)
 				s.setStep(StepPrevote, now)
 				return true
 			}
@@ -856,11 +981,17 @@ func (s *State) stepOnce(now time.Time) bool {
 			} else if s.valid(e) {
 				rs.polDone = true
 				if s.step == StepPrevote {
-					s.lockedRound, s.lockedID = int32(s.round), id
-					s.vote(types.VotePrecommit, id)
+					// 预提交签出来了才算锁上。正文和这些预投票与预提交一起落盘，
+					// 重启后锁、正文和证明要么都在，要么都不在。
+					lock := &Lock{Round: s.round, Block: e.block, Prevotes: rs.prevotes.votesFor(id)}
+					if s.vote(types.VotePrecommit, id, lock) && int32(s.round) >= s.lockedRound {
+						s.lockedRound, s.lockedID = int32(s.round), id
+					}
 					s.setStep(StepPrecommit, now)
 				}
-				s.validRound, s.validID = int32(s.round), id
+				if int32(s.round) >= s.validRound {
+					s.validRound, s.validID = int32(s.round), id
+				}
 				return true
 			}
 		}
@@ -869,7 +1000,7 @@ func (s *State) stepOnce(now time.Time) bool {
 	// 第 44 行：这一轮的空票超过三分之二，预提交空票。
 	if s.step == StepPrevote {
 		if id, ok := rs.prevotes.quorum(s.vals); ok && id.IsZero() {
-			s.vote(types.VotePrecommit, codec.Hash{})
+			s.vote(types.VotePrecommit, codec.Hash{}, nil)
 			s.setStep(StepPrecommit, now)
 			return true
 		}

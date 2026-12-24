@@ -17,6 +17,12 @@
 //     没收到它们的节点也能跟上。
 //   - 论文假设消息终将送达。这里在长时间没有进展时重发自己的消息，
 //     并在看到落后的节点时把它所在那一轮的投票补发给它。
+//
+// 论文没有讨论进程重启。这里的规则是：重启后的节点回到它签过消息的最靠后的
+// 一轮，处在它在那一轮已经走到的阶段，锁是它最近一次对非空区块的预提交。
+// 轮次从不后退，所以节点不会在更早的轮次里再签出任何消息；锁也从不后退到
+// 更早的轮次。这样重启前后签出的全部消息，与一个从未重启、只是停顿了一阵的
+// 节点签出的没有区别。
 package consensus
 
 import (
@@ -114,11 +120,21 @@ var ErrConflict = errors.New("consensus: 同一位置已签过不同的内容")
 // 它必须保证两件事：签名返回之前，这条消息已经同步写到磁盘上；同一个位置
 // （同一高度、同一轮、同一阶段）不会签出两份不同的内容，包括进程重启之后。
 // 同一位置再次请求相同的内容时返回原来的签名，请求不同的内容时返回 ErrConflict。
+// 其他错误都表示签名记录写不进磁盘，这条消息不能发出去。
 type Signer interface {
 	// Address 返回本节点的验证者地址。
 	Address() types.Address
-	// SignVote 给投票签名并填入 Signature。
+	// SignVote 给投票签名并填入 Signature。对一个区块的预提交要用 SignPrecommit。
 	SignVote(v *types.Vote) error
+	// SignPrecommit 给一张支持某个区块的预提交签名。lock 是这张票的依据：
+	// 区块正文，和让它在这一轮得到足够预投票的那些票。它们与这张票在同一次
+	// 写入里落盘。
+	//
+	// 预提交一旦发出，这个区块就可能凑够票数被确认，而确认需要正文。全部节点
+	// 同时重启、提议者又没能回来时，正文只能从预提交过它的节点的磁盘上找回。
+	// 那些预投票则让重启后的节点能向别人证明这个区块得到过足够的票，
+	// 不依赖当时投票的节点都还在。
+	SignPrecommit(v *types.Vote, lock *Lock) error
 	// SignProposal 给提议签名并填入 Signature。b 是被提议的区块，
 	// 与提议一起保存：只有一个验证者时，重启后没有别处可以取回它。
 	SignProposal(p *types.Proposal, b *types.Block) error
@@ -126,10 +142,19 @@ type Signer interface {
 	Recover(height uint64) (*Recovered, error)
 }
 
-// Recovered 是本节点在一个高度上签过的消息。
+// Lock 是本节点预提交一个区块时的依据。
+type Lock struct {
+	Round uint32
+	Block *types.Block
+	// Prevotes 是这一轮里支持这个区块的预投票，投票权之和超过三分之二。
+	Prevotes []*types.Vote
+}
+
+// Recovered 是本节点在一个高度上签过的消息，以及预提交时一并保存的依据。
 type Recovered struct {
 	Votes     []*types.Vote
 	Proposals []SignedProposal
+	Locks     []*Lock
 }
 
 // SignedProposal 是本节点签过的一份提议和它的区块。
@@ -188,6 +213,10 @@ type Decided struct {
 	Commit *types.Commit
 }
 
+// HaveBlock 通知调用方本节点持有一个候选区块的正文，调用方要能把它提供给
+// 来取的节点。重启后从签名记录里找回正文时发出。
+type HaveBlock struct{ Block *types.Block }
+
 // WantBlock 要求取回一个区块的正文，取到后交给 HandleBlock。
 // Holders 是已知持有它的验证者（提议者和给它投过票的）。
 type WantBlock struct {
@@ -211,6 +240,7 @@ func (SendProposal) isOutput() {}
 func (SendVote) isOutput()     {}
 func (StartTimer) isOutput()   {}
 func (Decided) isOutput()      {}
+func (HaveBlock) isOutput()    {}
 func (WantBlock) isOutput()    {}
 func (Misbehavior) isOutput()  {}
 
