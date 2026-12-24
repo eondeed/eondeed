@@ -70,6 +70,9 @@ func (a *Account) Signer(alg crypto.AlgID) (*crypto.Signer, error) {
 	}
 }
 
+// KEM 返回账户的 ML-KEM-768 解封密钥，用来打开发给本账户的资料包。
+func (a *Account) KEM() *crypto.KEMKey { return a.kem }
+
 // secrets 是加密保存的私钥材料。
 type secrets struct {
 	_          struct{} `cbor:",toarray"`

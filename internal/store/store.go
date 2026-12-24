@@ -1,7 +1,7 @@
 // Package store 是节点的持久化层，底层为 Pebble。
 //
 // 一个区块带来的所有写入（区块本体、交易索引、新的状态树节点、新登记的
-// 公钥、链头记录）放在同一个批次里同步落盘。进程在任何时刻被杀掉，
+// 公钥、仓单索引、链头记录）放在同一个批次里同步落盘。进程在任何时刻被杀掉，
 // 重启后看到的要么是提交前的完整状态，要么是提交后的完整状态。
 package store
 
@@ -25,6 +25,8 @@ const (
 	prefixTx        = 't' // t + 交易 ID -> 高度(8) + 下标(4)
 	prefixNode      = 'n' // n + 节点哈希 -> 状态树节点
 	prefixKeys      = 'k' // k + 地址 -> 账户公钥
+	prefixAssetHist = 'r' // r + 资产 ID + 版本(8) -> 交易 ID
+	prefixHolding   = 'o' // o + 持有人地址 + 资产 ID -> 空
 )
 
 var (
@@ -173,6 +175,105 @@ func (s *Store) AccountKeys(addr types.Address) (*types.AccountKeys, error) {
 	return &k, nil
 }
 
+// AssetStep 是仓单历史里的一步：哪笔交易把它带到了哪个版本。
+type AssetStep struct {
+	Version uint64
+	TxID    codec.Hash
+}
+
+func assetHistKey(id codec.Hash, version uint64) []byte {
+	k := make([]byte, 1+codec.HashSize+8)
+	k[0] = prefixAssetHist
+	copy(k[1:], id[:])
+	binary.BigEndian.PutUint64(k[1+codec.HashSize:], version)
+	return k
+}
+
+func holdingKey(holder types.Address, id codec.Hash) []byte {
+	k := make([]byte, 0, 1+2*codec.HashSize)
+	k = append(k, prefixHolding)
+	k = append(k, holder[:]...)
+	return append(k, id[:]...)
+}
+
+// prefixEnd 返回所有以 p 开头的键的上界（不含）。
+func prefixEnd(p []byte) []byte {
+	end := append([]byte(nil), p...)
+	for i := len(end) - 1; i >= 0; i-- {
+		end[i]++
+		if end[i] != 0 {
+			return end[:i+1]
+		}
+	}
+	return nil // p 全是 0xff，没有上界
+}
+
+// scan 按键的顺序遍历 [lower, upper) 之间的条目，fn 返回 false 时停止。
+func (s *Store) scan(lower, upper []byte, fn func(key, value []byte) bool) error {
+	it, err := s.db.NewIter(&pebble.IterOptions{LowerBound: lower, UpperBound: upper})
+	if err != nil {
+		return err
+	}
+	for ok := it.First(); ok; ok = it.Next() {
+		if !fn(it.Key(), it.Value()) {
+			break
+		}
+	}
+	if err := it.Error(); err != nil {
+		_ = it.Close()
+		return err
+	}
+	return it.Close()
+}
+
+// AssetHistory 返回仓单从版本 from 起的历史，按版本升序，最多 limit 步。
+func (s *Store) AssetHistory(id codec.Hash, from uint64, limit int) ([]AssetStep, error) {
+	prefix := assetHistKey(id, 0)[:1+codec.HashSize]
+	var out []AssetStep
+	var bad bool
+	err := s.scan(assetHistKey(id, from), prefixEnd(prefix), func(key, value []byte) bool {
+		if len(key) != 1+codec.HashSize+8 || len(value) != codec.HashSize {
+			bad = true
+			return false
+		}
+		step := AssetStep{Version: binary.BigEndian.Uint64(key[1+codec.HashSize:])}
+		copy(step.TxID[:], value)
+		out = append(out, step)
+		return len(out) < limit
+	})
+	if err != nil {
+		return nil, err
+	}
+	if bad {
+		return nil, errors.New("store: 仓单历史索引损坏")
+	}
+	return out, nil
+}
+
+// Holdings 返回账户当前持有的仓单的资产 ID（含已核销的），最多 limit 个。
+func (s *Store) Holdings(holder types.Address, limit int) ([]codec.Hash, error) {
+	prefix := hashKey(prefixHolding, holder[:])
+	var out []codec.Hash
+	var bad bool
+	err := s.scan(prefix, prefixEnd(prefix), func(key, _ []byte) bool {
+		if len(key) != 1+2*codec.HashSize {
+			bad = true
+			return false
+		}
+		var id codec.Hash
+		copy(id[:], key[1+codec.HashSize:])
+		out = append(out, id)
+		return len(out) < limit
+	})
+	if err != nil {
+		return nil, err
+	}
+	if bad {
+		return nil, errors.New("store: 持有索引损坏")
+	}
+	return out, nil
+}
+
 // Batch 收集一次提交的全部写入。
 type Batch struct {
 	b *pebble.Batch
@@ -211,6 +312,21 @@ func (b *Batch) PutNode(h codec.Hash, raw []byte) {
 // PutAccountKeys 保存账户公钥。
 func (b *Batch) PutAccountKeys(addr types.Address, k *types.AccountKeys) {
 	_ = b.b.Set(hashKey(prefixKeys, addr[:]), codec.MustMarshal(k), nil)
+}
+
+// PutAssetStep 记录把仓单带到某个版本的交易。
+func (b *Batch) PutAssetStep(id codec.Hash, version uint64, txID codec.Hash) {
+	_ = b.b.Set(assetHistKey(id, version), txID[:], nil)
+}
+
+// PutHolding 记录账户持有一张仓单。
+func (b *Batch) PutHolding(holder types.Address, id codec.Hash) {
+	_ = b.b.Set(holdingKey(holder, id), nil, nil)
+}
+
+// DeleteHolding 移除账户对一张仓单的持有记录。
+func (b *Batch) DeleteHolding(holder types.Address, id codec.Hash) {
+	_ = b.b.Delete(holdingKey(holder, id), nil)
 }
 
 // Commit 同步落盘。返回后数据已写入磁盘。

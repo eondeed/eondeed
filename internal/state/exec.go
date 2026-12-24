@@ -24,6 +24,14 @@ var (
 	ErrAlreadyRegistered   = errors.New("账户已登记，公钥不可更换")
 	ErrInsufficientBalance = errors.New("余额不足")
 	ErrOverflow            = errors.New("金额溢出")
+
+	ErrRetentionDays          = errors.New("存证天数必须在 1 到 36500 之间")
+	ErrAssetExists            = errors.New("资产 ID 已存在")
+	ErrAssetNotFound          = errors.New("仓单不存在")
+	ErrAssetRedeemed          = errors.New("仓单已核销，不能再转移或核销")
+	ErrNotHolder              = errors.New("发送者不是仓单的当前持有人")
+	ErrSelfTransfer           = errors.New("不能把仓单转给自己")
+	ErrRecipientNotRegistered = errors.New("接收方尚未登记公钥")
 )
 
 // NonceError 表示交易的 Nonce 与账户当前值不同。
@@ -33,6 +41,15 @@ type NonceError struct {
 
 func (e *NonceError) Error() string {
 	return fmt.Sprintf("Nonce 不符：账户当前为 %d，交易为 %d", e.Expected, e.Got)
+}
+
+// AssetVersionError 表示交易签署的资产版本号与仓单当前版本不同。
+type AssetVersionError struct {
+	Current, Got uint64
+}
+
+func (e *AssetVersionError) Error() string {
+	return fmt.Sprintf("资产版本不符：仓单当前为 %d，交易签署的是 %d", e.Current, e.Got)
 }
 
 // Executor 按协议参数检查并执行交易。它本身没有可变状态，可以并发使用。
@@ -47,16 +64,41 @@ func NewExecutor(chainID string, params types.Params, cache *SigCache) *Executor
 	return &Executor{ChainID: chainID, Params: params, cache: cache}
 }
 
-// RequiredAlgs 返回这笔交易必须携带的签名算法集合，升序。
-// 交易携带的集合必须与它完全相同：少了是缺签，多了也拒绝。
-func (e *Executor) RequiredAlgs(tx *types.Tx) []crypto.AlgID {
+// Tier 返回存证天数在本链策略下对应的签名等级。
+func (e *Executor) Tier(retentionDays uint32) types.SigTier {
+	return types.TierFor(retentionDays, e.Params.DualSigMinDays)
+}
+
+// staticAlgs 返回不读状态就能确定的签名要求。
+//
+// TRANSFER 和 REDEEM 的要求记在仓单里，这里无法确定，第二个返回值为 false。
+// 它们的等级在执行时从已确认的仓单记录读取，交易自己说了不算。
+func (e *Executor) staticAlgs(tx *types.Tx) ([]crypto.AlgID, bool) {
 	switch tx.Body.Type {
 	case types.TxRegister:
 		// 登记时两把签名密钥都要证明持有。
-		return []crypto.AlgID{crypto.AlgMLDSA44, crypto.AlgSLHDSA128s}
+		return types.TierDual.Algs(), true
+	case types.TxIssue:
+		return e.Tier(tx.Issue().RetentionDays).Algs(), true
+	case types.TxTransfer, types.TxRedeem:
+		return nil, false
 	default:
-		return []crypto.AlgID{crypto.AlgMLDSA44}
+		return types.TierSingle.Algs(), true
 	}
+}
+
+// hasExactly 报告交易携带的签名算法集合是否恰好等于 required。
+// 少了是缺签，多了也拒绝。
+func hasExactly(tx *types.Tx, required []crypto.AlgID) bool {
+	if len(tx.Sigs) != len(required) {
+		return false
+	}
+	for i, s := range tx.Sigs {
+		if s.Alg != required[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // FixedFee 返回手续费里与交易长度无关的部分。
@@ -84,14 +126,19 @@ func (e *Executor) CheckBasic(tx *types.Tx) error {
 	if min := e.MinFee(tx); tx.Body.Fee < min {
 		return fmt.Errorf("%w：至少 %d，实际 %d", ErrFeeTooLow, min, tx.Body.Fee)
 	}
-	required := e.RequiredAlgs(tx)
-	if len(tx.Sigs) != len(required) {
-		return ErrSigPolicy
+	if issue := tx.Issue(); issue != nil {
+		// 等级由天数决定，所以先确认天数有效。
+		if issue.RetentionDays == 0 || issue.RetentionDays > types.MaxRetentionDays {
+			return ErrRetentionDays
+		}
 	}
-	for i, s := range tx.Sigs {
-		if s.Alg != required[i] {
+	if required, ok := e.staticAlgs(tx); ok {
+		if !hasExactly(tx, required) {
 			return ErrSigPolicy
 		}
+	} else if tx.Sigs[0].Alg != crypto.AlgMLDSA44 {
+		// 仓单操作不论等级都要有 ML-DSA-44。是否还需要 SLH-DSA 要读仓单才知道。
+		return ErrSigPolicy
 	}
 	switch tx.Body.Type {
 	case types.TxRegister:
@@ -106,6 +153,50 @@ func (e *Executor) CheckBasic(tx *types.Tx) error {
 		if tx.Pay().Amount == 0 {
 			return ErrZeroAmount
 		}
+	case types.TxTransfer:
+		if tx.Transfer().To == tx.Body.Sender {
+			return ErrSelfTransfer
+		}
+	}
+	return nil
+}
+
+// AssetReader 读取已确认的仓单。
+type AssetReader interface {
+	Asset(id codec.Hash) (*types.Asset, error)
+}
+
+// Precheck 在交易进入交易池之前，对照已确认状态检查 TRANSFER 和 REDEEM。
+//
+// 它只拒绝今后也不可能生效的交易。同一个发送者排在前面的交易可能改变仓单，
+// 例如先签发再转移，所以这里不要求仓单已经存在，也不要求版本号已经对上。
+// 签名等级是例外：它在签发后不变，仓单一旦已确认就可以立刻判断。
+func (e *Executor) Precheck(r AssetReader, tx *types.Tx) error {
+	var id codec.Hash
+	var expected uint64
+	switch tx.Body.Type {
+	case types.TxTransfer:
+		id, expected = tx.Transfer().AssetID, tx.Transfer().ExpectedVersion
+	case types.TxRedeem:
+		id, expected = tx.Redeem().AssetID, tx.Redeem().ExpectedVersion
+	default:
+		return nil
+	}
+	a, err := r.Asset(id)
+	if err != nil || a == nil {
+		return err
+	}
+	if !hasExactly(tx, a.Tier.Algs()) {
+		return fmt.Errorf("%w：该仓单要求 %v", ErrSigPolicy, a.Tier.Algs())
+	}
+	if a.Status != types.AssetActive {
+		return ErrAssetRedeemed
+	}
+	if expected < a.Version {
+		return &AssetVersionError{Current: a.Version, Got: expected}
+	}
+	if expected == a.Version && a.Holder != tx.Body.Sender {
+		return ErrNotHolder
 	}
 	return nil
 }
@@ -204,14 +295,8 @@ func (e *Executor) apply(o *Overlay, tx *types.Tx, sigsVerified bool) error {
 				return ErrOverflow
 			}
 		}
-		if !sigsVerified {
-			keys, err := o.Keys(sender)
-			if err != nil {
-				return err
-			}
-			if err := e.VerifySigs(tx, keys); err != nil {
-				return err
-			}
+		if err := e.verifySender(o, tx, sigsVerified); err != nil {
+			return err
 		}
 		acc.Nonce++
 		if p.To == sender {
@@ -224,12 +309,144 @@ func (e *Executor) apply(o *Overlay, tx *types.Tx, sigsVerified bool) error {
 			o.SetAccount(p.To, recv)
 		}
 
+	case types.TxIssue:
+		if !acc.Registered {
+			return ErrNotRegistered
+		}
+		if acc.Balance < fee {
+			return ErrInsufficientBalance
+		}
+		p := tx.Issue()
+		id := types.NewAssetID(e.ChainID, sender, tx.Body.Nonce)
+		existing, err := o.Asset(id)
+		if err != nil {
+			return err
+		}
+		if existing != nil {
+			return ErrAssetExists
+		}
+		if err := e.requireRegistered(o, sender, p.Holder); err != nil {
+			return err
+		}
+		if err := e.verifySender(o, tx, sigsVerified); err != nil {
+			return err
+		}
+		acc.Balance -= fee
+		acc.Nonce++
+		o.SetAccount(sender, acc)
+		o.SetAsset(id, types.Asset{
+			Issuer:        sender,
+			Holder:        p.Holder,
+			Commitment:    p.Commitment,
+			RetentionDays: p.RetentionDays,
+			PolicyVersion: types.PolicyVersion,
+			Tier:          e.Tier(p.RetentionDays),
+			Status:        types.AssetActive,
+			Version:       0,
+		}, AssetEvent{Kind: AssetIssued, TxID: tx.ID(), To: p.Holder})
+
+	case types.TxTransfer:
+		p := tx.Transfer()
+		a, err := e.checkAssetOp(o, tx, acc, p.AssetID, p.ExpectedVersion)
+		if err != nil {
+			return err
+		}
+		if err := e.requireRegistered(o, sender, p.To); err != nil {
+			return err
+		}
+		if err := e.verifySender(o, tx, sigsVerified); err != nil {
+			return err
+		}
+		acc.Balance -= fee
+		acc.Nonce++
+		o.SetAccount(sender, acc)
+		a.Holder = p.To
+		a.Version++
+		o.SetAsset(p.AssetID, *a, AssetEvent{Kind: AssetTransferred, TxID: tx.ID(), From: sender, To: p.To})
+
+	case types.TxRedeem:
+		p := tx.Redeem()
+		a, err := e.checkAssetOp(o, tx, acc, p.AssetID, p.ExpectedVersion)
+		if err != nil {
+			return err
+		}
+		if err := e.verifySender(o, tx, sigsVerified); err != nil {
+			return err
+		}
+		acc.Balance -= fee
+		acc.Nonce++
+		o.SetAccount(sender, acc)
+		a.Status = types.AssetRedeemed
+		a.Version++
+		o.SetAsset(p.AssetID, *a, AssetEvent{Kind: AssetRedeemedEvent, TxID: tx.ID(), From: sender, To: sender})
+
 	default:
 		return fmt.Errorf("未知的交易类型 %d", uint8(tx.Body.Type))
 	}
 
 	o.fees += fee
 	return nil
+}
+
+// checkAssetOp 做 TRANSFER 和 REDEEM 共有的检查，返回仓单的副本。
+//
+// 顺序由便宜到贵，签名等级放在最后：发送者已登记、付得起手续费、仓单存在、
+// 仍然有效、发送者是持有人、版本号对得上，最后才核对交易带的签名算法是否
+// 恰好等于仓单记录里的等级。验签由调用方在这之后进行。
+func (e *Executor) checkAssetOp(o *Overlay, tx *types.Tx, acc Account, id codec.Hash, expected uint64) (*types.Asset, error) {
+	if !acc.Registered {
+		return nil, ErrNotRegistered
+	}
+	if acc.Balance < tx.Body.Fee {
+		return nil, ErrInsufficientBalance
+	}
+	a, err := o.Asset(id)
+	if err != nil {
+		return nil, err
+	}
+	if a == nil {
+		return nil, ErrAssetNotFound
+	}
+	if a.Status != types.AssetActive {
+		return nil, ErrAssetRedeemed
+	}
+	if a.Holder != tx.Body.Sender {
+		return nil, ErrNotHolder
+	}
+	if a.Version != expected {
+		return nil, &AssetVersionError{Current: a.Version, Got: expected}
+	}
+	if !hasExactly(tx, a.Tier.Algs()) {
+		return nil, fmt.Errorf("%w：该仓单要求 %v", ErrSigPolicy, a.Tier.Algs())
+	}
+	return a, nil
+}
+
+// requireRegistered 确认仓单的接收方已经登记了公钥。发送者自己不必再查。
+func (e *Executor) requireRegistered(o *Overlay, sender, who types.Address) error {
+	if who == sender {
+		return nil
+	}
+	acc, err := o.Account(who)
+	if err != nil {
+		return err
+	}
+	if !acc.Registered {
+		return ErrRecipientNotRegistered
+	}
+	return nil
+}
+
+// verifySender 用发送者登记的公钥验证交易签名，已经验过的直接通过。
+func (e *Executor) verifySender(o *Overlay, tx *types.Tx, sigsVerified bool) error {
+	if sigsVerified {
+		return nil
+	}
+	keys, err := o.Keys(tx.Body.Sender)
+	if err != nil {
+		return err
+	}
+	return e.VerifySigs(tx, keys)
 }
 
 // Finalize 在区块末尾把出块奖励和本块手续费记给提议者。

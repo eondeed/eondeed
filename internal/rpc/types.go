@@ -5,8 +5,11 @@
 package rpc
 
 import (
+	"errors"
+
 	"eondeed/internal/codec"
 	"eondeed/internal/smt"
+	"eondeed/internal/state"
 	"eondeed/internal/types"
 )
 
@@ -20,6 +23,10 @@ const (
 	MethodTx          = "tx_get"
 	MethodBlock       = "block_get"
 	MethodStateProof  = "state_proof"
+
+	MethodAsset        = "asset_get"
+	MethodAssetHistory = "asset_history"
+	MethodAssetList    = "asset_list"
 )
 
 // 错误码。前四个是 JSON-RPC 2.0 规定的，后面是本项目自定义的。
@@ -130,6 +137,97 @@ type PayView struct {
 	Amount uint64        `json:"amount"`
 }
 
+// IssueView 是 ISSUE 载荷的 JSON 形式。资产 ID 和等级不在载荷里，
+// 由节点算出后一并给出。
+type IssueView struct {
+	AssetID       codec.Hash    `json:"asset_id"`
+	Holder        types.Address `json:"holder"`
+	Commitment    codec.Hash    `json:"commitment"`
+	RetentionDays uint32        `json:"retention_days"`
+	Tier          string        `json:"tier"`
+}
+
+// TransferView 是 TRANSFER 载荷的 JSON 形式。
+type TransferView struct {
+	AssetID         codec.Hash    `json:"asset_id"`
+	To              types.Address `json:"to"`
+	ExpectedVersion uint64        `json:"expected_version"`
+}
+
+// RedeemView 是 REDEEM 载荷的 JSON 形式。
+type RedeemView struct {
+	AssetID         codec.Hash `json:"asset_id"`
+	ExpectedVersion uint64     `json:"expected_version"`
+}
+
+// AssetParam 是 asset_get 的参数。不给 Height 时取链头。
+type AssetParam struct {
+	ID     codec.Hash `json:"id"`
+	Height *uint64    `json:"height,omitempty"`
+}
+
+// Asset 是 asset_get 的结果，也是 asset_list 里的一项。
+type Asset struct {
+	ID codec.Hash `json:"id"`
+	// Height 是读取这份状态时的高度。
+	Height        uint64        `json:"height"`
+	Issuer        types.Address `json:"issuer"`
+	Holder        types.Address `json:"holder"`
+	Commitment    codec.Hash    `json:"commitment"`
+	RetentionDays uint32        `json:"retention_days"`
+	PolicyVersion uint8         `json:"policy_version"`
+	// Tier 是 single 或 dual，RequiredSigs 是该等级要求的签名算法。
+	Tier         string   `json:"tier"`
+	RequiredSigs []string `json:"required_sigs"`
+	// Status 是 active 或 redeemed。
+	Status  string `json:"status"`
+	Version uint64 `json:"version"`
+}
+
+// NewAsset 把仓单记录转成 JSON 形式。
+func NewAsset(id codec.Hash, height uint64, a *types.Asset) Asset {
+	out := Asset{
+		ID: id, Height: height,
+		Issuer: a.Issuer, Holder: a.Holder, Commitment: a.Commitment,
+		RetentionDays: a.RetentionDays, PolicyVersion: a.PolicyVersion,
+		Tier: a.Tier.String(), Status: a.Status.String(), Version: a.Version,
+	}
+	for _, alg := range a.Tier.Algs() {
+		out.RequiredSigs = append(out.RequiredSigs, alg.String())
+	}
+	return out
+}
+
+// MaxListLimit 是 asset_history 和 asset_list 一次最多返回的条数。
+const MaxListLimit = 500
+
+// AssetHistoryParam 是 asset_history 的参数。From 是起始版本号。
+// Limit 为 0 时取 MaxListLimit。
+type AssetHistoryParam struct {
+	ID    codec.Hash `json:"id"`
+	From  uint64     `json:"from,omitempty"`
+	Limit int        `json:"limit,omitempty"`
+}
+
+// AssetStep 是仓单历史里的一步。
+type AssetStep struct {
+	// Version 是这一步之后的资产版本号。0 是签发。
+	Version uint64        `json:"version"`
+	TxID    codec.Hash    `json:"txid"`
+	Type    string        `json:"type"`
+	Sender  types.Address `json:"sender"`
+	SigAlgs []string      `json:"sig_algs"`
+	Size    int           `json:"size"`
+	Height  uint64        `json:"height"`
+	Index   uint32        `json:"index"`
+}
+
+// AssetListParam 是 asset_list 的参数。
+type AssetListParam struct {
+	Holder types.Address `json:"holder"`
+	Limit  int           `json:"limit,omitempty"`
+}
+
 // BlockParam 是 block_get 的参数。Height 和 ID 二选一，都不给时返回链头区块。
 type BlockParam struct {
 	Height *uint64     `json:"height,omitempty"`
@@ -147,20 +245,47 @@ type Block struct {
 	Raw     codec.HexBytes `json:"raw,omitempty"`
 }
 
-// StateProofParam 是 state_proof 的参数。不给 Height 时取链头。
+// StateProofParam 是 state_proof 的参数。Address 和 AssetID 给且只给一个，
+// 分别取账户记录和仓单记录的证明。不给 Height 时取链头。
 type StateProofParam struct {
-	Address types.Address `json:"address"`
-	Height  *uint64       `json:"height,omitempty"`
+	Address *types.Address `json:"address,omitempty"`
+	AssetID *codec.Hash    `json:"asset_id,omitempty"`
+	Height  *uint64        `json:"height,omitempty"`
 }
 
 // StateProof 是 state_proof 的结果，也是钱包保存证明文件的格式。
+// Address 和 AssetID 有且只有一个，说明证明的是账户还是仓单。
 //
-// 校验方法：用 Address 算出状态树路径，检查 Proof 能把 Value（为空表示账户
-// 不存在）连到 StateRoot，再确认 StateRoot 就是 Height 那一块区块头里的状态根。
+// 校验方法：用 Address 或 AssetID 算出状态树路径，检查 Proof 能把 Value
+// （为空表示记录不存在）连到 StateRoot，再确认 StateRoot 就是 Height 那一块
+// 区块头里的状态根。
 type StateProof struct {
-	Address   types.Address  `json:"address"`
+	Address   *types.Address `json:"address,omitempty"`
+	AssetID   *codec.Hash    `json:"asset_id,omitempty"`
 	Height    uint64         `json:"height"`
 	StateRoot codec.Hash     `json:"state_root"`
 	Value     codec.HexBytes `json:"value"`
 	Proof     smt.Proof      `json:"proof"`
+}
+
+// Path 返回证明对应的状态树路径。
+func (p *StateProof) Path() (codec.Hash, error) {
+	switch {
+	case p.Address != nil && p.AssetID == nil:
+		return state.AccountPath(*p.Address), nil
+	case p.AssetID != nil && p.Address == nil:
+		return state.AssetPath(*p.AssetID), nil
+	default:
+		return codec.Hash{}, errors.New("证明必须指明一个地址或一个资产 ID，且只能指明一个")
+	}
+}
+
+// Verify 检查证明把记录连到了它声明的状态根。
+// 它不检查状态根本身是否可信，那一步由调用方完成。
+func (p *StateProof) Verify() error {
+	path, err := p.Path()
+	if err != nil {
+		return err
+	}
+	return smt.VerifyProof(p.StateRoot, path, p.Value, &p.Proof)
 }

@@ -54,6 +54,12 @@ type env struct {
 // registered 里的账户各有 1000 RWC 且在创世时已登记。
 func newEnv(t *testing.T, funded, registered []*actor) *env {
 	t.Helper()
+	return newEnvParams(t, types.DefaultParams(), funded, registered)
+}
+
+// newEnvParams 与 newEnv 相同，但使用给定的协议参数。
+func newEnvParams(t *testing.T, params types.Params, funded, registered []*actor) *env {
+	t.Helper()
 	cons, err := crypto.GenerateSigner(crypto.AlgMLDSA65)
 	if err != nil {
 		t.Fatal(err)
@@ -62,7 +68,7 @@ func newEnv(t *testing.T, funded, registered []*actor) *env {
 	gen := &types.Genesis{
 		ChainID:    testChainID,
 		TimeMs:     1_000,
-		Params:     types.DefaultParams(),
+		Params:     params,
 		Validators: []types.Validator{{Operator: op.addr, ConsensusPub: cons.Public(), Power: 1}},
 	}
 	for _, a := range funded {

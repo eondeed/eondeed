@@ -177,6 +177,24 @@ func (s *Server) dispatch(method string, params json.RawMessage) (any, *Error) {
 			return nil, e
 		}
 		return s.stateProof(p)
+	case MethodAsset:
+		var p AssetParam
+		if e := decodeParams(params, &p); e != nil {
+			return nil, e
+		}
+		return s.asset(p)
+	case MethodAssetHistory:
+		var p AssetHistoryParam
+		if e := decodeParams(params, &p); e != nil {
+			return nil, e
+		}
+		return s.assetHistory(p)
+	case MethodAssetList:
+		var p AssetListParam
+		if e := decodeParams(params, &p); e != nil {
+			return nil, e
+		}
+		return s.assetList(p)
 	default:
 		return nil, &Error{CodeMethodNotFound, "未知方法 " + method}
 	}
@@ -232,12 +250,7 @@ func (s *Server) tx(p TxParam) (any, *Error) {
 	for _, a := range tx.SigAlgs() {
 		out.SigAlgs = append(out.SigAlgs, a.String())
 	}
-	switch {
-	case tx.Register() != nil:
-		out.Payload = tx.Register()
-	case tx.Pay() != nil:
-		out.Payload = PayView{To: tx.Pay().To, Amount: tx.Pay().Amount}
-	}
+	out.Payload = s.payloadView(tx)
 	if info.Confirmed {
 		out.Status = TxConfirmed
 		out.Height = info.Height
@@ -294,17 +307,122 @@ func (s *Server) stateProof(p StateProofParam) (any, *Error) {
 	if p.Height != nil {
 		height = *p.Height
 	}
-	ap, err := s.c.ProveAccount(p.Address, height)
+	var sp *chain.StateProof
+	var err error
+	switch {
+	case p.Address != nil && p.AssetID == nil:
+		sp, err = s.c.ProveAccount(*p.Address, height)
+	case p.AssetID != nil && p.Address == nil:
+		sp, err = s.c.ProveAsset(*p.AssetID, height)
+	default:
+		return nil, &Error{CodeInvalidParams, "address 和 asset_id 必须给且只给一个"}
+	}
 	if err != nil {
 		return nil, s.internal(err)
 	}
 	return StateProof{
 		Address:   p.Address,
-		Height:    ap.Height,
-		StateRoot: ap.StateRoot,
-		Value:     ap.Value,
-		Proof:     *ap.Proof,
+		AssetID:   p.AssetID,
+		Height:    sp.Height,
+		StateRoot: sp.StateRoot,
+		Value:     sp.Value,
+		Proof:     *sp.Proof,
 	}, nil
+}
+
+// payloadView 把交易载荷转成 JSON 形式。
+func (s *Server) payloadView(tx *types.Tx) any {
+	switch {
+	case tx.Register() != nil:
+		return tx.Register()
+	case tx.Pay() != nil:
+		return PayView{To: tx.Pay().To, Amount: tx.Pay().Amount}
+	case tx.Issue() != nil:
+		p := tx.Issue()
+		id, _ := tx.AssetID()
+		return IssueView{
+			AssetID: id, Holder: p.Holder, Commitment: p.Commitment, RetentionDays: p.RetentionDays,
+			Tier: s.c.Executor().Tier(p.RetentionDays).String(),
+		}
+	case tx.Transfer() != nil:
+		p := tx.Transfer()
+		return TransferView{AssetID: p.AssetID, To: p.To, ExpectedVersion: p.ExpectedVersion}
+	case tx.Redeem() != nil:
+		p := tx.Redeem()
+		return RedeemView{AssetID: p.AssetID, ExpectedVersion: p.ExpectedVersion}
+	}
+	return nil
+}
+
+func (s *Server) asset(p AssetParam) (any, *Error) {
+	height := s.c.Head().Height
+	if p.Height != nil {
+		height = *p.Height
+	}
+	a, err := s.c.AssetAt(p.ID, height)
+	if err != nil {
+		return nil, s.internal(err)
+	}
+	return NewAsset(p.ID, height, a), nil
+}
+
+func listLimit(n int) (int, *Error) {
+	switch {
+	case n < 0:
+		return 0, &Error{CodeInvalidParams, "limit 不能为负"}
+	case n == 0 || n > MaxListLimit:
+		return MaxListLimit, nil
+	default:
+		return n, nil
+	}
+}
+
+func (s *Server) assetHistory(p AssetHistoryParam) (any, *Error) {
+	limit, e := listLimit(p.Limit)
+	if e != nil {
+		return nil, e
+	}
+	steps, err := s.c.AssetHistory(p.ID, p.From, limit)
+	if err != nil {
+		return nil, s.internal(err)
+	}
+	out := make([]AssetStep, 0, len(steps))
+	for _, st := range steps {
+		info, err := s.c.Tx(st.TxID)
+		if err != nil {
+			return nil, s.internal(err)
+		}
+		step := AssetStep{
+			Version: st.Version, TxID: st.TxID,
+			Type: info.Tx.Body.Type.String(), Sender: info.Tx.Body.Sender, Size: info.Tx.Size(),
+			Height: info.Height, Index: info.Index,
+		}
+		for _, alg := range info.Tx.SigAlgs() {
+			step.SigAlgs = append(step.SigAlgs, alg.String())
+		}
+		out = append(out, step)
+	}
+	return out, nil
+}
+
+func (s *Server) assetList(p AssetListParam) (any, *Error) {
+	limit, e := listLimit(p.Limit)
+	if e != nil {
+		return nil, e
+	}
+	ids, head, err := s.c.Holdings(p.Holder, limit)
+	if err != nil {
+		return nil, s.internal(err)
+	}
+	out := make([]Asset, 0, len(ids))
+	for _, id := range ids {
+		a, err := s.c.AssetAt(id, head.Height)
+		if err != nil {
+			return nil, s.internal(err)
+		}
+		out = append(out, NewAsset(id, head.Height, a))
+	}
+	return out, nil
 }
 
 // limiter 是按来源地址计数的令牌桶。

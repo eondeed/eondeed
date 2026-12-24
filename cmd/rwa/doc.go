@@ -1,0 +1,232 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+
+	"eondeed/internal/codec"
+	"eondeed/internal/material"
+	"eondeed/internal/rpc"
+	"eondeed/internal/types"
+)
+
+func (a *app) doc(args []string) error {
+	if len(args) == 0 {
+		return errors.New("用法: rwa doc verify|grant")
+	}
+	switch args[0] {
+	case "verify":
+		return a.docVerify(args[1:])
+	case "grant":
+		return a.docGrant(args[1:])
+	default:
+		return fmt.Errorf("未知的 doc 子命令 %q", args[0])
+	}
+}
+
+// docVerify 核对一份资料是不是仓单上链时承诺的那一份。
+//
+// 步骤：取得资料和盐（解密资料包，或读明文文件）；重新计算承诺；
+// 取仓单在指定高度的状态证明并确认状态根可信；比对两个承诺。
+func (a *app) docVerify(args []string) error {
+	fs := flag.NewFlagSet("doc verify", flag.ExitOnError)
+	pkgPath := fs.String("package", "", "加密资料包")
+	as := fs.String("as", "", "用哪个账户解密资料包")
+	plainPath := fs.String("plain", "", "明文资料文件（由 --out 导出）")
+	height := fs.Int64("height", -1, "对照哪个高度的链上记录，默认取链头")
+	rootHex := fs.String("root", "", "从可信渠道取得的状态根（十六进制）")
+	proofPath := fs.String("proof", "", "使用已保存的仓单证明文件，不向节点取")
+	show := fs.Bool("show", false, "校验通过后显示资料内容")
+	outPath := fs.String("out", "", "校验通过后把明文资料写入文件")
+	_ = fs.Parse(args)
+	if (*pkgPath == "") == (*plainPath == "") {
+		return errors.New("--package 和 --plain 必须给且只给一个")
+	}
+
+	// 第一步：取得资料和盐。
+	var chainID string
+	var assetID codec.Hash
+	var content *material.Content
+	if *pkgPath != "" {
+		if *as == "" {
+			return errors.New("--as 必填：用哪个账户解密资料包")
+		}
+		pkg, err := material.LoadPackage(*pkgPath)
+		if err != nil {
+			return err
+		}
+		acc, err := a.loadAccount(*as)
+		if err != nil {
+			return err
+		}
+		if content, err = pkg.Open(acc.Address, acc.KEM()); err != nil {
+			return fmt.Errorf("校验失败：%w", err)
+		}
+		chainID, assetID = pkg.ChainID, pkg.AssetID
+	} else {
+		data, err := os.ReadFile(*plainPath)
+		if err != nil {
+			return err
+		}
+		var plain material.PlainFile
+		dec := json.NewDecoder(bytesReader(data))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&plain); err != nil {
+			return fmt.Errorf("明文资料文件格式错误: %w", err)
+		}
+		if content, err = plain.Content(); err != nil {
+			return err
+		}
+		chainID, assetID = plain.ChainID, plain.AssetID
+	}
+	commitment := material.Commitment(assetID, content.Salt, content.Doc)
+
+	// 第二步：取仓单的状态证明，确认它连到一个可信的状态根。
+	var proof *rpc.StateProof
+	if *proofPath != "" {
+		var err error
+		if proof, err = loadProofFile(*proofPath); err != nil {
+			return err
+		}
+		if *height >= 0 && proof.Height != uint64(*height) {
+			return fmt.Errorf("证明文件的高度是 %d，不是 --height 给出的 %d", proof.Height, *height)
+		}
+	} else {
+		var params rpc.ChainParams
+		if err := a.client().Call(rpc.MethodParams, nil, &params); err != nil {
+			return err
+		}
+		if params.ChainID != chainID {
+			return fmt.Errorf("资料属于链 %s，节点是 %s", chainID, params.ChainID)
+		}
+		p := rpc.StateProofParam{AssetID: &assetID}
+		if *height >= 0 {
+			h := uint64(*height)
+			p.Height = &h
+		}
+		proof = &rpc.StateProof{}
+		if err := a.client().Call(rpc.MethodStateProof, p, proof); err != nil {
+			return err
+		}
+	}
+	if proof.AssetID == nil || proof.Address != nil || *proof.AssetID != assetID {
+		return errors.New("校验失败：状态证明不是这张仓单的")
+	}
+	anchor, err := a.trustRoot(proof.Height, proof.StateRoot, *rootHex)
+	if err != nil {
+		return err
+	}
+	if err := proof.Verify(); err != nil {
+		return fmt.Errorf("校验失败：状态证明未通过：%w", err)
+	}
+	if len(proof.Value) == 0 {
+		return fmt.Errorf("校验失败：高度 %d 时这张仓单还不存在", proof.Height)
+	}
+	rec, err := types.DecodeAsset(proof.Value)
+	if err != nil {
+		return fmt.Errorf("校验失败：%w", err)
+	}
+
+	// 第三步：比对承诺。
+	if rec.Commitment != commitment {
+		return errors.New("校验失败：资料与链上的承诺不一致，资料被改动过，或者不是签发时的那一份")
+	}
+
+	view := rpc.NewAsset(assetID, proof.Height, rec)
+	docJSON, err := material.ToJSON(content.Doc)
+	if err != nil {
+		return err
+	}
+	if *outPath != "" {
+		plain, err := material.NewPlainFile(chainID, assetID, content)
+		if err != nil {
+			return err
+		}
+		data, err := json.MarshalIndent(plain, "", "  ")
+		if err != nil {
+			return err
+		}
+		// 明文资料含有盐，等同于资料本身，只给本人读。
+		if err := os.WriteFile(*outPath, append(data, '\n'), 0o600); err != nil {
+			return err
+		}
+	}
+	if a.jsonOut {
+		out := map[string]any{"valid": true, "asset": view, "commitment": commitment, "state_root": proof.StateRoot, "anchor": anchor}
+		if *show {
+			out["document"] = json.RawMessage(docJSON)
+		}
+		return a.printJSON(out)
+	}
+	fmt.Println("校验通过：资料与链上的承诺一致")
+	a.printAsset(&view)
+	fmt.Printf("状态根      %s\n", proof.StateRoot)
+	fmt.Printf("状态根来源  %s\n", anchor)
+	if *outPath != "" {
+		fmt.Printf("明文资料    已写入 %s（含盐，请妥善保管）\n", *outPath)
+	}
+	if *show {
+		fmt.Printf("资料内容\n%s\n", docJSON)
+	}
+	return nil
+}
+
+func (a *app) docGrant(args []string) error {
+	fs := flag.NewFlagSet("doc grant", flag.ExitOnError)
+	pkgPath := fs.String("package", "", "加密资料包")
+	as := fs.String("as", "", "已获授权的账户名")
+	to := fs.String("to", "", "要授权的账户名或地址")
+	outPath := fs.String("out", "", "写到另一个文件，默认更新原文件")
+	_ = fs.Parse(args)
+	if *pkgPath == "" || *as == "" || *to == "" {
+		return errors.New("--package、--as 和 --to 必填")
+	}
+	pkg, err := material.LoadPackage(*pkgPath)
+	if err != nil {
+		return err
+	}
+	ks, err := a.keystore()
+	if err != nil {
+		return err
+	}
+	toAddr, err := ks.Resolve(*to)
+	if err != nil {
+		return err
+	}
+	if pkg.IsRecipient(toAddr) {
+		return errors.New("这个账户已在授权名单里")
+	}
+	// 对方的公钥从节点取，地址核对无误后才使用。
+	keys, err := a.fetchKeys(toAddr)
+	if err != nil {
+		return err
+	}
+	recipient, err := material.RecipientOf(keys)
+	if err != nil {
+		return err
+	}
+	acc, err := a.loadAccount(*as)
+	if err != nil {
+		return err
+	}
+	if err := pkg.Grant(acc.Address, acc.KEM(), recipient); err != nil {
+		return err
+	}
+	path := *outPath
+	if path == "" {
+		path = *pkgPath
+	}
+	if err := pkg.Save(path); err != nil {
+		return err
+	}
+	if a.jsonOut {
+		return a.printJSON(map[string]any{"package": path, "asset_id": pkg.AssetID, "granted_to": toAddr, "recipients": len(pkg.Recipients)})
+	}
+	fmt.Printf("已授权给 %s\n", toAddr)
+	fmt.Printf("资料包      %s（现有 %d 个授权账户）\n", path, len(pkg.Recipients))
+	fmt.Println("授权无法撤回：对方解密之后就持有了资料。")
+	return nil
+}

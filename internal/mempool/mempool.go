@@ -38,10 +38,11 @@ func DefaultConfig() Config {
 	return Config{MaxTxs: 50_000, MaxBytes: 512 << 20, MaxPerSender: 64}
 }
 
-// StateReader 读取最新已确认的账户状态。
+// StateReader 读取最新已确认的状态。
 type StateReader interface {
 	Account(addr types.Address) (state.Account, error)
 	Keys(addr types.Address) (*types.AccountKeys, error)
+	Asset(id codec.Hash) (*types.Asset, error)
 }
 
 type entry struct {
@@ -81,8 +82,8 @@ func New(cfg Config, exec *state.Executor, reader func() StateReader) *Pool {
 
 // Add 检查一笔交易并放入交易池。
 //
-// 检查顺序由便宜到贵：结构和手续费、Nonce 范围、登记状态和余额、容量，
-// 最后才验签。
+// 检查顺序由便宜到贵：结构和手续费、Nonce 范围、登记状态和余额、仓单的
+// 签名等级和归属、容量，最后才验签。双签交易的 SLH-DSA 验签因此排在最后。
 func (p *Pool) Add(tx *types.Tx) error {
 	if err := p.exec.CheckBasic(tx); err != nil {
 		return err
@@ -197,6 +198,9 @@ func (p *Pool) precheck(tx *types.Tx) (*types.AccountKeys, error) {
 	}
 	if acc.Balance < cost {
 		return nil, state.ErrInsufficientBalance
+	}
+	if err := p.exec.Precheck(view, tx); err != nil {
+		return nil, err
 	}
 
 	if len(p.byID)+1 > p.cfg.MaxTxs || p.bytes+tx.Size() > p.cfg.MaxBytes {

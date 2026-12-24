@@ -9,13 +9,13 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"golang.org/x/term"
 
 	"eondeed/internal/codec"
 	"eondeed/internal/rpc"
-	"eondeed/internal/smt"
 	"eondeed/internal/state"
 	"eondeed/internal/types"
 	"eondeed/internal/wallet"
@@ -65,6 +65,28 @@ func usage() {
   pay --from <名字> --to <名字或地址> --amount <金额> [--tip N] [--wait]
       金额可写最小单位（如 1500000）或带 rwc 后缀（如 1.5rwc）
 
+仓单:
+  asset issue --from <发行人> --holder <名字或地址> --days <存证天数>
+              --doc <资料.json> [--out 资料包] [--tip N] [--wait]
+      签发仓单。资料只留在链下：链上写入承诺，资料加密成资料包，
+      授权给发行人和持有人。存证天数达到链的阈值时自动双签
+  asset transfer --from <持有人> --id <资产 ID> --to <名字或地址> [--tip N] [--wait]
+  asset redeem --from <持有人> --id <资产 ID> [--tip N] [--wait]
+  asset show <资产 ID> [--height H]
+  asset list <名字或地址>    账户名下的仓单
+  asset history <资产 ID>    仓单从签发到现在的每一步
+  asset audit <资产 ID> [--height H] [--out 证据包]
+  asset audit --file <证据包> [--root <状态根>]
+      取出全部历史交易，逐笔验签并重建仓单，确认没有一步缺签或降级
+
+资料:
+  doc verify --package <资料包> --as <名字> [--height H] [--root <状态根>]
+             [--proof 证明文件] [--show] [--out 明文文件]
+  doc verify --plain <明文文件> [--height H] [--root <状态根>] [--proof 证明文件] [--show]
+      解密资料并对照指定高度的链上承诺，改动一个字段即失败
+  doc grant --package <资料包> --as <名字> --to <名字或地址> [--out 新资料包]
+      把资料包追加授权给另一个账户，例如受让人或审计方
+
 查询:
   status                     链头高度、状态根和交易池
   account <名字或地址>       余额、Nonce 和登记状态
@@ -73,6 +95,7 @@ func usage() {
 
 状态证明:
   proof get <名字或地址> [--height H] [--out 文件]
+  proof get --asset <资产 ID> [--height H] [--out 文件]
   proof verify --file <文件> [--root <状态根>]
       不给 --root 时向节点查询该高度的区块头并比对状态根
 
@@ -112,6 +135,10 @@ func (a *app) run(cmd string, args []string) error {
 		return a.block(args)
 	case "proof":
 		return a.proof(args)
+	case "asset":
+		return a.asset(args)
+	case "doc":
+		return a.doc(args)
 	case "help", "-h", "--help":
 		usage()
 		return nil
@@ -248,6 +275,7 @@ func (a *app) keys(args []string) error {
 // txContext 是构造交易前从节点取的信息。
 type txContext struct {
 	chainID string
+	params  types.Params
 	fees    wallet.FeeInputs
 	account rpc.Account
 }
@@ -264,6 +292,7 @@ func (a *app) txContext(addr types.Address, tip uint64) (*txContext, error) {
 	}
 	return &txContext{
 		chainID: params.ChainID,
+		params:  params.Params,
 		fees:    wallet.FeeInputs{BaseFee: params.Params.BaseFee, RegisterFee: params.Params.RegisterFee, Tip: tip},
 		account: acc,
 	}, nil
@@ -284,12 +313,22 @@ func (a *app) loadAccount(name string) (*wallet.Account, error) {
 	return ks.Load(name, pw)
 }
 
-// submit 提交交易并按需等待确认。
-func (a *app) submit(tx *types.Tx, wait bool) error {
+// field 是提交交易后要一并显示的一项附加信息。
+type field struct {
+	key   string // JSON 输出里的键
+	label string // 文本输出里的标签，已含对齐用的空格
+	value any
+}
+
+// submit 提交交易并按需等待确认。extra 在交易被节点接受之后才显示。
+func (a *app) submit(tx *types.Tx, wait bool, extra ...field) error {
 	c := a.client()
 	var res rpc.SubmitResult
 	if err := c.Call(rpc.MethodSubmit, rpc.SubmitParam{Tx: tx.Raw()}, &res); err != nil {
-		return fmt.Errorf("节点拒绝了交易: %w", err)
+		if isRejected(err) {
+			return fmt.Errorf("节点拒绝了交易: %w", err)
+		}
+		return fmt.Errorf("提交交易时出错，无法确定节点是否已收到: %w", err)
 	}
 	out := map[string]any{
 		"txid":     res.TxID,
@@ -298,6 +337,12 @@ func (a *app) submit(tx *types.Tx, wait bool) error {
 		"fee":      tx.Body.Fee,
 		"sig_algs": algNames(tx),
 		"status":   rpc.TxPending,
+	}
+	for _, f := range extra {
+		out[f.key] = f.value
+		if !a.jsonOut {
+			fmt.Printf("%s%v\n", f.label, f.value)
+		}
 	}
 	if !a.jsonOut {
 		fmt.Printf("交易 ID   %s\n", res.TxID)
@@ -309,7 +354,7 @@ func (a *app) submit(tx *types.Tx, wait bool) error {
 	if wait {
 		info, err := a.waitConfirmed(res.TxID, 60*time.Second)
 		if err != nil {
-			return err
+			return &submitted{err}
 		}
 		out["status"] = info.Status
 		out["height"] = info.Height
@@ -547,22 +592,37 @@ func (a *app) proof(args []string) error {
 }
 
 func (a *app) proofGet(args []string) error {
-	if len(args) == 0 {
-		return errors.New("用法: rwa proof get <名字或地址> [--height H] [--out 文件]")
-	}
+	const usageLine = "用法: rwa proof get <名字或地址> | --asset <资产 ID> [--height H] [--out 文件]"
 	fs := flag.NewFlagSet("proof get", flag.ExitOnError)
+	assetHex := fs.String("asset", "", "资产 ID；给出时取仓单记录的证明")
 	height := fs.Int64("height", -1, "高度，默认取链头")
 	out := fs.String("out", "", "把证明写入文件")
-	_ = fs.Parse(args[1:])
-	ks, err := a.keystore()
-	if err != nil {
-		return err
+	var who string
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		who, args = args[0], args[1:]
 	}
-	addr, err := ks.Resolve(args[0])
-	if err != nil {
-		return err
+	_ = fs.Parse(args)
+	if (who == "") == (*assetHex == "") || fs.NArg() != 0 {
+		return errors.New(usageLine)
 	}
-	p := rpc.StateProofParam{Address: addr}
+	var p rpc.StateProofParam
+	if who != "" {
+		ks, err := a.keystore()
+		if err != nil {
+			return err
+		}
+		addr, err := ks.Resolve(who)
+		if err != nil {
+			return err
+		}
+		p.Address = &addr
+	} else {
+		id, err := codec.ParseHash(*assetHex)
+		if err != nil {
+			return fmt.Errorf("资产 ID 无效: %w", err)
+		}
+		p.AssetID = &id
+	}
 	if *height >= 0 {
 		h := uint64(*height)
 		p.Height = &h
@@ -571,8 +631,11 @@ func (a *app) proofGet(args []string) error {
 	if err := a.client().Call(rpc.MethodStateProof, p, &proof); err != nil {
 		return err
 	}
-	// 拿到证明先自己验一遍，再交给用户。
-	if _, err := verifyStateProof(&proof); err != nil {
+	// 拿到证明先自己验一遍，再交给用户。节点返回的证明必须正是所问的那条记录。
+	if !sameTarget(&proof, &p) {
+		return errors.New("节点返回的证明不是所问的那条记录")
+	}
+	if err := proof.Verify(); err != nil {
 		return fmt.Errorf("节点返回的证明未通过校验: %w", err)
 	}
 	data, err := json.MarshalIndent(proof, "", "  ")
@@ -590,20 +653,55 @@ func (a *app) proofGet(args []string) error {
 	return nil
 }
 
-// verifyStateProof 检查证明把账户记录连到了它声明的状态根，返回解码后的账户。
-// 它不检查状态根本身是否可信，那一步由调用方完成。
-func verifyStateProof(p *rpc.StateProof) (*state.Account, error) {
-	if err := smt.VerifyProof(p.StateRoot, state.AccountPath(p.Address), p.Value, &p.Proof); err != nil {
-		return nil, err
+func sameTarget(proof *rpc.StateProof, p *rpc.StateProofParam) bool {
+	switch {
+	case p.Address != nil:
+		return proof.Address != nil && proof.AssetID == nil && *proof.Address == *p.Address
+	case p.AssetID != nil:
+		return proof.AssetID != nil && proof.Address == nil && *proof.AssetID == *p.AssetID
 	}
-	if len(p.Value) == 0 {
-		return nil, nil
-	}
-	acc, err := state.DecodeAccount(p.Value)
+	return false
+}
+
+// loadProofFile 读取 proof get 保存的证明文件。
+func loadProofFile(path string) (*rpc.StateProof, error) {
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
-	return &acc, nil
+	var proof rpc.StateProof
+	dec := json.NewDecoder(bytesReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&proof); err != nil {
+		return nil, fmt.Errorf("证明文件格式错误: %w", err)
+	}
+	return &proof, nil
+}
+
+// trustRoot 确认 height 高度的状态根 root 可信，返回可信来源的说明。
+// 给了 rootHex 就与它比对；否则向节点取该高度的区块头比对。
+func (a *app) trustRoot(height uint64, root codec.Hash, rootHex string) (string, error) {
+	if rootHex != "" {
+		want, err := codec.ParseHash(rootHex)
+		if err != nil {
+			return "", fmt.Errorf("--root 无效: %w", err)
+		}
+		if want != root {
+			return "", errors.New("校验失败：证明里的状态根与 --root 不同")
+		}
+		return "命令行给出的状态根", nil
+	}
+	if height == 0 {
+		return "", errors.New("高度 0 没有区块头可比对，请用 --root 给出创世状态根")
+	}
+	var b rpc.Block
+	if err := a.client().Call(rpc.MethodBlock, rpc.BlockParam{Height: &height}, &b); err != nil {
+		return "", fmt.Errorf("无法取得高度 %d 的区块头: %w", height, err)
+	}
+	if b.Header.StateRoot != root {
+		return "", fmt.Errorf("校验失败：证明里的状态根与节点上高度 %d 的区块头不同", height)
+	}
+	return fmt.Sprintf("节点 %s 上高度 %d 的区块头", a.rpcURL, height), nil
 }
 
 func (a *app) proofVerify(args []string) error {
@@ -614,68 +712,66 @@ func (a *app) proofVerify(args []string) error {
 	if *file == "" {
 		return errors.New("--file 必填")
 	}
-	data, err := os.ReadFile(*file)
+	proof, err := loadProofFile(*file)
 	if err != nil {
 		return err
 	}
-	var proof rpc.StateProof
-	dec := json.NewDecoder(bytesReader(data))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&proof); err != nil {
-		return fmt.Errorf("证明文件格式错误: %w", err)
-	}
 
 	// 第一步：状态根必须可信。
-	var anchor string
-	if *rootHex != "" {
-		root, err := codec.ParseHash(*rootHex)
-		if err != nil {
-			return fmt.Errorf("--root 无效: %w", err)
-		}
-		if root != proof.StateRoot {
-			return errors.New("校验失败：证明里的状态根与 --root 不同")
-		}
-		anchor = "命令行给出的状态根"
-	} else {
-		if proof.Height == 0 {
-			return errors.New("高度 0 没有区块头可比对，请用 --root 给出创世状态根")
-		}
-		var b rpc.Block
-		if err := a.client().Call(rpc.MethodBlock, rpc.BlockParam{Height: &proof.Height}, &b); err != nil {
-			return fmt.Errorf("无法取得高度 %d 的区块头: %w", proof.Height, err)
-		}
-		if b.Header.StateRoot != proof.StateRoot {
-			return fmt.Errorf("校验失败：证明里的状态根与节点上高度 %d 的区块头不同", proof.Height)
-		}
-		anchor = fmt.Sprintf("节点 %s 上高度 %d 的区块头", a.rpcURL, proof.Height)
-	}
-
-	// 第二步：证明必须把账户记录连到这个状态根。
-	acc, err := verifyStateProof(&proof)
+	anchor, err := a.trustRoot(proof.Height, proof.StateRoot, *rootHex)
 	if err != nil {
+		return err
+	}
+	// 第二步：证明必须把记录连到这个状态根。
+	if err := proof.Verify(); err != nil {
 		return fmt.Errorf("校验失败：%w", err)
 	}
 
-	if a.jsonOut {
-		out := map[string]any{"valid": true, "address": proof.Address, "height": proof.Height, "state_root": proof.StateRoot, "exists": acc != nil}
-		if acc != nil {
+	out := map[string]any{"valid": true, "height": proof.Height, "state_root": proof.StateRoot, "exists": len(proof.Value) > 0}
+	var conclusion string
+	if proof.Address != nil {
+		out["address"] = proof.Address
+		if len(proof.Value) == 0 {
+			conclusion = "该高度下这个地址在状态树里不存在"
+		} else {
+			acc, err := state.DecodeAccount(proof.Value)
+			if err != nil {
+				return fmt.Errorf("校验失败：%w", err)
+			}
 			out["nonce"], out["balance"], out["registered"] = acc.Nonce, acc.Balance, acc.Registered
+			reg := "未登记"
+			if acc.Registered {
+				reg = "已登记"
+			}
+			conclusion = fmt.Sprintf("余额 %s（%d），Nonce %d，%s", types.FormatAmount(acc.Balance), acc.Balance, acc.Nonce, reg)
 		}
+	} else {
+		out["asset_id"] = proof.AssetID
+		if len(proof.Value) == 0 {
+			conclusion = "该高度下这张仓单在状态树里不存在"
+		} else {
+			rec, err := types.DecodeAsset(proof.Value)
+			if err != nil {
+				return fmt.Errorf("校验失败：%w", err)
+			}
+			view := rpc.NewAsset(*proof.AssetID, proof.Height, rec)
+			out["asset"] = view
+			conclusion = fmt.Sprintf("持有人 %s，%s，版本 %d，%s，存证 %d 天",
+				rec.Holder.Short(), statusName(view.Status), rec.Version, tierName(view.Tier, view.RequiredSigs), rec.RetentionDays)
+		}
+	}
+	if a.jsonOut {
 		return a.printJSON(out)
 	}
 	fmt.Println("校验通过")
-	fmt.Printf("地址        %s\n", proof.Address)
+	if proof.Address != nil {
+		fmt.Printf("地址        %s\n", proof.Address)
+	} else {
+		fmt.Printf("资产 ID     %s\n", proof.AssetID)
+	}
 	fmt.Printf("高度        %d\n", proof.Height)
 	fmt.Printf("状态根      %s\n", proof.StateRoot)
 	fmt.Printf("状态根来源  %s\n", anchor)
-	if acc == nil {
-		fmt.Println("结论        该高度下这个地址在状态树里不存在")
-		return nil
-	}
-	reg := "未登记"
-	if acc.Registered {
-		reg = "已登记"
-	}
-	fmt.Printf("结论        余额 %s（%d），Nonce %d，%s\n", types.FormatAmount(acc.Balance), acc.Balance, acc.Nonce, reg)
+	fmt.Printf("结论        %s\n", conclusion)
 	return nil
 }

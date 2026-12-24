@@ -355,8 +355,9 @@ func checkSupply(t *testing.T, c *rpc.Client, accounts []*wallet.Account, operat
 	}
 	var total uint64
 	for _, addr := range addrs {
+		addr := addr
 		var p rpc.StateProof
-		if err := c.Call(rpc.MethodStateProof, rpc.StateProofParam{Address: addr, Height: &h}, &p); err != nil {
+		if err := c.Call(rpc.MethodStateProof, rpc.StateProofParam{Address: &addr, Height: &h}, &p); err != nil {
 			t.Fatal(err)
 		}
 		if p.StateRoot != status.StateRoot && p.Height == status.Height {

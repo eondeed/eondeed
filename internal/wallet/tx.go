@@ -96,3 +96,37 @@ func (a *Account) Pay(chainID string, nonce uint64, to types.Address, amount uin
 	}
 	return a.build(body, in, crypto.AlgMLDSA44)
 }
+
+func (a *Account) buildAssetTx(chainID string, nonce uint64, typ types.TxType, payload any, algs []crypto.AlgID, in FeeInputs) (*types.Tx, error) {
+	body := types.TxBody{
+		Version: types.TxVersion,
+		ChainID: chainID,
+		Type:    typ,
+		Sender:  a.Address,
+		Nonce:   nonce,
+		Payload: codec.MustMarshal(payload),
+	}
+	return a.build(body, in, algs...)
+}
+
+// Issue 构造并签署 ISSUE。algs 是这张仓单的等级要求的签名算法：
+// 存证天数达到链的阈值时两把签名密钥都要签。
+func (a *Account) Issue(chainID string, nonce uint64, p types.IssuePayload, algs []crypto.AlgID, in FeeInputs) (*types.Tx, error) {
+	if p.RetentionDays == 0 || p.RetentionDays > types.MaxRetentionDays {
+		return nil, errors.New("存证天数必须在 1 到 36500 之间")
+	}
+	return a.buildAssetTx(chainID, nonce, types.TxIssue, p, algs, in)
+}
+
+// Transfer 构造并签署 TRANSFER。algs 取自仓单记录里的等级。
+func (a *Account) Transfer(chainID string, nonce uint64, p types.TransferPayload, algs []crypto.AlgID, in FeeInputs) (*types.Tx, error) {
+	if p.To == a.Address {
+		return nil, errors.New("不能把仓单转给自己")
+	}
+	return a.buildAssetTx(chainID, nonce, types.TxTransfer, p, algs, in)
+}
+
+// Redeem 构造并签署 REDEEM。algs 取自仓单记录里的等级。
+func (a *Account) Redeem(chainID string, nonce uint64, p types.RedeemPayload, algs []crypto.AlgID, in FeeInputs) (*types.Tx, error) {
+	return a.buildAssetTx(chainID, nonce, types.TxRedeem, p, algs, in)
+}

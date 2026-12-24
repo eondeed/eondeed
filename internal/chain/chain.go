@@ -43,6 +43,10 @@ type Chain struct {
 	mu   sync.RWMutex // 保护 head
 	head store.Head
 
+	// indexMu 让“持有索引”和链头一起变化。索引只有最新的一份，不像状态树
+	// 那样按高度可读，所以读索引时要同时知道它对应哪个链头。
+	indexMu sync.RWMutex
+
 	commitMu sync.Mutex // 串行化组块和提交
 	built    *builtBlock
 }
@@ -320,7 +324,8 @@ func (c *Chain) isValidator(addr types.Address) bool {
 }
 
 // CommitBlock 把区块接到链头并落盘。区块如果不是本节点刚组出的，先完整校验。
-// 区块、交易索引、状态树节点、新登记的公钥和链头记录在同一个批次里同步写入。
+// 区块、交易索引、状态树节点、新登记的公钥、仓单索引和链头记录在同一个批次里
+// 同步写入。
 func (c *Chain) CommitBlock(b *types.Block) error {
 	c.commitMu.Lock()
 	defer c.commitMu.Unlock()
@@ -356,15 +361,31 @@ func (c *Chain) CommitBlock(b *types.Block) error {
 	for addr, k := range res.NewKeys {
 		batch.PutAccountKeys(addr, k)
 	}
+	// 仓单索引按变动发生的顺序写。同一张仓单在一个块里转手多次时，
+	// 批次里靠后的写入覆盖靠前的，最后留下的就是最终持有人。
+	for _, ev := range res.AssetEvents {
+		batch.PutAssetStep(ev.ID, ev.Version, ev.TxID)
+		switch ev.Kind {
+		case state.AssetIssued:
+			batch.PutHolding(ev.To, ev.ID)
+		case state.AssetTransferred:
+			batch.DeleteHolding(ev.From, ev.ID)
+			batch.PutHolding(ev.To, ev.ID)
+		}
+	}
 	newHead := store.Head{Height: b.Header.Height, BlockID: id, StateRoot: res.StateRoot, TimeMs: b.Header.TimeMs}
 	batch.SetHead(newHead)
+
+	c.indexMu.Lock()
 	if err := batch.Commit(); err != nil {
+		c.indexMu.Unlock()
 		return err
 	}
-
 	c.mu.Lock()
 	c.head = newHead
 	c.mu.Unlock()
+	c.indexMu.Unlock()
+
 	c.pool.Committed(txs)
 	return nil
 }
@@ -439,17 +460,17 @@ func (c *Chain) Tx(id codec.Hash) (*TxInfo, error) {
 	}, nil
 }
 
-// AccountProof 是账户在某个高度的状态证明。
-type AccountProof struct {
+// StateProof 是状态树里一条记录在某个高度的证明。
+type StateProof struct {
 	Height    uint64
 	StateRoot codec.Hash
-	// Value 是账户记录的规范编码，账户不存在时为空。
+	// Value 是记录的规范编码，记录不存在时为空。
 	Value []byte
 	Proof *smt.Proof
 }
 
-// ProveAccount 生成账户在指定高度的状态证明。
-func (c *Chain) ProveAccount(addr types.Address, height uint64) (*AccountProof, error) {
+// ViewAt 返回指定高度提交后的状态。高度超过链头时返回 ErrNotFound。
+func (c *Chain) ViewAt(height uint64) (*state.View, error) {
 	if height > c.Head().Height {
 		return nil, ErrNotFound
 	}
@@ -457,11 +478,60 @@ func (c *Chain) ProveAccount(addr types.Address, height uint64) (*AccountProof, 
 	if err != nil {
 		return nil, err
 	}
-	value, proof, err := state.NewView(c.st, root).ProveAccount(addr)
+	return state.NewView(c.st, root), nil
+}
+
+func (c *Chain) prove(path codec.Hash, height uint64) (*StateProof, error) {
+	v, err := c.ViewAt(height)
 	if err != nil {
 		return nil, err
 	}
-	return &AccountProof{Height: height, StateRoot: root, Value: value, Proof: proof}, nil
+	value, proof, err := v.Prove(path)
+	if err != nil {
+		return nil, err
+	}
+	return &StateProof{Height: height, StateRoot: v.Root(), Value: value, Proof: proof}, nil
+}
+
+// ProveAccount 生成账户在指定高度的状态证明。
+func (c *Chain) ProveAccount(addr types.Address, height uint64) (*StateProof, error) {
+	return c.prove(state.AccountPath(addr), height)
+}
+
+// ProveAsset 生成仓单在指定高度的状态证明。
+func (c *Chain) ProveAsset(id codec.Hash, height uint64) (*StateProof, error) {
+	return c.prove(state.AssetPath(id), height)
+}
+
+// AssetAt 返回仓单在指定高度的记录，不存在时返回 ErrNotFound。
+func (c *Chain) AssetAt(id codec.Hash, height uint64) (*types.Asset, error) {
+	v, err := c.ViewAt(height)
+	if err != nil {
+		return nil, err
+	}
+	a, err := v.Asset(id)
+	if err != nil {
+		return nil, err
+	}
+	if a == nil {
+		return nil, ErrNotFound
+	}
+	return a, nil
+}
+
+// AssetHistory 返回仓单从版本 from 起的历史交易，按版本升序，最多 limit 步。
+// 版本 0 对应签发，之后每一步对应一次转移或核销。
+func (c *Chain) AssetHistory(id codec.Hash, from uint64, limit int) ([]store.AssetStep, error) {
+	return c.st.AssetHistory(id, from, limit)
+}
+
+// Holdings 返回账户在链头持有的仓单（含已核销的），最多 limit 个，
+// 以及这份结果对应的链头。
+func (c *Chain) Holdings(holder types.Address, limit int) ([]codec.Hash, store.Head, error) {
+	c.indexMu.RLock()
+	defer c.indexMu.RUnlock()
+	ids, err := c.st.Holdings(holder, limit)
+	return ids, c.Head(), err
 }
 
 // ReplayReport 是一次重放的结果。

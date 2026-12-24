@@ -23,7 +23,12 @@ const (
 	TxRegister TxType = 1
 	// TxPay 转移测试币。
 	TxPay TxType = 2
-	// 3 至 5 预留给 M2 的 ISSUE、TRANSFER、REDEEM。
+	// TxIssue 签发一张仓单。
+	TxIssue TxType = 3
+	// TxTransfer 把仓单转给另一个账户。
+	TxTransfer TxType = 4
+	// TxRedeem 核销仓单。
+	TxRedeem TxType = 5
 )
 
 // String 返回交易类型名。
@@ -33,6 +38,12 @@ func (t TxType) String() string {
 		return "REGISTER"
 	case TxPay:
 		return "PAY"
+	case TxIssue:
+		return "ISSUE"
+	case TxTransfer:
+		return "TRANSFER"
+	case TxRedeem:
+		return "REDEEM"
 	default:
 		return fmt.Sprintf("type(%d)", uint8(t))
 	}
@@ -112,6 +123,39 @@ func (t *Tx) Pay() *PayPayload {
 	return p
 }
 
+// Issue 返回 ISSUE 的载荷，类型不符时返回 nil。
+func (t *Tx) Issue() *IssuePayload {
+	p, _ := t.payload.(*IssuePayload)
+	return p
+}
+
+// Transfer 返回 TRANSFER 的载荷，类型不符时返回 nil。
+func (t *Tx) Transfer() *TransferPayload {
+	p, _ := t.payload.(*TransferPayload)
+	return p
+}
+
+// Redeem 返回 REDEEM 的载荷，类型不符时返回 nil。
+func (t *Tx) Redeem() *RedeemPayload {
+	p, _ := t.payload.(*RedeemPayload)
+	return p
+}
+
+// AssetID 返回仓单交易作用的资产 ID。ISSUE 的资产 ID 由发行人和 Nonce 得出。
+// 其他类型的交易返回 false。
+func (t *Tx) AssetID() (codec.Hash, bool) {
+	switch p := t.payload.(type) {
+	case *IssuePayload:
+		return NewAssetID(t.Body.ChainID, t.Body.Sender, t.Body.Nonce), true
+	case *TransferPayload:
+		return p.AssetID, true
+	case *RedeemPayload:
+		return p.AssetID, true
+	default:
+		return codec.Hash{}, false
+	}
+}
+
 // SigAlgs 返回交易携带的签名算法，按升序。
 func (t *Tx) SigAlgs() []crypto.AlgID {
 	out := make([]crypto.AlgID, len(t.Sigs))
@@ -167,6 +211,24 @@ func finishTx(st SignedTx, raw []byte) (*Tx, error) {
 		var p PayPayload
 		if err := codec.Unmarshal(b.Payload, &p); err != nil {
 			return nil, fmt.Errorf("PAY 载荷无效: %w", err)
+		}
+		tx.payload = &p
+	case TxIssue:
+		var p IssuePayload
+		if err := codec.Unmarshal(b.Payload, &p); err != nil {
+			return nil, fmt.Errorf("ISSUE 载荷无效: %w", err)
+		}
+		tx.payload = &p
+	case TxTransfer:
+		var p TransferPayload
+		if err := codec.Unmarshal(b.Payload, &p); err != nil {
+			return nil, fmt.Errorf("TRANSFER 载荷无效: %w", err)
+		}
+		tx.payload = &p
+	case TxRedeem:
+		var p RedeemPayload
+		if err := codec.Unmarshal(b.Payload, &p); err != nil {
+			return nil, fmt.Errorf("REDEEM 载荷无效: %w", err)
 		}
 		tx.payload = &p
 	default:

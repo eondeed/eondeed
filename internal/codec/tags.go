@@ -17,6 +17,9 @@ const (
 	TagSMTLeaf = "rwa/v1/smt-leaf"
 	TagSMTNode = "rwa/v1/smt-node"
 	TagAsset   = "rwa/v1/asset"
+	TagDoc     = "rwa/v1/doc"
+	TagPkg     = "rwa/v1/pkg"
+	TagPkgWrap = "rwa/v1/pkg-wrap"
 )
 
 // 签名上下文字符串，对应 FIPS 204 和 FIPS 205 的 context 参数。

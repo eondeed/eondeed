@@ -155,3 +155,52 @@ func TestFeeEstimateIsExact(t *testing.T) {
 	}
 	t.Logf("REGISTER %d 字节，PAY %d 字节", reg.Size(), tipped.Size())
 }
+
+// 仓单交易的手续费同样要正好等于最低要求，单签和双签都是。
+func TestAssetTxFeesAreExact(t *testing.T) {
+	a, _ := NewAccount("erin")
+	b, _ := NewAccount("frank")
+	in := FeeInputs{BaseFee: 1_000, RegisterFee: 10_000}
+	const chain = "rwa-lab-1"
+	id := types.NewAssetID(chain, a.Address, 7)
+
+	for _, tier := range []types.SigTier{types.TierSingle, types.TierDual} {
+		algs := tier.Algs()
+		issue, err := a.Issue(chain, 7, types.IssuePayload{Holder: b.Address, RetentionDays: 3650}, algs, in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		transfer, err := a.Transfer(chain, 8, types.TransferPayload{AssetID: id, To: b.Address, ExpectedVersion: 300}, algs, in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		redeem, err := a.Redeem(chain, 9, types.RedeemPayload{AssetID: id, ExpectedVersion: 70_000}, algs, in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, tx := range []*types.Tx{issue, transfer, redeem} {
+			if want := in.BaseFee + uint64(tx.Size()); tx.Body.Fee != want {
+				t.Fatalf("%s 手续费 %d，应为 %d", tx.Body.Type, tx.Body.Fee, want)
+			}
+			if len(tx.Sigs) != len(algs) {
+				t.Fatalf("%s 应有 %d 个签名，实际 %d", tx.Body.Type, len(algs), len(tx.Sigs))
+			}
+			// 签出来的交易能被严格解码回同一笔。
+			back, err := types.DecodeTx(tx.Raw())
+			if err != nil || back.ID() != tx.ID() {
+				t.Fatalf("%s 解码往返失败: %v", tx.Body.Type, err)
+			}
+		}
+		if got, _ := issue.AssetID(); got != id {
+			t.Fatal("ISSUE 的资产 ID 应由发行人和 Nonce 得出")
+		}
+		t.Logf("%s：ISSUE %d 字节，TRANSFER %d 字节，REDEEM %d 字节", tier, issue.Size(), transfer.Size(), redeem.Size())
+	}
+
+	if _, err := a.Issue(chain, 0, types.IssuePayload{Holder: b.Address, RetentionDays: 0}, types.TierSingle.Algs(), in); err == nil {
+		t.Fatal("存证 0 天应被钱包拒绝")
+	}
+	if _, err := a.Transfer(chain, 0, types.TransferPayload{AssetID: id, To: a.Address}, types.TierSingle.Algs(), in); err == nil {
+		t.Fatal("转给自己应被钱包拒绝")
+	}
+}
