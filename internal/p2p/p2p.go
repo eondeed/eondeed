@@ -233,6 +233,8 @@ type Node struct {
 	serving chan struct{}
 	traffic *metrics.BandwidthCounter
 	dropped atomic.Uint64
+	// resendAt 是下一次补发交易的时刻（纳秒），0 表示没有安排。
+	resendAt atomic.Int64
 
 	mu       sync.Mutex
 	heights  map[peer.ID]uint64
@@ -295,6 +297,12 @@ func New(cfg Config, c *chain.Chain, cons Consensus) (*Node, error) {
 	}
 	n.host = h
 	n.ctx, n.cancel = context.WithCancel(context.Background())
+	// 每次有节点连上，过一会儿把交易池里还没上链的交易补发一次，见 resendPending。
+	h.Network().Notify(&network.NotifyBundle{
+		ConnectedF: func(network.Network, network.Conn) {
+			n.resendAt.CompareAndSwap(0, time.Now().Add(txResendDelay).UnixNano())
+		},
+	})
 
 	for _, s := range cfg.Peers {
 		info, err := peer.AddrInfoFromString(s)
@@ -369,6 +377,7 @@ func (n *Node) Start() error {
 	n.goLoop(func() { n.readConsensus(consSub) })
 	n.goLoop(func() { drain(n.ctx, txSub) })
 	n.goLoop(n.publishLoop)
+	n.goLoop(func() { n.every(time.Second, false, n.resendPending) })
 	n.goLoop(func() { n.every(n.cfg.RedialInterval, true, n.redial) })
 	n.goLoop(func() { n.every(n.cfg.PingInterval, false, n.pingAll) })
 	n.goLoop(func() { n.every(n.cfg.StatusInterval, false, n.publishStatus) })
@@ -512,6 +521,30 @@ func (n *Node) enqueue(t *pubsub.Topic, data []byte) {
 	case n.out <- outMsg{t, data}:
 	default:
 		n.dropped.Add(1)
+	}
+}
+
+// 连上别的节点之后补发交易。
+const (
+	// txResendDelay 是连上之后等多久再补发，让对方先完成主题的订阅。
+	txResendDelay = 2 * time.Second
+	// txResendMax 是一次最多补发多少笔。
+	txResendMax = 256
+)
+
+// resendPending 在有节点连上之后，把本节点交易池里马上能打包的交易补发一次。
+//
+// 交易只在进入交易池的那一刻广播一次。那一刻本节点如果正好没连着别的节点
+// （断网，或者刚启动），交易就只留在自己的池里：是验证者的话要等自己轮到提议，
+// 只跟随的节点则永远传不出去。对方已经有的交易会被当作重复的忽略，不再转发。
+func (n *Node) resendPending() {
+	at := n.resendAt.Load()
+	if at == 0 || time.Now().UnixNano() < at {
+		return
+	}
+	n.resendAt.Store(0)
+	for _, raw := range n.chain.Pool().Pending(txResendMax) {
+		n.enqueue(n.txTopic, raw)
 	}
 }
 

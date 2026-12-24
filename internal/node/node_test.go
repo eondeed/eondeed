@@ -714,3 +714,46 @@ func TestNetworkRestarts(t *testing.T) {
 	c.noEquivocation()
 	t.Logf("8 次重启后全部节点确认到高度 %d；观察节点共收到 %d 条共识消息，没有矛盾", target, c.obs.count())
 }
+
+// 节点断开期间收下的交易，重新连上之后会补发出去。
+//
+// 用只跟随的节点来测：它从不提议，收下的交易只有传给验证者才可能上链。
+// 交易只在进入交易池时广播一次的话，这笔交易会永远留在它自己的池里。
+func TestNetworkResendAfterReconnect(t *testing.T) {
+	c := newCluster(t, 4)
+	c.startObserver()
+	c.startAll()
+	c.waitHeight(2, 30*time.Second, c.all()...)
+	alice, bob := c.users[0], c.users[1]
+
+	// 把只跟随的节点单独隔开，再把交易交给它。
+	c.partition(nil, c.all())
+	time.Sleep(2 * time.Second)
+	tx := c.pay(alice, 0, bob.Address, types.UnitsPerRWC)
+	id, err := c.obsChain.SubmitTx(tx.Raw())
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.obsNet.BroadcastTx(tx.Raw())
+	// 隔得够久，广播层自己留着的最近消息也过期了。
+	time.Sleep(8 * time.Second)
+	for i := range c.m {
+		if c.m[i].node.Chain.Pool().Get(id) != nil {
+			t.Fatalf("场景没有搭起来：隔开期间节点 %d 收到了这笔交易", i)
+		}
+	}
+
+	c.heal()
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		if info, err := c.m[0].node.Chain.Tx(id); err == nil && info.Confirmed {
+			t.Logf("重新连上之后，交易在高度 %d 确认", info.Height)
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("重新连上 30 秒后，断开期间收下的交易仍然没有传到验证者")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	c.stopAll()
+}

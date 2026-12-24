@@ -15,6 +15,7 @@ import (
 	"container/heap"
 	"errors"
 	"math/bits"
+	"sort"
 	"sync"
 
 	"eondeed/internal/codec"
@@ -553,6 +554,42 @@ func (p *Pool) PendingNonce(sender types.Address, committed uint64) uint64 {
 		n++
 	}
 	return n
+}
+
+// Pending 返回马上能打包的交易的原始字节，按进入交易池的先后，最多 limit 笔。
+// 节点与别的节点重新连上之后用它补发：断开期间收下的交易当时没能传出去。
+func (p *Pool) Pending(limit int) [][]byte {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var ready []*entry
+	for _, q := range p.senders {
+		for i := 0; i < q.run; i++ {
+			ready = append(ready, q.byNonce[q.next+uint64(i)])
+		}
+	}
+	// 同一发送者的交易进池的先后与 Nonce 的先后未必一致，补发时按 Nonce 排，
+	// 对方才能逐笔收下。
+	sort.Slice(ready, func(i, j int) bool {
+		a, b := ready[i], ready[j]
+		if a.tx.Body.Sender == b.tx.Body.Sender {
+			return a.tx.Body.Nonce < b.tx.Body.Nonce
+		}
+		return q0(p, a) < q0(p, b)
+	})
+	if len(ready) > limit {
+		ready = ready[:limit]
+	}
+	out := make([][]byte, len(ready))
+	for i, e := range ready {
+		out[i] = e.tx.Raw()
+	}
+	return out
+}
+
+// q0 返回 e 的发送者排在最前面那笔交易进入交易池的次序，用来给发送者排先后。
+func q0(p *Pool, e *entry) uint64 {
+	q := p.senders[e.tx.Body.Sender]
+	return q.byNonce[q.next].seq
 }
 
 // GappedStats 返回悬空交易的笔数和字节数。
