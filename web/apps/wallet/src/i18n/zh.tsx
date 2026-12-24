@@ -217,7 +217,7 @@ export const zh = {
     urlInvalid: "格式是 http://主机:端口",
     saved: "已保存",
     connected: (chain: string, height: number, validators: number) => `已连接 ${chain}，高度 ${formatInt(height)}，${validators} 个验证者`,
-    offline: (why: string) => `连不上节点${why ? `：${why}` : ""}`,
+    offline: "连不上节点",
     connecting: "正在连接",
     demo: "实验功能",
     omit: "转让和核销双签仓单时，省略 SLH-DSA 签名",

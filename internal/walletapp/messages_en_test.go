@@ -84,8 +84,9 @@ func TestEnglish(t *testing.T) {
 		// 逐层翻译
 		{"节点拒绝了交易：签名算法集合不符合该交易的要求：该仓单要求 [ML-DSA-44 SLH-DSA-SHA2-128s]",
 			"The node rejected the transaction: The signatures don't match what this transaction requires: this receipt requires [ML-DSA-44 SLH-DSA-SHA2-128s]"},
-		{"连不上节点：无法连接节点 http://127.0.0.1:1: connection refused",
-			"Can't reach the node: No connection to node http://127.0.0.1:1: connection refused"},
+		{"连不上节点：节点返回了无法解析的响应（HTTP 502）",
+			"Can't reach the node: The node sent a response that couldn't be parsed (HTTP 502)"},
+		{"无法连接节点 http://127.0.0.1:1: connection refused", "Can't reach node http://127.0.0.1:1: connection refused"},
 		// 参数换了顺序
 		{"节点 http://a 上高度 12 的区块头", "Block header at height 12 on node http://a"},
 		{"节点 http://a 上高度 12 的区块头。各步所在的区块头没有另外核对",

@@ -93,7 +93,7 @@ export function SettingsPage() {
                 {head?.connected && head.status
                   ? m.settings.connected(head.status.chain_id, head.status.height, head.status.validators)
                   : head
-                    ? m.settings.offline(pickText(head.error, head.error_en))
+                    ? pickText(head.error, head.error_en) || m.settings.offline
                     : m.settings.connecting}
               </p>
               <button

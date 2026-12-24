@@ -46,13 +46,13 @@
   --text-2: #4d5a6b;
   --text-3: #5f6b7c;
   --brand: #e4412a;
-  --brand-text: #c2321c;
+  --brand-text: #b32c17;
   --logo-text: #132337;
   --mldsa: #4a6382;
   --slhdsa: var(--brand);
   --body-bytes: #c3c9d1;
   --ok: #1c7a54;
-  --warn: #8a5d0c;
+  --warn: #80560a;
   --bad: #a8123e;
   --off: #5f6b7c;
   --shadow: 0 1px 2px rgb(19 35 55 / 0.05), 0 10px 28px -20px rgb(19 35 55 / 0.3);

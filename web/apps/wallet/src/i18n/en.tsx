@@ -214,7 +214,7 @@ export const en: Messages = {
     urlInvalid: "Use the form http://host:port",
     saved: "Saved",
     connected: (chain, height, validators) => `Connected to ${chain}, height ${formatInt(height)}, ${plural(validators, "validator")}`,
-    offline: (why) => `Can't reach the node${why ? `: ${why}` : ""}`,
+    offline: "Can't reach the node",
     connecting: "Connecting",
     demo: "Experimental",
     omit: "Leave out the SLH-DSA signature when transferring or redeeming dual-signed receipts",

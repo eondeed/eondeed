@@ -229,10 +229,13 @@ export function Shell() {
           </BarButton>
         </header>
         {head && !head.connected && (
-          <p role="alert" className="mx-8 mb-2 flex shrink-0 items-start gap-2.5 rounded-control bg-bad/12 px-4 py-2.5 text-sm">
-            <CloudOff aria-hidden size={16} className="mt-0.5 shrink-0 text-bad" />
-            {m.nav.offlineBanner(settings.rpc_url)}
-          </p>
+          // 和下面的内容区一样留出滚动条的宽度，左右才对得齐。
+          <div className="shrink-0 overflow-hidden px-8 pb-3 [scrollbar-gutter:stable]">
+            <p role="alert" className="mx-auto flex max-w-5xl items-start gap-2.5 rounded-control bg-bad/12 px-4 py-2.5 text-sm">
+              <CloudOff aria-hidden size={16} className="mt-0.5 shrink-0 text-bad" />
+              {m.nav.offlineBanner(settings.rpc_url)}
+            </p>
+          </div>
         )}
         <main ref={main} className="min-h-0 min-w-0 flex-1 overflow-y-auto px-8 pt-2 pb-10 [scrollbar-gutter:stable]">
           <div className="mx-auto max-w-5xl">

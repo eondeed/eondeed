@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -92,6 +93,10 @@ func nodeErr(err error) *Error {
 	var rpcErr *rpc.Error
 	if errors.As(err, &rpcErr) {
 		return AsError(err)
+	}
+	// 客户端自己已经说了“无法连接节点”，不再重复一遍。
+	if msg := err.Error(); strings.HasPrefix(msg, "无法连接节点") {
+		return &Error{Code: CodeNode, Message: msg}
 	}
 	return errf(CodeNode, "连不上节点：%v", err)
 }

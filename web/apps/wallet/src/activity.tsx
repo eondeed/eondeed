@@ -85,11 +85,11 @@ export function ActivityDrawer({ item: a, onClose }: { item: Activity; onClose: 
           <HashText value={a.txid} head={12} tail={10} />
         </Field>
         <Field label={m.activity.account}>
-          <Who address={a.sender} />
+          <Who address={a.sender} className="max-w-full flex-wrap" />
         </Field>
         {a.to && (
           <Field label={a.kind === "pay" ? m.activity.payee : a.kind === "issue" ? m.activity.holder : m.activity.transferee}>
-            <Who address={a.to} />
+            <Who address={a.to} className="max-w-full flex-wrap" />
           </Field>
         )}
         {a.amount && (

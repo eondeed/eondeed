@@ -300,11 +300,11 @@ export function Summary({ p }: { p: Preview }) {
         <span className="font-medium">{txTypeLabel(p.type)}</span>
       </Row>
       <Row label={m.flow.account}>
-        <Who address={p.sender} />
+        <Who address={p.sender} className="max-w-full flex-wrap" />
       </Row>
       {p.to && (
         <Row label={p.kind === "pay" ? m.flow.payee : p.kind === "issue" ? m.flow.holder : m.flow.transferee}>
-          <Who address={p.to} />
+          <Who address={p.to} className="max-w-full flex-wrap" />
         </Row>
       )}
       {p.amount && (

@@ -22,6 +22,7 @@ var messagesEN = [][2]string{
 	// 钱包后台
 	{"节点返回错误：%v", "The node returned an error: {1}"},
 	{"连不上节点：%v", "Can't reach the node: {1}"},
+	{"无法连接节点", "Can't reach the node"},
 	{"读取设置失败: %w", "Couldn't read the settings: {1}"},
 	{"节点地址不能为空", "Enter a node address"},
 	{"自动上锁时间必须在 0 到 1440 分钟之间", "Auto-lock must be between 0 and 1440 minutes"},
@@ -136,7 +137,7 @@ var messagesEN = [][2]string{
 	{"该 Nonce 已有一笔交易在排队", "Another transaction with this nonce is already queued"},
 
 	// 节点的 JSON-RPC
-	{"无法连接节点 %s: %w", "No connection to node {1}: {2}"},
+	{"无法连接节点 %s: %w", "Can't reach node {1}: {2}"},
 	{"节点返回了无法解析的响应（HTTP %d）", "The node sent a response that couldn't be parsed (HTTP {1})"},
 	{"结果无法解析: %w", "The result couldn't be parsed: {1}"},
 	{"请求过于频繁", "Too many requests"},
