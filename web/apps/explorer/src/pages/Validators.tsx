@@ -1,21 +1,23 @@
-import { formatBytes, formatInt, type ValidatorRow } from "@eondeed/sdk";
+import { apiErrorText, formatBytes, formatInt, type ValidatorRow } from "@eondeed/sdk";
 import { AddressTag, DataTable, EmptyState, ErrorState, Meter, Panel, type Column } from "@eondeed/ui";
 import { useQuery } from "@tanstack/react-query";
 import { useApi } from "../api";
+import { useM } from "../i18n";
 import { to } from "../routes";
 import { PageTitle } from "../shell";
 
 export function ValidatorsPage() {
+  const m = useM().validators;
   const api = useApi();
   const q = useQuery({ queryKey: ["validators"], queryFn: () => api.validators() });
   const data = q.data;
   const need = data ? Math.floor((data.total_power * 2) / 3) + 1 : 0;
 
   const columns: Column<ValidatorRow>[] = [
-    { key: "who", header: "验证者", cell: (v) => <AddressTag address={v.operator} href={to.address(v.operator)} /> },
+    { key: "who", header: m.who, cell: (v) => <AddressTag address={v.operator} href={to.address(v.operator)} /> },
     {
       key: "power",
-      header: "投票权",
+      header: m.power,
       className: "w-52",
       cell: (v) => (
         <span className="grid grid-cols-[auto_1fr] items-center gap-3">
@@ -25,19 +27,19 @@ export function ValidatorsPage() {
               {data && data.total_power > 0 ? `${((v.power / data.total_power) * 100).toFixed(0)}%` : ""}
             </span>
           </span>
-          <Meter value={v.power} max={data?.total_power ?? 0} label="投票权占比" />
+          <Meter value={v.power} max={data?.total_power ?? 0} label={m.share} />
         </span>
       ),
     },
     {
       key: "proposed",
-      header: "提议的区块",
+      header: m.proposed,
       align: "right",
       cell: (v) => <span className="num">{formatInt(v.proposed)}</span>,
     },
     {
       key: "signed",
-      header: "签名参与",
+      header: m.signed,
       align: "right",
       cell: (v) =>
         data && data.blocks > 0 ? (
@@ -53,7 +55,7 @@ export function ValidatorsPage() {
     },
     {
       key: "key",
-      header: "共识公钥",
+      header: m.key,
       align: "right",
       hideBelow: "md",
       cell: (v) => (
@@ -67,29 +69,28 @@ export function ValidatorsPage() {
   return (
     <>
       <PageTitle
-        title="验证者"
+        title={m.title}
         sub={
           data
-            ? `${data.items.length} 个验证者，总投票权 ${data.total_power}。一个区块要拿到至少 ${need} 的投票权才算确认。`
-            : "验证者集合在创世时固定。"
+            ? m.sub(data.items.length, data.total_power, need)
+            : m.subLoading
         }
       />
       <Panel flush>
         {q.isError ? (
-          <ErrorState title="验证者列表没有取到" detail={q.error.message} onRetry={() => void q.refetch()} />
+          <ErrorState title={m.loadError} detail={apiErrorText(q.error)} onRetry={() => void q.refetch()} />
         ) : (
           <DataTable
-            caption="验证者列表"
+            caption={m.caption}
             columns={columns}
             rows={data?.items}
             rowKey={(v) => v.operator}
-            empty={<EmptyState title="这条链没有验证者" />}
+            empty={<EmptyState title={m.empty} />}
           />
         )}
       </Panel>
       <p className="mt-4 max-w-[72ch] text-sm text-fg-2">
-        共识投票用 ML-DSA-65 签名，每个签名 3,309 字节。签名参与是指这位验证者的签名进了多少个区块的提交证书。
-        证书只需要凑够三分之二，所以略低于 100% 是正常的。
+        {m.note}
       </p>
     </>
   );

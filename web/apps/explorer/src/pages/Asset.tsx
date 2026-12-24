@@ -1,9 +1,10 @@
 import {
   ApiError,
+  apiErrorText,
   formatInt,
   formatTime,
   retentionLabel,
-  STATUS_LABEL,
+  statusLabel,
   timeAgo,
 } from "@eondeed/sdk";
 import {
@@ -24,10 +25,12 @@ import { useQuery } from "@tanstack/react-query";
 import { useState, type FormEvent } from "react";
 import { Link, useParams, useSearchParams } from "react-router";
 import { useApi, useNow } from "../api";
+import { useM } from "../i18n";
 import { to } from "../routes";
 import { PageTitle } from "../shell";
 
 export function AssetPage() {
+  const { common, asset: m } = useM();
   const { id = "" } = useParams();
   const [params, setParams] = useSearchParams();
   const at = params.get("height");
@@ -42,20 +45,20 @@ export function AssetPage() {
       <Panel>
         {missing ? (
           <EmptyState
-            title={height !== undefined ? `高度 ${formatInt(height)} 时还没有这张仓单` : "没有这张仓单"}
-            hint={height !== undefined ? "它是在更晚的区块里签发的。" : "这个 ID 不是仓单的资产 ID。"}
+            title={height !== undefined ? m.notYet(height) : m.missing}
+            hint={height !== undefined ? m.notYetHint : m.missingHint}
             action={
               height !== undefined ? (
                 <button type="button" className="link" onClick={() => setParams({}, { replace: true })}>
-                  回到最新状态
+                  {m.toLatest}
                 </button>
               ) : (
-                <Link to={to.assets()} className="link">查看全部仓单</Link>
+                <Link to={to.assets()} className="link">{m.seeAll}</Link>
               )
             }
           />
         ) : (
-          <ErrorState title="仓单没有取到" detail={q.error.message} onRetry={() => void q.refetch()} />
+          <ErrorState title={m.loadError} detail={apiErrorText(q.error)} onRetry={() => void q.refetch()} />
         )}
       </Panel>
     );
@@ -66,30 +69,30 @@ export function AssetPage() {
   return (
     <>
       <PageTitle
-        title="仓单"
+        title={m.title}
         sub={
           a.indexed
-            ? `${formatTime(a.issued_time_ms)} 签发，存证 ${retentionLabel(a.retention_days)}`
-            : `存证 ${retentionLabel(a.retention_days)}`
+            ? m.subIssued(formatTime(a.issued_time_ms), retentionLabel(a.retention_days))
+            : m.sub(retentionLabel(a.retention_days))
         }
         aside={
           <div className="flex items-center gap-3">
             <TierBadge tier={a.tier} />
-            <StatusPill tone={a.status === "active" ? "ok" : "off"}>{STATUS_LABEL[a.status]}</StatusPill>
+            <StatusPill tone={a.status === "active" ? "ok" : "off"}>{statusLabel(a.status)}</StatusPill>
           </div>
         }
       />
       <div className="grid gap-5">
         {height !== undefined && (
           <p role="status" className="rounded-control border border-warn/35 bg-warn/10 px-4 py-2.5 text-sm">
-            下面的链上记录是高度 <span className="num">{formatInt(a.height)}</span> 时的样子，不是最新状态。
+            {m.asOf(<span className="num">{formatInt(a.height)}</span>)}
             <button type="button" className="link ml-2" onClick={() => setParams({}, { replace: true })}>
-              回到最新状态
+              {m.toLatest}
             </button>
           </p>
         )}
 
-        <Panel title="流转路线" aside={a.indexed ? `${a.steps.length} 步` : undefined}>
+        <Panel title={m.route} aside={a.indexed ? m.steps(a.steps.length) : undefined}>
           {a.indexed ? (
             <RouteLine
               issuer={a.issuer}
@@ -100,43 +103,39 @@ export function AssetPage() {
               txHref={to.tx}
             />
           ) : (
-            <p className="text-sm text-fg-2">索引还没有同步到这张仓单，流转路线稍后出现。</p>
+            <p className="text-sm text-fg-2">{m.notIndexed}</p>
           )}
         </Panel>
 
         <Panel
-          title="链上记录"
-          aside={
-            <>
-              读取高度 <span className="num text-fg">{formatInt(a.height)}</span>
-            </>
-          }
+          title={m.record}
+          aside={m.readAt(<span className="num text-fg">{formatInt(a.height)}</span>)}
           flush
         >
           <Fields>
-            <Field label="资产 ID" hint="由链 ID、发行人和发行人的 Nonce 算出">
+            <Field label={m.id} hint={m.idHint}>
               <HashText value={a.id} full />
             </Field>
-            <Field label="发行人">
+            <Field label={common.issuer}>
               <AddressTag address={a.issuer} href={to.address(a.issuer)} copy />
             </Field>
-            <Field label={a.status === "redeemed" ? "核销时的持有人" : "持有人"}>
+            <Field label={a.status === "redeemed" ? m.lastHolder : common.holder}>
               <AddressTag address={a.holder} href={to.address(a.holder)} copy />
             </Field>
-            <Field label="存证期限">
-              <span className="num">{formatInt(a.retention_days)} 天</span>
-              <span className="ml-2 text-fg-3">约 {retentionLabel(a.retention_days)}</span>
+            <Field label={common.retention}>
+              <span className="num">{common.days(a.retention_days)}</span>
+              <span className="ml-2 text-fg-3">{common.about(retentionLabel(a.retention_days))}</span>
             </Field>
-            <Field label="要求的签名" hint="转让和核销必须正好带这些签名，多一个少一个都会被拒绝">
+            <Field label={m.requiredSigs} hint={m.requiredSigsHint}>
               <SigAlgList algs={a.required_sigs} />
             </Field>
-            <Field label="版本" hint="每转让或核销一次加一">
+            <Field label={m.version} hint={m.versionHint}>
               <span className="num">{a.version}</span>
               {a.indexed && height === undefined && (
-                <span className="ml-2 text-fg-3">最近变动于 {timeAgo(a.updated_time_ms, now)}</span>
+                <span className="ml-2 text-fg-3">{m.changed(timeAgo(a.updated_time_ms, now))}</span>
               )}
             </Field>
-            <Field label="资料承诺" hint="链下资料的哈希承诺。资料本身不上链，授权的审计方可以凭它核对">
+            <Field label={common.commitment} hint={m.commitmentHint}>
               <HashText value={a.commitment} full />
             </Field>
           </Fields>
@@ -152,6 +151,7 @@ export function AssetPage() {
 }
 
 function TimeTravel({ current, onGo }: { current?: number; onGo: (h?: number) => void }) {
+  const m = useM().asset;
   const [value, setValue] = useState(current?.toString() ?? "");
   const submit = (e: FormEvent) => {
     e.preventDefault();
@@ -159,21 +159,21 @@ function TimeTravel({ current, onGo }: { current?: number; onGo: (h?: number) =>
     onGo(/^\d+$/.test(v) ? Number(v) : undefined);
   };
   return (
-    <Panel title="按高度回看">
+    <Panel title={m.travel}>
       <p className="max-w-[60ch] text-sm text-fg-2">
-        状态树保留了每个高度的记录。输入一个高度，看这张仓单当时在谁手里、是什么版本。
+        {m.travelText}
       </p>
       <form onSubmit={submit} className="mt-3 flex gap-2">
         <input
           value={value}
           onChange={(e) => setValue(e.target.value)}
           inputMode="numeric"
-          aria-label="区块高度"
-          placeholder="区块高度"
+          aria-label={m.blockHeight}
+          placeholder={m.blockHeight}
           className="num h-9 w-36 rounded-control border border-line bg-sunken px-3 text-sm placeholder:text-fg-3 hover:border-line-strong"
         />
         <button type="submit" className="h-9 rounded-control border border-line-strong px-3.5 text-sm hover:bg-line">
-          查看
+          {m.go}
         </button>
       </form>
     </Panel>
@@ -181,6 +181,7 @@ function TimeTravel({ current, onGo }: { current?: number; onGo: (h?: number) =>
 }
 
 function StateProofPanel({ id, height }: { id: string; height?: number }) {
+  const { common, asset: m } = useM();
   const api = useApi();
   const [asked, setAsked] = useState(false);
   const q = useQuery({
@@ -190,9 +191,9 @@ function StateProofPanel({ id, height }: { id: string; height?: number }) {
     staleTime: Infinity,
   });
   return (
-    <Panel title="状态证明">
+    <Panel title={m.proof}>
       <p className="max-w-[60ch] text-sm text-fg-2">
-        一段默克尔路径，把这条仓单记录连到某个高度的状态根。拿到它的人不必信任节点，对照区块头就能确认记录是真的。
+        {m.proofText}
       </p>
       {!asked ? (
         <button
@@ -200,26 +201,26 @@ function StateProofPanel({ id, height }: { id: string; height?: number }) {
           onClick={() => setAsked(true)}
           className="mt-3 h-9 rounded-control border border-line-strong px-3.5 text-sm hover:bg-line"
         >
-          取状态证明
+          {m.getProof}
         </button>
       ) : q.isError ? (
-        <p className="mt-3 text-sm text-bad">证明没有取到：{q.error.message}</p>
+        <p className="mt-3 text-sm text-bad">{m.proofError(apiErrorText(q.error))}</p>
       ) : !q.data ? (
         <Skeleton className="mt-3 h-16 w-full" />
       ) : (
         <dl className="mt-3 grid gap-2 text-sm">
           <div className="flex items-center gap-3">
-            <dt className="w-16 shrink-0 text-fg-2">校验</dt>
+            <dt className="w-20 shrink-0 text-fg-2">{m.check}</dt>
             <dd>
               {q.data.verified ? (
-                <StatusPill tone="ok">后端已验证，路径能连到状态根</StatusPill>
+                <StatusPill tone="ok">{m.checkOk}</StatusPill>
               ) : (
-                <StatusPill tone="bad">路径连不到状态根</StatusPill>
+                <StatusPill tone="bad">{m.checkBad}</StatusPill>
               )}
             </dd>
           </div>
           <div className="flex items-baseline gap-3">
-            <dt className="w-16 shrink-0 text-fg-2">高度</dt>
+            <dt className="w-20 shrink-0 text-fg-2">{common.height}</dt>
             <dd>
               <Link to={to.block(q.data.proof.height)} className="link num">
                 {formatInt(q.data.proof.height)}
@@ -227,14 +228,14 @@ function StateProofPanel({ id, height }: { id: string; height?: number }) {
             </dd>
           </div>
           <div className="flex items-baseline gap-3">
-            <dt className="w-16 shrink-0 text-fg-2">状态根</dt>
+            <dt className="w-20 shrink-0 text-fg-2">{m.stateRoot}</dt>
             <dd className="min-w-0">
               <HashText value={q.data.proof.state_root} head={20} tail={12} />
             </dd>
           </div>
           <div className="flex items-baseline gap-3">
-            <dt className="w-16 shrink-0 text-fg-2">记录</dt>
-            <dd className="num">{q.data.exists ? `${formatInt(q.data.proof.value.length / 2)} 字节` : "这个高度上不存在"}</dd>
+            <dt className="w-20 shrink-0 text-fg-2">{m.entry}</dt>
+            <dd className="num">{q.data.exists ? common.bytes(q.data.proof.value.length / 2) : m.absent}</dd>
           </div>
         </dl>
       )}

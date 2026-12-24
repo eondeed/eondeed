@@ -1,24 +1,17 @@
-import { formatInt } from "@eondeed/sdk";
+import { statusLabel, tierLabel } from "@eondeed/sdk";
 import { Panel, Segmented } from "@eondeed/ui";
 import { useQuery } from "@tanstack/react-query";
 import { useSearchParams } from "react-router";
 import { useApi } from "../api";
+import { useM } from "../i18n";
 import { assetColumns, PagedTable } from "../lists";
 import { PageTitle } from "../shell";
 
-const STATUS = [
-  { value: "", label: "全部" },
-  { value: "active", label: "有效" },
-  { value: "redeemed", label: "已核销" },
-] as const;
-
-const TIER = [
-  { value: "", label: "不限等级" },
-  { value: "single", label: "单签" },
-  { value: "dual", label: "双签" },
-] as const;
+const STATUS = ["", "active", "redeemed"] as const;
+const TIER = ["", "single", "dual"] as const;
 
 export function AssetsPage() {
+  const { common, assets: m } = useM();
   const api = useApi();
   const [params, setParams] = useSearchParams();
   const status = params.get("status") ?? "";
@@ -36,24 +29,24 @@ export function AssetsPage() {
   return (
     <>
       <PageTitle
-        title="仓单"
+        title={m.title}
         sub={
           count.data?.total !== undefined
-            ? `符合条件的共 ${formatInt(count.data.total)} 张。仓单不可拆分，只能整张转让或核销。`
-            : "仓单不可拆分，只能整张转让或核销。"
+            ? m.subCount(count.data.total)
+            : m.sub
         }
         aside={
           <div className="flex flex-wrap gap-2">
             <Segmented
-              label="按状态筛选"
-              options={STATUS}
-              value={status as (typeof STATUS)[number]["value"]}
+              label={m.byStatus}
+              options={STATUS.map((value) => ({ value, label: value ? statusLabel(value) : common.all }))}
+              value={status as (typeof STATUS)[number]}
               onChange={(v) => set("status", v)}
             />
             <Segmented
-              label="按签名等级筛选"
-              options={TIER}
-              value={tier as (typeof TIER)[number]["value"]}
+              label={m.byTier}
+              options={TIER.map((value) => ({ value, label: value ? tierLabel(value) : m.anyTier }))}
+              value={tier as (typeof TIER)[number]}
               onChange={(v) => set("tier", v)}
             />
           </div>
@@ -65,9 +58,9 @@ export function AssetsPage() {
           fetchPage={(before) => api.assets({ before, limit: 30, status, tier })}
           columns={assetColumns}
           rowKey={(a) => a.id}
-          caption="仓单列表"
-          emptyTitle={status || tier ? "没有符合条件的仓单" : "还没有仓单"}
-          emptyHint={status || tier ? "放宽筛选条件再看。" : "发行人用钱包签发第一张仓单后，这里会列出来。"}
+          caption={m.caption}
+          emptyTitle={status || tier ? m.none : m.empty}
+          emptyHint={status || tier ? m.noneHint : m.emptyHint}
         />
       </Panel>
     </>

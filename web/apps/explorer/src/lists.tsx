@@ -1,9 +1,10 @@
 import {
+  apiErrorText,
   formatAmount,
   formatBytes,
   formatInt,
   retentionLabel,
-  STATUS_LABEL,
+  statusLabel,
   timeAgo,
   type AssetRow,
   type BlockRow,
@@ -27,70 +28,72 @@ import { useInfiniteQuery, type QueryKey } from "@tanstack/react-query";
 import { ArrowRight } from "lucide-react";
 import { Link } from "react-router";
 import { useNow } from "./api";
+import { currentMessages, useM } from "./i18n";
 import { to } from "./routes";
 
 // 一笔带双签的 REGISTER 约 12.9 KB，是链上最大的交易。交易列表里的字节条以它为满格。
 const TX_BAR_MAX = 13_200;
 
+// 列在每次渲染时重建，所以直接取当前语言的文字。
 export function blockColumns(now: number): Column<BlockRow>[] {
+  const { common, list: m } = currentMessages();
   return [
     {
       key: "height",
-      header: "高度",
+      header: common.height,
       cell: (b) => (
         <Link to={to.block(b.height)} className="link num font-medium">
           {formatInt(b.height)}
         </Link>
       ),
     },
-    { key: "time", header: "时间", cell: (b) => <span className="whitespace-nowrap text-fg-2">{timeAgo(b.time_ms, now)}</span> },
+    { key: "time", header: common.time, cell: (b) => <span className="whitespace-nowrap text-fg-2">{timeAgo(b.time_ms, now)}</span> },
     {
       key: "proposer",
-      header: "提议者",
+      header: m.proposer,
       hideBelow: "md",
       cell: (b) => <AddressTag address={b.proposer} href={to.address(b.proposer)} />,
     },
-    { key: "txs", header: "交易", align: "right", cell: (b) => <span className="num">{b.tx_count}</span> },
+    { key: "txs", header: m.txs, align: "right", cell: (b) => <span className="num">{b.tx_count}</span> },
     {
       key: "size",
-      header: "大小",
+      header: common.size,
       align: "right",
       cell: (b) => <span className="num whitespace-nowrap">{formatBytes(b.block_bytes)}</span>,
     },
     {
       key: "commit",
-      header: "确认",
+      header: m.commit,
       hideBelow: "sm",
       cell: (b) =>
         b.total_power > 0 ? (
           <span className="whitespace-nowrap text-fg-2">
-            <span className="num text-fg">
-              {b.signers} / {b.total_power}
-            </span>{" "}
-            签名{b.round > 0 && <span className="ml-1.5 text-warn">第 {b.round} 轮</span>}
+            {m.signedBy(b.signers, b.total_power)}
+            {b.round > 0 && <span className="ml-1.5 text-warn">{m.round(b.round)}</span>}
           </span>
         ) : (
-          <span className="text-fg-3">没有证书</span>
+          <span className="text-fg-3">{m.noCommit}</span>
         ),
     },
   ];
 }
 
 export function txColumns(now: number, opts: { self?: string } = {}): Column<TxRow>[] {
+  const { common, list: m } = currentMessages();
   return [
-    { key: "id", header: "交易", cell: (t) => <HashText value={t.txid} href={to.tx(t.txid)} copy={false} /> },
-    { key: "type", header: "类型", cell: (t) => <TxTypeTag type={t.type} /> },
+    { key: "id", header: m.tx, cell: (t) => <HashText value={t.txid} href={to.tx(t.txid)} copy={false} /> },
+    { key: "type", header: m.type, cell: (t) => <TxTypeTag type={t.type} /> },
     {
       key: "parties",
-      header: "发送者与对方",
+      header: m.parties,
       hideBelow: "lg",
       cell: (t) => (
         <span className="inline-flex items-center gap-2">
-          <AddressTag address={t.sender} href={to.address(t.sender)} label={t.sender === opts.self ? "本地址" : undefined} />
+          <AddressTag address={t.sender} href={to.address(t.sender)} label={t.sender === opts.self ? m.self : undefined} />
           {t.to && (
             <>
               <ArrowRight aria-hidden size={13} className="shrink-0 text-fg-3" />
-              <AddressTag address={t.to} href={to.address(t.to)} label={t.to === opts.self ? "本地址" : undefined} />
+              <AddressTag address={t.to} href={to.address(t.to)} label={t.to === opts.self ? m.self : undefined} />
             </>
           )}
         </span>
@@ -98,22 +101,22 @@ export function txColumns(now: number, opts: { self?: string } = {}): Column<TxR
     },
     {
       key: "what",
-      header: "内容",
+      header: m.what,
       hideBelow: "md",
       cell: (t) =>
         t.amount ? (
           <span className="num whitespace-nowrap">{formatAmount(t.amount)} RWC</span>
         ) : t.asset_id ? (
           <span className="inline-flex items-center gap-1.5 whitespace-nowrap text-fg-2">
-            仓单 <HashText value={t.asset_id} href={to.asset(t.asset_id)} copy={false} head={6} tail={4} />
+            {m.asset} <HashText value={t.asset_id} href={to.asset(t.asset_id)} copy={false} head={6} tail={4} />
           </span>
         ) : (
-          <span className="text-fg-2">公钥</span>
+          <span className="text-fg-2">{m.keys}</span>
         ),
     },
     {
       key: "size",
-      header: "字节",
+      header: m.bytes,
       align: "right",
       className: "w-36",
       cell: (t) => (
@@ -125,7 +128,7 @@ export function txColumns(now: number, opts: { self?: string } = {}): Column<TxR
     },
     {
       key: "time",
-      header: "时间",
+      header: common.time,
       align: "right",
       cell: (t) => (
         <span className="whitespace-nowrap text-fg-2">
@@ -140,36 +143,37 @@ export function txColumns(now: number, opts: { self?: string } = {}): Column<TxR
 }
 
 export function assetColumns(now: number): Column<AssetRow>[] {
+  const { common, list: m } = currentMessages();
   return [
-    { key: "id", header: "仓单", cell: (a) => <HashText value={a.id} href={to.asset(a.id)} copy={false} /> },
-    { key: "tier", header: "签名等级", cell: (a) => <TierBadge tier={a.tier} /> },
+    { key: "id", header: m.asset, cell: (a) => <HashText value={a.id} href={to.asset(a.id)} copy={false} /> },
+    { key: "tier", header: m.tier, cell: (a) => <TierBadge tier={a.tier} /> },
     {
       key: "days",
-      header: "存证期限",
+      header: common.retention,
       cell: (a) => (
         <span className="whitespace-nowrap">
           {retentionLabel(a.retention_days)}
-          {a.retention_days % 365 === 0 && <span className="num ml-1.5 text-fg-3">{formatInt(a.retention_days)} 天</span>}
+          {a.retention_days % 365 === 0 && <span className="num ml-1.5 text-fg-3">{common.days(a.retention_days)}</span>}
         </span>
       ),
     },
     {
       key: "status",
-      header: "状态",
-      cell: (a) => <StatusPill tone={a.status === "active" ? "ok" : "off"}>{STATUS_LABEL[a.status]}</StatusPill>,
+      header: common.status,
+      cell: (a) => <StatusPill tone={a.status === "active" ? "ok" : "off"}>{statusLabel(a.status)}</StatusPill>,
     },
-    { key: "issuer", header: "发行人", hideBelow: "lg", cell: (a) => <AddressTag address={a.issuer} href={to.address(a.issuer)} /> },
-    { key: "holder", header: "持有人", hideBelow: "md", cell: (a) => <AddressTag address={a.holder} href={to.address(a.holder)} /> },
+    { key: "issuer", header: common.issuer, hideBelow: "lg", cell: (a) => <AddressTag address={a.issuer} href={to.address(a.issuer)} /> },
+    { key: "holder", header: common.holder, hideBelow: "md", cell: (a) => <AddressTag address={a.holder} href={to.address(a.holder)} /> },
     {
       key: "moves",
-      header: "流转",
+      header: m.moves,
       align: "right",
       hideBelow: "sm",
-      cell: (a) => <span className="num">{a.version} 次</span>,
+      cell: (a) => <span className="num">{m.moveCount(a.version)}</span>,
     },
     {
       key: "time",
-      header: "最近变动",
+      header: m.updated,
       align: "right",
       cell: (a) => <span className="whitespace-nowrap text-fg-2">{timeAgo(a.updated_time_ms, now)}</span>,
     },
@@ -197,6 +201,7 @@ export function PagedTable<T>({
   emptyHint?: string;
 }) {
   const now = useNow();
+  const m = useM().list;
   const q = useInfiniteQuery({
     queryKey,
     queryFn: ({ pageParam }) => fetchPage(pageParam),
@@ -204,7 +209,7 @@ export function PagedTable<T>({
     getNextPageParam: (last) => last.next_before,
   });
   if (q.isError) {
-    return <ErrorState title="列表没有取到" detail={q.error.message} onRetry={() => void q.refetch()} />;
+    return <ErrorState title={m.loadError} detail={apiErrorText(q.error)} onRetry={() => void q.refetch()} />;
   }
   const rows = q.data?.pages.flatMap((p) => p.items);
   return (

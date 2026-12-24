@@ -75,6 +75,19 @@ export function apiErrorText(e: unknown): string {
   return API_ERROR_EN[e.message] ?? API_ERROR_EN[e.code] ?? m.http(e.status);
 }
 
+/**
+ * 后端转来的节点错误。原文是中文，英文界面把常见的几种换成英文，其余照原文显示。
+ */
+export function nodeErrorText(raw: string): string {
+  if (getLang() === "zh") return raw;
+  return raw
+    .replace(/^(\S+) 内没有响应$/, "No response within $1")
+    .replace(/^无法连接节点 (\S+): /, "Can't reach node $1: ")
+    .replace(/^节点返回了无法解析的响应（HTTP (\d+)）$/, "The node sent a response that couldn't be parsed (HTTP $1)")
+    .replace(/^结果无法解析: /, "The result couldn't be parsed: ")
+    .replace("节点上的链与已有索引接不上", "The chain on the node doesn't match the existing index");
+}
+
 function query(params: object): string {
   const q = new URLSearchParams();
   for (const [k, v] of Object.entries(params)) {

@@ -9,6 +9,7 @@ import { createRoot } from "react-dom/client";
 import { BrowserRouter, Link } from "react-router";
 import { ApiProvider, loadApi } from "./api";
 import { App } from "./App";
+import { initLang } from "./i18n";
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -42,6 +43,7 @@ export function Root({ api }: { api: Api }) {
   );
 }
 
+initLang();
 void loadApi().then((api) => {
   createRoot(document.getElementById("root") as HTMLElement).render(<Root api={api} />);
 });

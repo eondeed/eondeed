@@ -1,4 +1,4 @@
-import { ApiError, formatBytes, formatDuration, formatInt, formatTime, timeAgo } from "@eondeed/sdk";
+import { ApiError, apiErrorText, formatBytes, formatDuration, formatInt, formatTime, timeAgo } from "@eondeed/sdk";
 import {
   AddressTag,
   DataTable,
@@ -16,11 +16,13 @@ import { useQuery } from "@tanstack/react-query";
 import { ChevronLeft, ChevronRight } from "lucide-react";
 import { Link, useParams } from "react-router";
 import { useApi, useNow } from "../api";
+import { useM } from "../i18n";
 import { txColumns } from "../lists";
 import { to } from "../routes";
 import { PageTitle } from "../shell";
 
 export function BlockPage() {
+  const { common, block: m } = useM();
   const { ref = "" } = useParams();
   const api = useApi();
   const now = useNow();
@@ -33,12 +35,12 @@ export function BlockPage() {
       <Panel>
         {missing ? (
           <EmptyState
-            title="没有这个区块"
-            hint="高度可能超过了链头，或者这个 ID 不是区块 ID。"
-            action={<Link to={to.blocks()} className="link">查看全部区块</Link>}
+            title={m.missing}
+            hint={m.missingHint}
+            action={<Link to={to.blocks()} className="link">{m.seeAll}</Link>}
           />
         ) : (
-          <ErrorState title="区块没有取到" detail={q.error.message} onRetry={() => void q.refetch()} />
+          <ErrorState title={m.loadError} detail={apiErrorText(q.error)} onRetry={() => void q.refetch()} />
         )}
       </Panel>
     );
@@ -54,14 +56,14 @@ export function BlockPage() {
   return (
     <>
       <PageTitle
-        title={<>区块 <span className="num">{formatInt(h.height)}</span></>}
-        sub={`${formatTime(h.time_ms)}，${timeAgo(h.time_ms, now)}`}
+        title={m.title(<span className="num">{formatInt(h.height)}</span>)}
+        sub={common.timeAndAgo(formatTime(h.time_ms), timeAgo(h.time_ms, now))}
         aside={
-          <nav aria-label="相邻区块" className="flex gap-2">
-            <StepLink href={h.height > 1 ? to.block(h.height - 1) : undefined} label="上一块">
+          <nav aria-label={m.neighbors} className="flex gap-2">
+            <StepLink href={h.height > 1 ? to.block(h.height - 1) : undefined} label={m.prev}>
               <ChevronLeft size={16} />
             </StepLink>
-            <StepLink href={h.height < head ? to.block(h.height + 1) : undefined} label="下一块">
+            <StepLink href={h.height < head ? to.block(h.height + 1) : undefined} label={m.next}>
               <ChevronRight size={16} />
             </StepLink>
           </nav>
@@ -70,28 +72,22 @@ export function BlockPage() {
       <div className="grid gap-5">
         <Panel flush>
           <Fields>
-            <Field label="区块 ID">
+            <Field label={m.id}>
               <HashText value={b.id} full />
             </Field>
-            <Field label="提议者">
+            <Field label={m.proposer}>
               <AddressTag address={h.proposer} href={to.address(h.proposer)} copy />
             </Field>
             {b.indexed && b.interval_ms > 0 && (
-              <Field label="距上一块">
+              <Field label={m.sincePrev}>
                 <span className="num">{formatDuration(b.interval_ms)}</span>
               </Field>
             )}
-            <Field label="确认" hint="确认这个区块的提交证书">
+            <Field label={m.commit} hint={m.commitHint}>
               {c ? (
                 <div className="grid max-w-lg gap-2">
-                  <p>
-                    第 <span className="num">{c.round}</span> 轮确认，
-                    <span className="num">{c.signers.length}</span> 个验证者签名，投票权{" "}
-                    <span className="num">
-                      {c.power} / {c.total_power}
-                    </span>
-                  </p>
-                  <Meter value={c.power} max={c.total_power} mark={2 / 3} tone="ok" label="签名者的投票权" />
+                  <p>{m.commitText(c.round, c.signers.length, c.power, c.total_power)}</p>
+                  <Meter value={c.power} max={c.total_power} mark={2 / 3} tone="ok" label={m.signerPower} />
                   <ul className="mt-1 flex flex-wrap gap-x-5 gap-y-1.5">
                     {c.signers.map((v) => (
                       <li key={v}>
@@ -101,33 +97,33 @@ export function BlockPage() {
                   </ul>
                 </div>
               ) : (
-                <span className="text-fg-2">节点上没有这个区块的提交证书。</span>
+                <span className="text-fg-2">{m.noCommit}</span>
               )}
             </Field>
-            <Field label="大小">
+            <Field label={common.size}>
               <div className="max-w-lg">
                 <p className="num">{formatBytes(b.block_bytes)}</p>
                 <div
                   role="img"
-                  aria-label={`交易 ${formatBytes(b.tx_bytes)}，上一块的提交证书 ${formatBytes(b.last_commit_bytes)}，区块头 ${formatBytes(headerBytes)}`}
+                  aria-label={m.sizeLabel(formatBytes(b.tx_bytes), formatBytes(b.last_commit_bytes), formatBytes(headerBytes))}
                   className="mt-2 flex h-2 gap-px overflow-hidden rounded-full bg-line"
                 >
-                  <span className="bg-fg-2" style={{ flexGrow: b.tx_bytes }} />
+                  <span className="bg-fg" style={{ flexGrow: b.tx_bytes }} />
                   <span className="bg-fg-3" style={{ flexGrow: b.last_commit_bytes }} />
                   <span className="bg-body-bytes" style={{ flexGrow: headerBytes }} />
                 </div>
                 <ul className="mt-2 flex flex-wrap gap-x-5 gap-y-1 text-sm text-fg-2">
                   <li>
-                    <Dot className="bg-fg-2" />
-                    交易 <span className="num text-fg">{formatBytes(b.tx_bytes)}</span>
+                    <Dot className="bg-fg" />
+                    {m.txs} <span className="num text-fg">{formatBytes(b.tx_bytes)}</span>
                   </li>
                   <li>
                     <Dot className="bg-fg-3" />
-                    上一块的提交证书 <span className="num text-fg">{formatBytes(b.last_commit_bytes)}</span>
+                    {m.lastCommit} <span className="num text-fg">{formatBytes(b.last_commit_bytes)}</span>
                   </li>
                   <li>
                     <Dot className="bg-body-bytes" />
-                    区块头 <span className="num text-fg">{formatBytes(headerBytes)}</span>
+                    {m.header} <span className="num text-fg">{formatBytes(headerBytes)}</span>
                   </li>
                 </ul>
               </div>
@@ -136,17 +132,17 @@ export function BlockPage() {
         </Panel>
 
         <Panel
-          title={<>交易 <span className="num text-fg-2">{b.tx_count} 笔</span></>}
+          title={<>{m.txs} <span className="num text-fg-2">{common.txCount(b.tx_count)}</span></>}
           aside={b.tx_count > 0 ? <SizeLegend /> : undefined}
           flush
         >
           {b.indexed ? (
             <DataTable
-              caption={`区块 ${h.height} 里的交易`}
+              caption={m.txsIn(h.height)}
               columns={txColumns(now).filter((c) => c.key !== "time")}
               rows={b.txs}
               rowKey={(t) => t.txid}
-              empty={<EmptyState title="这是一个空块" hint="出块时交易池里没有交易。空块照常推进链的高度。" />}
+              empty={<EmptyState title={m.empty} hint={m.emptyHint} />}
             />
           ) : (
             <ul className="divide-y divide-line">
@@ -155,29 +151,29 @@ export function BlockPage() {
                   <HashText value={id} href={to.tx(id)} head={24} tail={12} />
                 </li>
               ))}
-              {b.txids.length === 0 && <EmptyState title="这是一个空块" />}
+              {b.txids.length === 0 && <EmptyState title={m.empty} />}
             </ul>
           )}
         </Panel>
 
-        <Panel title="区块头" flush>
+        <Panel title={m.header} flush>
           <Fields>
-            <Field label="上一块">
+            <Field label={m.prev}>
               <HashText value={h.prev_hash} href={h.height > 1 ? to.block(h.prev_hash) : undefined} full />
             </Field>
-            <Field label="交易根" hint="块内全部交易的默克尔根">
+            <Field label={m.txRoot} hint={m.txRootHint}>
               <HashText value={h.tx_root} full />
             </Field>
-            <Field label="状态根" hint="执行完这个区块后的状态树根">
+            <Field label={m.stateRoot} hint={m.stateRootHint}>
               <HashText value={h.state_root} full />
             </Field>
-            <Field label="验证者集合">
+            <Field label={m.validators}>
               <HashText value={h.validators_hash} full />
             </Field>
-            <Field label="下一验证者集合">
+            <Field label={m.nextValidators}>
               <HashText value={h.next_validators_hash} full />
             </Field>
-            <Field label="上一块的证书">
+            <Field label={m.lastCommitHash}>
               <HashText value={h.last_commit_hash} full />
             </Field>
           </Fields>

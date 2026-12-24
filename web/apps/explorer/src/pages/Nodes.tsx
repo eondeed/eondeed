@@ -1,8 +1,10 @@
 import {
-  CONSENSUS_STEP_LABEL,
+  apiErrorText,
+  consensusStepLabel,
   formatBytes,
   formatDuration,
   formatInt,
+  nodeErrorText,
   shortHash,
   sigAlg,
   type NodeInfo,
@@ -10,9 +12,11 @@ import {
 import { EmptyState, ErrorState, Panel, Skeleton, StatusPill } from "@eondeed/ui";
 import { useQuery } from "@tanstack/react-query";
 import { useApi } from "../api";
+import { useM } from "../i18n";
 import { PageTitle } from "../shell";
 
 export function NodesPage() {
+  const m = useM().nodes;
   const api = useApi();
   const q = useQuery({ queryKey: ["nodes"], queryFn: () => api.nodes(), refetchInterval: 1000, staleTime: 0 });
   const nodes = q.data?.items;
@@ -22,16 +26,16 @@ export function NodesPage() {
   return (
     <>
       <PageTitle
-        title="节点"
+        title={m.title}
         sub={
           nodes
-            ? `浏览器后端连着 ${nodes.length} 个节点，${up} 个在线。每秒刷新一次。`
-            : "浏览器后端连接的各个节点。"
+            ? m.sub(nodes.length, up)
+            : m.subLoading
         }
       />
       {q.isError ? (
         <Panel>
-          <ErrorState title="节点状态没有取到" detail={q.error.message} onRetry={() => void q.refetch()} />
+          <ErrorState title={m.loadError} detail={apiErrorText(q.error)} onRetry={() => void q.refetch()} />
         </Panel>
       ) : !nodes ? (
         <div className="grid gap-5 lg:grid-cols-2">
@@ -40,7 +44,7 @@ export function NodesPage() {
         </div>
       ) : nodes.length === 0 ? (
         <Panel>
-          <EmptyState title="没有配置节点" hint="启动 rwascan 时用 --rpc 给出节点地址，多个地址用逗号隔开。" />
+          <EmptyState title={m.none} hint={m.noneHint} />
         </Panel>
       ) : (
         <div className="grid gap-5 lg:grid-cols-2">
@@ -54,6 +58,7 @@ export function NodesPage() {
 }
 
 function NodeCard({ n, top }: { n: NodeInfo; top: number }) {
+  const { common, nodes: t } = useM();
   const s = n.status;
   const c = n.consensus;
   const m = n.metrics;
@@ -69,65 +74,61 @@ function NodeCard({ n, top }: { n: NodeInfo; top: number }) {
       }
       aside={
         n.ok ? (
-          <StatusPill tone={behind > 2 ? "warn" : "ok"}>{behind > 2 ? `落后 ${behind} 块` : "在线"}</StatusPill>
+          <StatusPill tone={behind > 2 ? "warn" : "ok"}>{behind > 2 ? t.behind(behind) : t.online}</StatusPill>
         ) : (
-          <StatusPill tone="bad">连不上</StatusPill>
+          <StatusPill tone="bad">{t.unreachable}</StatusPill>
         )
       }
     >
       {!n.ok || !s ? (
-        <p className="text-sm text-fg-2">{n.error ?? "节点没有回应。"}</p>
+        <p className="text-sm text-fg-2">{n.error ? nodeErrorText(n.error) : t.noReply}</p>
       ) : (
         <div className="grid gap-5">
           <dl className="grid grid-cols-3 gap-4">
-            <Num label="高度" value={formatInt(s.height)} />
-            <Num label="对端" value={`${connected} 个`} />
-            <Num label="交易池" value={`${formatInt(s.mempool_txs)} 笔`} />
+            <Num label={common.height} value={formatInt(s.height)} />
+            <Num label={t.peers} value={t.peerCount(connected)} />
+            <Num label={t.mempool} value={common.txCount(s.mempool_txs)} />
           </dl>
 
           <dl className="grid gap-2 text-sm">
             {c && (
-              <Row label="共识">
-                高度 <span className="num">{formatInt(c.height)}</span>，第 <span className="num">{c.round}</span> 轮，
-                {CONSENSUS_STEP_LABEL[c.step as keyof typeof CONSENSUS_STEP_LABEL] ?? c.step}
-                <span className="ml-2 text-fg-3">{c.validator ? "参与投票" : "只跟随，不投票"}</span>
+              <Row label={t.consensus}>
+                {t.consensusText(c.height, c.round, consensusStepLabel(c.step))}
+                <span className="ml-2 text-fg-3">{c.validator ? t.votes : t.follows}</span>
               </Row>
             )}
             {n.net && (
-              <Row label="节点 ID">
+              <Row label={t.id}>
                 <span className="font-mono text-[0.86em]" title={n.net.node_id}>
                   {shortHash(n.net.node_id, 10, 8)}
                 </span>
               </Row>
             )}
-            <Row label="应答耗时">
-              <span className="num">{n.latency_ms} 毫秒</span>
+            <Row label={t.latency}>
+              <span className="num">{t.ms(n.latency_ms)}</span>
             </Row>
             {m && (
               <>
-                <Row label="已运行">
+                <Row label={t.uptime}>
                   <span className="num">{formatDuration(m.uptime_ms)}</span>
                 </Row>
-                <Row label="数据库">
+                <Row label={t.db}>
                   <span className="num">{formatBytes(m.disk_bytes)}</span>
                 </Row>
-                <Row label="网络流量">
-                  收 <span className="num">{formatBytes(m.p2p_in_bytes)}</span>，发{" "}
-                  <span className="num">{formatBytes(m.p2p_out_bytes)}</span>
-                </Row>
+                <Row label={t.traffic}>{t.trafficText(m.p2p_in_bytes, m.p2p_out_bytes)}</Row>
               </>
             )}
           </dl>
 
           {m?.sig_verify && m.sig_verify.length > 0 && (
             <div>
-              <h3 className="text-sm text-fg-2">验签</h3>
+              <h3 className="text-sm text-fg-2">{t.verify}</h3>
               <table className="mt-1.5 w-full text-sm">
                 <thead className="sr-only">
                   <tr>
-                    <th scope="col">算法</th>
-                    <th scope="col">次数</th>
-                    <th scope="col">平均耗时</th>
+                    <th scope="col">{t.alg}</th>
+                    <th scope="col">{t.count}</th>
+                    <th scope="col">{t.avg}</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-line">
@@ -136,9 +137,9 @@ function NodeCard({ n, top }: { n: NodeInfo; top: number }) {
                       <th scope="row" className="py-1.5 text-left font-normal">
                         {sigAlg(v.alg).short}
                       </th>
-                      <td className="num py-1.5 text-right text-fg-2">{formatInt(v.count)} 次</td>
+                      <td className="num py-1.5 text-right text-fg-2">{t.times(v.count)}</td>
                       <td className="num w-28 py-1.5 text-right">
-                        {v.count > 0 ? `${(v.total_us / v.count).toFixed(0)} 微秒` : "—"}
+                        {v.count > 0 ? t.us((v.total_us / v.count).toFixed(0)) : "—"}
                       </td>
                     </tr>
                   ))}
@@ -163,7 +164,7 @@ function Num({ label, value }: { label: string; value: string }) {
 
 function Row({ label, children }: { label: string; children: React.ReactNode }) {
   return (
-    <div className="grid grid-cols-[5rem_1fr] gap-3">
+    <div className="grid grid-cols-[6.5rem_1fr] gap-3">
       <dt className="text-fg-2">{label}</dt>
       <dd className="min-w-0">{children}</dd>
     </div>

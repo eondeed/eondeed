@@ -1,41 +1,33 @@
-import { formatInt, shortHash, type SearchMatch } from "@eondeed/sdk";
-import { cx, ThemeToggle, useTheme } from "@eondeed/ui";
+import { apiErrorText, shortHash, type SearchMatch } from "@eondeed/sdk";
+import { cx, LangSwitch, Logo, Mark, ThemeToggle, useTheme } from "@eondeed/ui";
 import { Search } from "lucide-react";
 import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { Link, NavLink, Outlet, useLocation, useNavigate } from "react-router";
 import { MOCK, useApi, useLive } from "./api";
+import { chooseLang, useM } from "./i18n";
 import { to, toSearchHit } from "./routes";
 
 const NAV = [
-  { href: to.home(), label: "总览", end: true },
-  { href: to.blocks(), label: "区块" },
-  { href: to.txs(), label: "交易" },
-  { href: to.assets(), label: "仓单" },
-  { href: to.validators(), label: "验证者" },
-  { href: to.nodes(), label: "节点" },
-  { href: to.params(), label: "链参数" },
-];
-
-/** 标志：两个相扣的环，一个是 ML-DSA-44，一个是 SLH-DSA。 */
-function Mark() {
-  return (
-    <svg aria-hidden width="30" height="20" viewBox="0 0 30 20" fill="none" strokeWidth="2.4">
-      <circle cx="10" cy="10" r="7.4" className="stroke-mldsa" />
-      <circle cx="20" cy="10" r="7.4" className="stroke-slhdsa" />
-    </svg>
-  );
-}
-
-const KIND_LABEL: Record<SearchMatch["kind"], string> = { block: "区块", tx: "交易", asset: "仓单", address: "地址" };
+  { href: to.home(), key: "home", end: true },
+  { href: to.blocks(), key: "blocks" },
+  { href: to.txs(), key: "txs" },
+  { href: to.assets(), key: "assets" },
+  { href: to.validators(), key: "validators" },
+  { href: to.nodes(), key: "nodes" },
+  { href: to.params(), key: "params" },
+] as const;
 
 function SearchBox() {
+  const m = useM().shell;
   const api = useApi();
   const navigate = useNavigate();
   const location = useLocation();
   const listId = useId();
   const [q, setQ] = useState("");
   const [matches, setMatches] = useState<SearchMatch[]>([]);
-  const [message, setMessage] = useState("");
+  // 没搜到时是 {}，出错时带着错误。存原始错误而不存文字，切换语言才会跟着变。
+  const [problem, setProblem] = useState<{ error?: unknown } | null>(null);
+  const message = problem && (problem.error === undefined ? m.searchNone : apiErrorText(problem.error));
   const [open, setOpen] = useState(false);
   const box = useRef<HTMLFormElement>(null);
 
@@ -48,7 +40,7 @@ function SearchBox() {
   // 输入停顿后查前缀。
   useEffect(() => {
     const term = q.trim().toLowerCase();
-    setMessage("");
+    setProblem(null);
     if (term.length < 4 || !/^[0-9a-f]+$/.test(term)) {
       setMatches([]);
       return;
@@ -91,11 +83,11 @@ function SearchBox() {
         setOpen(true);
       } else {
         setMatches([]);
-        setMessage("没有找到。可以输入区块高度，或者交易、区块、仓单、地址 ID 的前几位（至少 4 位十六进制）。");
+        setProblem({});
         setOpen(true);
       }
     } catch (err) {
-      setMessage(err instanceof Error ? err.message : "搜索失败");
+      setProblem({ error: err });
       setOpen(true);
     }
   }
@@ -108,9 +100,9 @@ function SearchBox() {
         onChange={(e) => setQ(e.target.value)}
         onFocus={() => (matches.length > 0 || message) && setOpen(true)}
         onKeyDown={(e) => e.key === "Escape" && setOpen(false)}
-        aria-label="搜索区块、交易、仓单或地址"
+        aria-label={m.search}
         aria-controls={listId}
-        placeholder="区块高度，或交易、仓单、地址的 ID"
+        placeholder={m.searchPlaceholder}
         spellCheck={false}
         autoComplete="off"
         className="h-10 w-full rounded-control border border-line bg-sunken pr-3 pl-10 text-sm placeholder:text-fg-3 hover:border-line-strong focus:border-line-strong"
@@ -123,15 +115,15 @@ function SearchBox() {
           {message && <p className="px-4 py-3 text-sm text-fg-2">{message}</p>}
           {matches.length > 0 && (
             <ul>
-              {matches.map((m) => (
-                <li key={m.kind + m.ref}>
+              {matches.map((hit) => (
+                <li key={hit.kind + hit.ref}>
                   <Link
-                    to={toSearchHit(m.kind, m.ref)}
+                    to={toSearchHit(hit.kind, hit.ref)}
                     className="flex items-center gap-3 px-4 py-2 text-sm hover:bg-line"
                   >
-                    <span className="w-8 shrink-0 text-fg-2">{KIND_LABEL[m.kind]}</span>
+                    <span className="min-w-8 shrink-0 text-fg-2">{m.kind[hit.kind]}</span>
                     <span className="truncate font-mono text-[0.86em]">
-                      {m.kind === "block" ? `高度 ${formatInt(Number(m.ref))}` : shortHash(m.ref, 20, 12)}
+                      {hit.kind === "block" ? m.atHeight(Number(hit.ref)) : shortHash(hit.ref, 20, 12)}
                     </span>
                   </Link>
                 </li>
@@ -145,24 +137,29 @@ function SearchBox() {
 }
 
 function LiveDot() {
+  const m = useM().shell;
   const { connected } = useLive();
   return (
     <span className="inline-flex items-center gap-1.5 text-sm whitespace-nowrap text-fg-2" role="status">
       <span aria-hidden className={cx("size-1.5 rounded-full", connected ? "bg-ok" : "bg-warn")} />
-      {connected ? "实时" : "正在重连"}
+      {connected ? m.live : m.reconnecting}
     </span>
   );
 }
 
 export function Shell() {
+  const m = useM().shell;
   const [theme, setTheme] = useTheme();
+  useEffect(() => {
+    document.title = m.docTitle;
+  }, [m]);
   return (
     <div className="flex min-h-dvh flex-col">
       <header className="sticky top-0 z-10 border-b border-line bg-ink/85 backdrop-blur-md">
         <div className="mx-auto flex max-w-[1240px] items-center gap-4 px-5 py-3">
-          <Link to={to.home()} className="flex shrink-0 items-center gap-2.5" aria-label="EonDeed 浏览器首页">
-            <Mark />
-            <span className="text-[1.05rem] font-semibold tracking-tight">EonDeed</span>
+          <Link to={to.home()} className="flex shrink-0 items-center" aria-label={m.home}>
+            <Logo height={26} className="max-md:hidden" />
+            <Mark size={26} className="md:hidden" />
           </Link>
           <div className="flex flex-1 justify-center">
             <SearchBox />
@@ -171,16 +168,17 @@ export function Shell() {
             <span className="max-sm:hidden">
               <LiveDot />
             </span>
+            <LangSwitch onChange={chooseLang} />
             <ThemeToggle theme={theme} onChange={setTheme} />
           </div>
         </div>
-        <nav aria-label="主导航" className="mx-auto max-w-[1240px] overflow-x-auto px-3">
+        <nav aria-label={m.mainNav} className="mx-auto max-w-[1240px] overflow-x-auto px-3">
           <ul className="flex gap-1">
             {NAV.map((n) => (
               <li key={n.href}>
                 <NavLink
                   to={n.href}
-                  end={n.end}
+                  end={"end" in n}
                   className={({ isActive }) =>
                     cx(
                       "block border-b-2 px-3 pt-1 pb-2.5 text-sm whitespace-nowrap transition-colors",
@@ -188,7 +186,7 @@ export function Shell() {
                     )
                   }
                 >
-                  {n.label}
+                  {m.nav[n.key]}
                 </NavLink>
               </li>
             ))}
@@ -197,14 +195,14 @@ export function Shell() {
       </header>
       {MOCK && (
         <p role="note" className="border-b border-warn/30 bg-warn/10 px-5 py-2 text-center text-sm">
-          演示数据：没有连接节点，页面上的区块、交易和仓单都是随机生成的。
+          {m.mock}
         </p>
       )}
       <main className="mx-auto w-full max-w-[1240px] min-w-0 flex-1 px-5 py-7">
         <Outlet />
       </main>
       <footer className="border-t border-line px-5 py-5 text-center text-sm text-fg-3">
-        EonDeed 多节点实验链。签名用 ML-DSA-44，长期仓单加签 SLH-DSA-SHA2-128s。
+        {m.footer}
       </footer>
     </div>
   );
