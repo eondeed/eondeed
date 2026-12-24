@@ -426,12 +426,18 @@ func (s *Store) AssetHistory(id codec.Hash, from uint64, limit int) ([]AssetStep
 	return out, nil
 }
 
-// Holdings 返回账户当前持有的仓单的资产 ID（含已核销的），最多 limit 个。
-func (s *Store) Holdings(holder types.Address, limit int) ([]codec.Hash, error) {
+// Holdings 返回账户当前持有的仓单的资产 ID（含已核销的），按资产 ID 升序，
+// 最多 limit 个。after 不为 nil 时从它之后开始，用于翻页。
+func (s *Store) Holdings(holder types.Address, after *codec.Hash, limit int) ([]codec.Hash, error) {
 	prefix := hashKey(prefixHolding, holder[:])
+	lower := prefix
+	if after != nil {
+		// 紧跟在 after 这一条之后的键。
+		lower = append(append(append([]byte(nil), prefix...), after[:]...), 0)
+	}
 	var out []codec.Hash
 	var bad bool
-	err := s.scan(prefix, prefixEnd(prefix), func(key, _ []byte) bool {
+	err := s.scan(lower, prefixEnd(prefix), func(key, _ []byte) bool {
 		if len(key) != 1+2*codec.HashSize {
 			bad = true
 			return false

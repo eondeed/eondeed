@@ -644,10 +644,10 @@ func (c *Chain) AssetHistory(id codec.Hash, from uint64, limit int) ([]store.Ass
 
 // Holdings 返回账户在链头持有的仓单（含已核销的），最多 limit 个，
 // 以及这份结果对应的链头。
-func (c *Chain) Holdings(holder types.Address, limit int) ([]codec.Hash, store.Head, error) {
+func (c *Chain) Holdings(holder types.Address, after *codec.Hash, limit int) ([]codec.Hash, store.Head, error) {
 	c.indexMu.RLock()
 	defer c.indexMu.RUnlock()
-	ids, err := c.st.Holdings(holder, limit)
+	ids, err := c.st.Holdings(holder, after, limit)
 	return ids, c.Head(), err
 }
 

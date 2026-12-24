@@ -215,3 +215,53 @@ func TestTxLookupDuringCommit(t *testing.T) {
 	close(stop)
 	wg.Wait()
 }
+
+// 持有的仓单可以一页一页取完，不重不漏。
+func TestHoldingsPaging(t *testing.T) {
+	warehouse, holder := newActor(t), newActor(t)
+	e := newEnv(t, nil, []*actor{warehouse, holder})
+	want := map[codec.Hash]bool{}
+	for i := 0; i < 7; i++ {
+		want[e.issue(warehouse, holder.addr, 30)] = true
+	}
+	var got []codec.Hash
+	var after *codec.Hash
+	for page := 0; ; page++ {
+		ids, _, err := e.c.Holdings(holder.addr, after, 3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if page < 2 && len(ids) != 3 || page == 2 && len(ids) != 1 {
+			t.Fatalf("第 %d 页有 %d 张", page+1, len(ids))
+		}
+		got = append(got, ids...)
+		if len(ids) < 3 {
+			break
+		}
+		after = &ids[len(ids)-1]
+	}
+	if len(got) != len(want) {
+		t.Fatalf("翻页共取到 %d 张，应为 %d 张", len(got), len(want))
+	}
+	for i, id := range got {
+		if !want[id] {
+			t.Fatalf("取到了不属于这个账户的仓单 %s", id.Short())
+		}
+		if i > 0 && string(got[i-1][:]) >= string(id[:]) {
+			t.Fatal("仓单没有按资产 ID 升序排列，或者有重复")
+		}
+	}
+	// 游标之后没有了：空页。游标不必是真实存在的资产 ID。
+	last := got[len(got)-1]
+	if ids, _, err := e.c.Holdings(holder.addr, &last, 3); err != nil || len(ids) != 0 {
+		t.Fatalf("最后一张之后应当是空页，实际 %d 张（%v）", len(ids), err)
+	}
+	var zero codec.Hash
+	if ids, _, err := e.c.Holdings(holder.addr, &zero, 100); err != nil || len(ids) != 7 {
+		t.Fatalf("从全零的游标开始应当取到全部 7 张，实际 %d 张（%v）", len(ids), err)
+	}
+	// 别人的仓单不会混进来。
+	if ids, _, _ := e.c.Holdings(warehouse.addr, nil, 100); len(ids) != 0 {
+		t.Fatalf("仓储机构名下不该有仓单，实际 %d 张", len(ids))
+	}
+}

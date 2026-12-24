@@ -89,6 +89,47 @@ func TestProposerRotation(t *testing.T) {
 			t.Fatalf("投票权 %d 的验证者应提议 %d 次，实际 %d 次", v.Power, want, count[v.Operator])
 		}
 	}
+	// 投票权都是 1 时，就是按 (高度 + 轮次) 逐个轮流。
+	sorted := set.Validators()
+	for h := uint64(0); h < 50; h++ {
+		for r := uint32(0); r < 9; r++ {
+			if want := sorted[(h+uint64(r))%4].Operator; set.Proposer(h, r) != want {
+				t.Fatalf("等权集合在高度 %d 第 %d 轮的提议者不对", h, r)
+			}
+		}
+	}
+	// 投票权相等但不是 1：同样逐个轮流，不会让一个人连着提议 100 个高度。
+	hundred, _ := testVals(t, 4, 100, 100, 100, 100)
+	for h := uint64(0); h < 50; h++ {
+		if hundred.Proposer(h, 0) == hundred.Proposer(h+1, 0) {
+			t.Fatalf("投票权同为 100 时，高度 %d 和下一个高度的提议者相同", h)
+		}
+	}
+	// 一个高度里连续的各轮是不同的人，不论投票权怎么分。
+	// 掉线的验证者因此只耽误一轮，而不是连着耽误与它投票权一样多的轮次。
+	uneven, _ := testVals(t, 4, 100, 99, 7, 1)
+	for h := uint64(0); h < 300; h++ {
+		seen := map[Address]bool{}
+		for r := uint32(0); r < 4; r++ {
+			seen[uneven.Proposer(h, r)] = true
+		}
+		if len(seen) != 4 {
+			t.Fatalf("高度 %d 的前 4 轮只轮到了 %d 个验证者", h, len(seen))
+		}
+		if uneven.Proposer(h, 4) != uneven.Proposer(h, 0) {
+			t.Fatalf("高度 %d 第 4 轮应当回到第 0 轮的提议者", h)
+		}
+	}
+	// 投票权不等时，第 0 轮的提议次数仍与投票权成正比。
+	count = map[Address]int{}
+	for h := uint64(0); h < 207*3; h++ {
+		count[uneven.Proposer(h, 0)]++
+	}
+	for _, v := range uneven.Validators() {
+		if want := int(v.Power) * 3; count[v.Operator] != want {
+			t.Fatalf("投票权 %d 的验证者应提议 %d 次，实际 %d 次", v.Power, want, count[v.Operator])
+		}
+	}
 	// 集合里的顺序不影响结果。
 	vals := set.Validators()
 	reversed := make([]Validator, len(vals))

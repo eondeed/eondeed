@@ -419,9 +419,24 @@ func (a *app) assetList(args []string) error {
 	if err != nil {
 		return err
 	}
+	// 节点一次最多给 MaxListLimit 张，一页一页取完。
 	var list []rpc.Asset
-	if err := a.client().Call(rpc.MethodAssetList, rpc.AssetListParam{Holder: addr}, &list); err != nil {
-		return err
+	var after *codec.Hash
+	for {
+		var page []rpc.Asset
+		p := rpc.AssetListParam{Holder: addr, Limit: rpc.MaxListLimit, After: after}
+		if err := a.client().Call(rpc.MethodAssetList, p, &page); err != nil {
+			return err
+		}
+		list = append(list, page...)
+		if len(page) < rpc.MaxListLimit {
+			break
+		}
+		last := page[len(page)-1].ID
+		if after != nil && *after == last {
+			return errors.New("节点不支持翻页（返回了同一页），列表不完整")
+		}
+		after = &last
 	}
 	if a.jsonOut {
 		if list == nil {
@@ -437,8 +452,9 @@ func (a *app) assetList(args []string) error {
 		fmt.Printf("%s  %s  版本 %d  存证 %d 天  %s\n",
 			as.ID, statusName(as.Status), as.Version, as.RetentionDays, tierName(as.Tier, as.RequiredSigs))
 	}
-	if len(list) == rpc.MaxListLimit {
-		fmt.Printf("只显示了前 %d 张。\n", rpc.MaxListLimit)
+	if n := len(list); n > rpc.MaxListLimit && list[0].Height != list[n-1].Height {
+		fmt.Printf("共 %d 张，分几次取得。期间链头从高度 %d 走到了 %d，列表不是同一时刻的。\n",
+			n, list[0].Height, list[n-1].Height)
 	}
 	return nil
 }

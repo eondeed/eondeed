@@ -485,7 +485,7 @@ func (s *Server) assetList(p AssetListParam) (any, *Error) {
 	if e != nil {
 		return nil, e
 	}
-	ids, head, err := s.c.Holdings(p.Holder, limit)
+	ids, head, err := s.c.Holdings(p.Holder, p.After, limit)
 	if err != nil {
 		return nil, s.internal(err)
 	}

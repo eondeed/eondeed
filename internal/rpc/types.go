@@ -322,9 +322,15 @@ type AssetStep struct {
 }
 
 // AssetListParam 是 asset_list 的参数。
+//
+// 结果按资产 ID 升序，一次最多 MaxListLimit 张。返回的张数等于 Limit 时可能
+// 还有更多：把最后一张的资产 ID 作为 After 再取下一页。每一页都是取它时
+// 链头上的情况，页与页之间链头可能已经前进，各张仓单的 height 字段如实反映。
 type AssetListParam struct {
 	Holder types.Address `json:"holder"`
 	Limit  int           `json:"limit,omitempty"`
+	// After 不为空时，从这个资产 ID 之后开始。
+	After *codec.Hash `json:"after,omitempty"`
 }
 
 // BlockParam 是 block_get 的参数。Height 和 ID 二选一，都不给时返回链头区块。
