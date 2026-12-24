@@ -31,6 +31,10 @@ var (
 	decMode cbor.DecMode
 )
 
+// MaxArrayElements 是解码时一个数组最多有多少个元素。编码不受这个限制，
+// 所以凡是要存下来再读回的列表，写入之前都要检查长度不超过它。
+const MaxArrayElements = 131072
+
 func init() {
 	eo := cbor.CoreDetEncOptions()
 	// nil 和空切片编码相同，避免同一逻辑值有两种字节表示。
@@ -46,6 +50,7 @@ func init() {
 		TagsMd:            cbor.TagsForbidden,
 		ExtraReturnErrors: cbor.ExtraDecErrorUnknownField,
 		MaxNestedLevels:   16,
+		MaxArrayElements:  MaxArrayElements,
 	}
 	dm, err := do.DecMode()
 	if err != nil {

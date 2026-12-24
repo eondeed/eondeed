@@ -77,6 +77,15 @@ func (v *View) Account(addr types.Address) (Account, error) {
 
 // Keys 返回账户登记的公钥，未登记时返回 nil。
 func (v *View) Keys(addr types.Address) (*types.AccountKeys, error) {
+	// 公钥存在状态树之外，不分高度。所以先看这个状态根下账户登记了没有：
+	// 没登记就没有公钥，不能把后来才登记的公钥算到更早的高度上。
+	acc, err := v.Account(addr)
+	if err != nil {
+		return nil, err
+	}
+	if !acc.Registered {
+		return nil, nil
+	}
 	return v.backend.AccountKeys(addr)
 }
 
