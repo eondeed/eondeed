@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-labelledby="ed-title">
+  <title id="ed-title">EonDeed · 恒契链</title>
+  <desc>朱印造型，字母 E 与 D 以两处对称的斜切留白相扣。</desc>
+  <g transform="translate(8 14) scale(1)">
+  <path id="seal" fill="#FFFFFF" d="M16 0H52L34 18H19V41H62V59H19V82H34L52 100H16Q0 100 0 84V16Q0 0 16 0ZM62 0H78C99 0 112 13 112 34V66C112 87 99 100 78 100H62L44 82V66H62V82H76C87 82 93 76 93 65V35C93 24 87 18 76 18H62V34H44V18Z"/>
+  </g>
+</svg>

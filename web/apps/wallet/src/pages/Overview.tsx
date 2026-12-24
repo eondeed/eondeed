@@ -1,14 +1,32 @@
-import { formatAmount, formatInt, retentionLabel, STATUS_LABEL } from "@eondeed/sdk";
-import { CopyButton, EmptyState, Panel, Skeleton, StatusPill, TierBadge } from "@eondeed/ui";
+import { formatAmount, formatInt, retentionLabel } from "@eondeed/sdk";
+import { CopyButton, EmptyState, Skeleton, TierBadge } from "@eondeed/ui";
 import { useQuery } from "@tanstack/react-query";
 import { ArrowDownLeft, ArrowUpRight, FilePlus2 } from "lucide-react";
+import type { ComponentType } from "react";
 import { Link } from "react-router";
 import { ActivityList } from "../activity";
-import { Notice } from "../kit";
+import { useM } from "../i18n";
+import { Notice, Section } from "../kit";
 import { useOverlay } from "../overlay";
 import { useActive, useWallet } from "../store";
 
+/** 余额下面的三个操作，图标在上、文字在下。 */
+function Action({ icon: I, label, disabled, onClick }: { icon: ComponentType<{ size?: number; className?: string }>; label: string; disabled?: boolean; onClick: () => void }) {
+  return (
+    <button
+      type="button"
+      disabled={disabled}
+      onClick={onClick}
+      className="card grid h-21 place-items-center content-center gap-2 font-medium transition-colors hover:not-disabled:bg-raised disabled:opacity-45"
+    >
+      <I size={20} className="text-fg-2" />
+      {label}
+    </button>
+  );
+}
+
 export function OverviewPage() {
+  const m = useM();
   const me = useActive();
   const { t, hidden, head } = useWallet();
   const { openModal, openDrawer } = useOverlay();
@@ -19,123 +37,105 @@ export function OverviewPage() {
 
   const [whole, frac] = acct.data ? formatAmount(acct.data.balance).split(".") : ["", ""];
   const held = assets.data?.held.filter((a) => a.status === "active") ?? [];
-  const dual = held.filter((a) => a.tier === "dual").length;
   const unregistered = acct.data && !acct.data.registered;
 
   return (
-    <div className="grid gap-5">
-      {unregistered && (
-        <Notice tone="warn">
-          <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-2">
-            <span>这个账户还没有登记公钥。登记之后才能发交易、接收仓单。{acct.data?.balance === "0" && "登记要付手续费，先让别人转一点 RWC 过来。"}</span>
-            <button type="button" className="btn btn-sm btn-primary" onClick={() => openModal({ kind: "register" })}>
-              登记公钥
-            </button>
-          </div>
-        </Notice>
-      )}
-
-      <div className="grid gap-5 lg:grid-cols-[3fr_2fr]">
-        <Panel>
-          <p className="text-fg-2">可用余额</p>
-          {acct.data ? (
-            <p className="num mt-1 flex items-baseline gap-2 text-5xl font-semibold tracking-tight">
-              {hidden ? (
-                "••••••"
-              ) : (
-                <span>
-                  {whole}
-                  {frac && <span className="text-3xl text-fg-2">.{frac}</span>}
-                </span>
-              )}
-              <span className="text-xl font-normal text-fg-2">RWC</span>
-            </p>
-          ) : acct.isError ? (
-            <p className="mt-2 text-fg-2">读不到余额，节点可能连不上。</p>
-          ) : (
-            <Skeleton className="mt-2 h-12 w-64" />
-          )}
-          <p className="mt-3 flex items-center gap-1.5 text-sm text-fg-2">
-            <span className="font-mono text-[0.86em]">
-              {me.address.slice(0, 12)}…{me.address.slice(-10)}
-            </span>
-            <CopyButton value={me.address} label="复制地址" />
-            {acct.data?.registered && <span className="ml-3">已发出 {formatInt(acct.data.nonce)} 笔交易</span>}
-          </p>
-          <div className="mt-6 flex flex-wrap gap-2.5">
-            <button type="button" className="btn btn-primary" disabled={!acct.data?.registered} onClick={() => openModal({ kind: "send" })}>
-              <ArrowUpRight size={16} />
-              发送
-            </button>
-            <button type="button" className="btn" onClick={() => openModal({ kind: "receive" })}>
-              <ArrowDownLeft size={16} />
-              接收
-            </button>
-            <button type="button" className="btn" disabled={!acct.data?.registered} onClick={() => openModal({ kind: "issue" })}>
-              <FilePlus2 size={16} />
-              签发仓单
-            </button>
-          </div>
-        </Panel>
-
-        <Panel
-          title="名下的仓单"
-          flush
-          aside={
-            held.length > 0 ? (
+    <div className="grid gap-9">
+      <div>
+        <p className="text-fg-2">{m.overview.balance}</p>
+        {acct.data ? (
+          <p className="num mt-1 flex items-baseline gap-2.5 text-[3.4rem] leading-tight font-semibold tracking-tight">
+            {hidden ? (
+              "••••••"
+            ) : (
               <span>
-                {formatInt(held.length)} 张{dual > 0 && `，其中 ${dual} 张双签`}
+                {whole}
+                {frac && <span className="text-[2rem] text-fg-2">.{frac}</span>}
               </span>
-            ) : undefined
-          }
-        >
-          {!assets.data ? (
-            <div className="p-5">
-              <Skeleton className="h-24" />
-            </div>
-          ) : held.length === 0 ? (
-            <EmptyState title="名下没有有效的仓单" hint="别人转让给你，或者你签给自己的仓单会出现在这里。" />
-          ) : (
-            <>
-              <ul className="divide-y divide-line">
-                {held.slice(0, 3).map((a) => (
-                  <li key={a.id}>
-                    <button type="button" onClick={() => openDrawer({ kind: "asset", id: a.id })} className="flex w-full items-center gap-3 px-5 py-3 text-left hover:bg-line/50">
-                      <TierBadge tier={a.tier} />
-                      <span className="min-w-0 flex-1">
-                        <span className="num">存证 {retentionLabel(a.retention_days)}</span>
-                        <span className="ml-3 font-mono text-[0.8rem] text-fg-3">
-                          {a.id.slice(0, 8)}…{a.id.slice(-6)}
-                        </span>
-                      </span>
-                      <StatusPill tone="ok">{STATUS_LABEL[a.status]}</StatusPill>
-                    </button>
-                  </li>
-                ))}
-              </ul>
-              {held.length > 3 && (
-                <p className="border-t border-line px-5 py-2.5 text-sm">
-                  <Link to="/assets" className="link text-fg-2">
-                    全部 {formatInt(held.length)} 张仓单
-                  </Link>
-                </p>
-              )}
-            </>
-          )}
-        </Panel>
+            )}
+            <span className="text-xl font-normal text-fg-2">RWC</span>
+          </p>
+        ) : acct.isError ? (
+          <p className="mt-2 text-fg-2">{m.overview.balanceError}</p>
+        ) : (
+          <Skeleton className="mt-2 h-14 w-72" />
+        )}
+        <p className="mt-1.5 flex items-center gap-1.5 text-sm text-fg-2">
+          <span className="font-mono text-[0.92em]">
+            {me.address.slice(0, 10)}…{me.address.slice(-8)}
+          </span>
+          <CopyButton value={me.address} label={m.common.copyAddress} />
+        </p>
+        <div className="mt-6 grid grid-cols-3 gap-3">
+          <Action icon={ArrowUpRight} label={m.nav.send} disabled={!acct.data?.registered} onClick={() => openModal({ kind: "send" })} />
+          <Action icon={ArrowDownLeft} label={m.nav.receive} onClick={() => openModal({ kind: "receive" })} />
+          <Action icon={FilePlus2} label={m.assets.issue} disabled={!acct.data?.registered} onClick={() => openModal({ kind: "issue" })} />
+        </div>
+        {unregistered && (
+          <div className="mt-3">
+            <Notice tone="warn">
+              <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-2">
+                <span>{acct.data?.balance === "0" ? m.overview.unregisteredEmpty : m.overview.unregistered}</span>
+                <button type="button" className="btn btn-sm btn-primary" onClick={() => openModal({ kind: "register" })}>
+                  {m.overview.register}
+                </button>
+              </div>
+            </Notice>
+          </div>
+        )}
       </div>
 
-      <Panel
-        title="最近活动"
-        flush
+      <Section
+        title={m.overview.assets}
+        aside={
+          held.length > 3 && (
+            <Link to="/assets" className="link">
+              {m.overview.allAssets(held.length)}
+            </Link>
+          )
+        }
+      >
+        {!assets.data ? (
+          <div className="p-5">
+            <Skeleton className="h-24" />
+          </div>
+        ) : held.length === 0 ? (
+          <EmptyState title={m.overview.noAssets} />
+        ) : (
+          <ul className="divide-y divide-line">
+            {held.slice(0, 3).map((a) => (
+              <li key={a.id}>
+                <button type="button" onClick={() => openDrawer({ kind: "asset", id: a.id })} className="flex w-full items-center gap-4 px-5 py-3.5 text-left hover:bg-line/50">
+                  <span className="min-w-0 flex-1">
+                    <span className="font-mono text-[0.92em]">
+                      {a.id.slice(0, 10)}…{a.id.slice(-8)}
+                    </span>
+                    <span className="mt-0.5 block text-sm text-fg-2">{m.overview.retention(retentionLabel(a.retention_days))}</span>
+                  </span>
+                  <TierBadge tier={a.tier} />
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+      </Section>
+
+      <Section
+        title={m.overview.activity}
         aside={
           <Link to="/accounts" className="link">
-            全部活动
+            {m.overview.allActivity}
           </Link>
         }
       >
-        {activity.data ? <ActivityList items={activity.data} now={now} /> : <div className="p-5"><Skeleton className="h-32" /></div>}
-      </Panel>
+        {activity.data ? (
+          <ActivityList items={activity.data} now={now} />
+        ) : (
+          <div className="p-5">
+            <Skeleton className="h-32" />
+          </div>
+        )}
+      </Section>
     </div>
   );
 }

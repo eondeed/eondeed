@@ -1,5 +1,6 @@
 // 弹窗和抽屉的开关。抽屉在下，弹窗在上，可以叠着开（在仓单抽屉里点“转让”）。
 import { createContext, useContext, useMemo, useState, type ReactNode } from "react";
+import { currentMessages } from "./i18n";
 import { useWallet } from "./store";
 import type { Activity, Contact, WalletAsset } from "./types";
 
@@ -59,6 +60,6 @@ export function useExplorer(): (path: string) => void {
   const { t, settings, toast } = useWallet();
   return (path) => {
     const url = settings.explorer_url.replace(/\/$/, "") + path;
-    t.openExternal(url).catch(() => toast("bad", `打不开浏览器。可以手工打开这个地址：${url}`));
+    t.openExternal(url).catch(() => toast("bad", currentMessages().kit.openFailed(url)));
   };
 }

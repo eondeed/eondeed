@@ -27,13 +27,13 @@ export interface Transport {
 function toWalletError(e: unknown): WalletError {
   if (e instanceof WalletError) return e;
   if (e && typeof e === "object" && "code" in e && "message" in e) {
-    const o = e as { code: unknown; message: unknown };
-    return new WalletError(String(o.code), String(o.message));
+    const o = e as { code: unknown; message: unknown; message_en?: unknown };
+    return new WalletError(String(o.code), String(o.message), typeof o.message_en === "string" && o.message_en ? o.message_en : undefined);
   }
   return new WalletError("internal", e instanceof Error ? e.message : String(e));
 }
 
-/** 走 Tauri IPC 的实现。只用到外壳定义的四个命令，不直接碰文件系统和网络。 */
+/** 走 Tauri IPC 的实现。收发消息只用外壳定义的四个命令，不直接碰文件系统和网络。 */
 export async function createTauriTransport(): Promise<Transport> {
   const { invoke } = await import("@tauri-apps/api/core");
   const { listen } = await import("@tauri-apps/api/event");

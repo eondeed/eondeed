@@ -1,5 +1,7 @@
-import { formatBytes, formatInt, sigAlg, type BlockRow } from "@eondeed/sdk";
+import { formatInt, sigAlg, type BlockRow } from "@eondeed/sdk";
 import { AppLink, cx } from "./core";
+import { useMessages } from "./i18n";
+import { uiText } from "./text";
 
 const ML = "ML-DSA-44";
 const SLH = "SLH-DSA-SHA2-128s";
@@ -7,7 +9,7 @@ const SLH = "SLH-DSA-SHA2-128s";
 /**
  * 区块带：最近的区块从左到右排开，最新的在最右边。
  * 每根柱子的高度是这个区块里交易的字节数，颜色按字节的用途分：
- * 交易正文、ML-DSA-44 签名、SLH-DSA 签名。双签交易多出来的靛蓝一眼可见。
+ * 交易正文、ML-DSA-44 签名、SLH-DSA 签名。双签交易多出来的朱红一眼可见。
  */
 export function BlockRibbon({
   blocks,
@@ -21,6 +23,7 @@ export function BlockRibbon({
   height?: number;
   className?: string;
 }) {
+  const m = useMessages(uiText);
   // 纵轴上限取窗口内最大的区块，但不低于一笔双签交易的大小，
   // 免得只有几笔小交易时柱子也顶到天。
   const floor = 2 * (sigAlg(ML).sigBytes + sigAlg(SLH).sigBytes);
@@ -34,8 +37,8 @@ export function BlockRibbon({
         const h = b.tx_bytes > 0 ? Math.max(6, (b.tx_bytes / max) * height) : 2;
         const label =
           b.tx_count === 0
-            ? `高度 ${formatInt(b.height)}，空块`
-            : `高度 ${formatInt(b.height)}，${b.tx_count} 笔交易，${formatBytes(b.tx_bytes)}`;
+            ? m.emptyBlock(formatInt(b.height))
+            : m.block(formatInt(b.height), b.tx_count, b.tx_bytes);
         return (
           <AppLink
             key={b.height}

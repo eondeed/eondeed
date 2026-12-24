@@ -1,15 +1,17 @@
-import { formatBytes, formatInt } from "@eondeed/sdk";
-import { cx, Field, Fields, HashText, Identicon, Panel, Skeleton, StatusPill } from "@eondeed/ui";
+import { formatBytes } from "@eondeed/sdk";
+import { cx, Field, Fields, HashText, Identicon, Skeleton, StatusPill } from "@eondeed/ui";
 import { useQuery } from "@tanstack/react-query";
 import { Lock, LockOpen, Plus } from "lucide-react";
 import { useState } from "react";
 import { ActivityList } from "../activity";
-import { errorText, Money } from "../kit";
+import { useM } from "../i18n";
+import { errorText, Money, PageHead, Section } from "../kit";
 import { useOverlay } from "../overlay";
 import { useActive, useWallet } from "../store";
 import type { KeyEntry } from "../types";
 
 export function AccountsPage() {
+  const m = useM();
   const me = useActive();
   const { accounts } = useWallet();
   const { openModal } = useOverlay();
@@ -17,9 +19,16 @@ export function AccountsPage() {
   const current = accounts.find((a) => a.name === picked) ?? me;
 
   return (
-    <div className="grid items-start gap-5 lg:grid-cols-[18rem_1fr]">
-      <div className="grid gap-3">
-        <ul className="grid gap-1.5">
+    <>
+      <PageHead title={m.accounts.title}>
+        <button type="button" className="btn" onClick={() => openModal({ kind: "create" })}>
+          <Plus size={16} />
+          {m.nav.newAccount}
+        </button>
+      </PageHead>
+      <div className="@container">
+      <div className="grid items-start gap-6 @4xl:grid-cols-[16rem_1fr]">
+        <ul className="grid grid-cols-2 gap-1 @4xl:grid-cols-1">
           {accounts.map((a) => (
             <li key={a.name}>
               <button
@@ -27,36 +36,34 @@ export function AccountsPage() {
                 onClick={() => setPicked(a.name)}
                 aria-current={a.name === current.name}
                 className={cx(
-                  "flex w-full items-center gap-3 rounded-control border px-3.5 py-3 text-left",
-                  a.name === current.name ? "border-line-strong bg-surface shadow-panel" : "border-transparent hover:bg-line/50",
+                  "flex w-full items-center gap-3 rounded-control px-3.5 py-3 text-left",
+                  a.name === current.name ? "bg-line" : "hover:bg-line/50",
                 )}
               >
                 <Identicon value={a.address} size={28} />
                 <span className="min-w-0 flex-1">
                   <span className="flex items-center gap-2">
                     <span className="truncate font-medium">{a.name}</span>
-                    {a.name === me.name && <span className="shrink-0 rounded-chip bg-line px-1.5 py-px text-xs text-fg-2">当前</span>}
+                    {a.name === me.name && <span className="shrink-0 rounded-chip bg-line px-1.5 py-px text-xs text-fg-2">{m.nav.current}</span>}
                   </span>
                   <span className="block font-mono text-[0.8rem] text-fg-3">
                     {a.address.slice(0, 8)}…{a.address.slice(-6)}
                   </span>
                 </span>
-                {a.unlocked ? <LockOpen size={15} className="shrink-0 text-fg-3" aria-label="已解锁" /> : <Lock size={15} className="shrink-0 text-fg-3" aria-label="已上锁" />}
+                {a.unlocked ? <LockOpen size={15} className="shrink-0 text-fg-3" aria-label={m.nav.unlocked} /> : <Lock size={15} className="shrink-0 text-fg-3" aria-label={m.nav.locked} />}
               </button>
             </li>
           ))}
         </ul>
-        <button type="button" className="btn w-full" onClick={() => openModal({ kind: "create" })}>
-          <Plus size={15} />
-          新建账户
-        </button>
+        <AccountDetail key={current.name} a={current} isActive={current.name === me.name} />
       </div>
-      <AccountDetail key={current.name} a={current} isActive={current.name === me.name} />
-    </div>
+      </div>
+    </>
   );
 }
 
 function AccountDetail({ a, isActive }: { a: KeyEntry; isActive: boolean }) {
+  const m = useM();
   const { t, head, setActive, refreshAccounts, toast } = useWallet();
   const { openModal } = useOverlay();
   const acct = useQuery({ queryKey: ["account", a.address], queryFn: () => t.call("account.get", { account: a.address }) });
@@ -69,7 +76,7 @@ function AccountDetail({ a, isActive }: { a: KeyEntry; isActive: boolean }) {
     if (!dest) return;
     try {
       const r = await t.call("keys.export", { name: a.name, dest });
-      toast("ok", `密钥文件已另存到 ${r.file}。它是加密的，打开仍然需要口令。`);
+      toast("ok", m.accounts.exported(r.file));
     } catch (e) {
       toast("bad", errorText(e));
     }
@@ -81,50 +88,49 @@ function AccountDetail({ a, isActive }: { a: KeyEntry; isActive: boolean }) {
   }
 
   return (
-    <div className="grid gap-5">
-      <Panel
-        flush
+    <div className="grid min-w-0 gap-8">
+      <Section
         title={a.name}
         aside={
           <>
             {!a.unlocked ? (
               <button type="button" className="btn btn-sm btn-primary" onClick={() => openModal({ kind: "unlock", name: a.name })}>
-                解锁并切换
+                {m.accounts.unlockAndUse}
               </button>
             ) : !isActive ? (
               <button type="button" className="btn btn-sm btn-primary" onClick={() => setActive(a.name)}>
-                切换到这个账户
+                {m.accounts.use}
               </button>
             ) : null}
             {a.unlocked && (
               <button type="button" className="btn btn-sm" onClick={() => void lock()}>
-                上锁
+                {m.accounts.lock}
               </button>
             )}
             <button type="button" className="btn btn-sm" onClick={() => void exportKey()}>
-              另存密钥文件
+              {m.accounts.export}
             </button>
           </>
         }
       >
         <Fields>
-          <Field label="地址">
+          <Field label={m.accounts.address}>
             <HashText value={a.address} full className="text-fg" />
           </Field>
-          <Field label="余额">{acct.data ? <Money value={acct.data.balance} className="text-lg font-medium" /> : <Skeleton className="h-6 w-32" />}</Field>
-          <Field label="公钥登记">
+          <Field label={m.accounts.balance}>{acct.data ? <Money value={acct.data.balance} className="text-lg font-medium" /> : <Skeleton className="h-6 w-32" />}</Field>
+          <Field label={m.accounts.registration}>
             {acct.data ? (
               acct.data.registered ? (
                 <span className="inline-flex flex-wrap items-center gap-x-4">
-                  <StatusPill tone="ok">已登记</StatusPill>
-                  <span className="text-sm text-fg-2">已发出 {formatInt(acct.data.nonce)} 笔交易</span>
+                  <StatusPill tone="ok">{m.accounts.registered}</StatusPill>
+                  <span className="text-sm text-fg-2">{m.accounts.sentCount(acct.data.nonce)}</span>
                 </span>
               ) : (
                 <span className="inline-flex flex-wrap items-center gap-x-4 gap-y-1">
-                  <StatusPill tone="warn">未登记</StatusPill>
+                  <StatusPill tone="warn">{m.accounts.notRegistered}</StatusPill>
                   {isActive && (
                     <button type="button" className="link text-sm" onClick={() => openModal({ kind: "register" })}>
-                      现在登记
+                      {m.common.registerNow}
                     </button>
                   )}
                 </span>
@@ -133,13 +139,13 @@ function AccountDetail({ a, isActive }: { a: KeyEntry; isActive: boolean }) {
               <Skeleton className="h-5 w-24" />
             )}
           </Field>
-          <Field label="三把公钥">
+          <Field label={m.accounts.keys}>
             {keys.data ? (
               <ul className="grid gap-1 text-sm">
                 {[
-                  { dot: "bg-mldsa", name: "ML-DSA-44", bytes: keys.data.mldsa44_bytes, use: "签每一笔交易" },
-                  { dot: "bg-slhdsa", name: "SLH-DSA-128s", bytes: keys.data.slhdsa_sha2_128s_bytes, use: "给长期仓单加签" },
-                  { dot: "bg-fg-3", name: "ML-KEM-768", bytes: keys.data.mlkem768_bytes, use: "接收加密的仓单资料" },
+                  { dot: "bg-mldsa", name: "ML-DSA-44", bytes: keys.data.mldsa44_bytes, use: m.accounts.keyUse.mldsa },
+                  { dot: "bg-slhdsa", name: "SLH-DSA-128s", bytes: keys.data.slhdsa_sha2_128s_bytes, use: m.accounts.keyUse.slhdsa },
+                  { dot: "bg-fg-3", name: "ML-KEM-768", bytes: keys.data.mlkem768_bytes, use: m.accounts.keyUse.mlkem },
                 ].map((k) => (
                   <li key={k.name} className="flex items-baseline gap-2.5">
                     <span aria-hidden className={cx("size-2 shrink-0 rounded-full", k.dot)} />
@@ -153,14 +159,14 @@ function AccountDetail({ a, isActive }: { a: KeyEntry; isActive: boolean }) {
               <Skeleton className="h-16 w-72" />
             )}
           </Field>
-          <Field label="密钥文件">
+          <Field label={m.accounts.file}>
             <span className="selectable font-mono text-[0.8rem] break-all text-fg-2">{keys.data?.file ?? "…"}</span>
           </Field>
         </Fields>
-      </Panel>
-      <Panel title="活动" flush>
-        {activity.data ? <ActivityList items={activity.data} now={now} empty="这个账户还没有提交过交易" /> : <div className="p-5"><Skeleton className="h-24" /></div>}
-      </Panel>
+      </Section>
+      <Section title={m.accounts.activity}>
+        {activity.data ? <ActivityList items={activity.data} now={now} empty={m.accounts.noActivity} /> : <div className="p-5"><Skeleton className="h-24" /></div>}
+      </Section>
     </div>
   );
 }

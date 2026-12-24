@@ -1,4 +1,6 @@
-import type { Amount, TxType } from "./types";
+import { getLang, messages, plural } from "./i18n";
+import { sdkText } from "./text";
+import type { Amount, AssetStatus, Tier, TxType } from "./types";
 
 export const UNITS_PER_RWC = 1_000_000n;
 
@@ -47,11 +49,12 @@ export function isHash(s: string): boolean {
 
 export function timeAgo(ms: number, now: number = Date.now()): string {
   const s = Math.max(0, Math.round((now - ms) / 1000));
-  if (s < 2) return "刚刚";
-  if (s < 60) return `${s} 秒前`;
-  if (s < 3600) return `${Math.floor(s / 60)} 分钟前`;
-  if (s < 86400) return `${Math.floor(s / 3600)} 小时前`;
-  return `${Math.floor(s / 86400)} 天前`;
+  const m = messages(sdkText).ago;
+  if (s < 2) return m.now;
+  if (s < 60) return m.seconds(s);
+  if (s < 3600) return m.minutes(Math.floor(s / 60));
+  if (s < 86400) return m.hours(Math.floor(s / 3600));
+  return m.days(Math.floor(s / 86400));
 }
 
 const pad = (n: number) => n.toString().padStart(2, "0");
@@ -62,18 +65,20 @@ export function formatTime(ms: number): string {
 }
 
 export function formatDuration(ms: number): string {
-  if (ms < 1000) return `${Math.round(ms)} 毫秒`;
-  if (ms < 60_000) return `${(ms / 1000).toFixed(ms < 10_000 ? 1 : 0)} 秒`;
-  if (ms < 3_600_000) return `${Math.floor(ms / 60_000)} 分 ${Math.round((ms % 60_000) / 1000)} 秒`;
-  if (ms < 86_400_000) return `${Math.floor(ms / 3_600_000)} 小时 ${Math.round((ms % 3_600_000) / 60_000)} 分`;
-  return `${Math.floor(ms / 86_400_000)} 天 ${Math.round((ms % 86_400_000) / 3_600_000)} 小时`;
+  const m = messages(sdkText).duration;
+  if (ms < 1000) return m.ms(Math.round(ms));
+  if (ms < 60_000) return m.s((ms / 1000).toFixed(ms < 10_000 ? 1 : 0));
+  if (ms < 3_600_000) return m.minSec(Math.floor(ms / 60_000), Math.round((ms % 60_000) / 1000));
+  if (ms < 86_400_000) return m.hourMin(Math.floor(ms / 3_600_000), Math.round((ms % 3_600_000) / 60_000));
+  return m.dayHour(Math.floor(ms / 86_400_000), Math.round((ms % 86_400_000) / 3_600_000));
 }
 
 /** 存证天数的口语化说法：3650 天约 10 年。 */
 export function retentionLabel(days: number): string {
-  if (days % 365 === 0) return `${days / 365} 年`;
-  if (days >= 365) return `${(days / 365).toFixed(1)} 年`;
-  return `${days} 天`;
+  const zh = getLang() === "zh";
+  if (days % 365 === 0) return zh ? `${days / 365} 年` : plural(days / 365, "year");
+  if (days >= 365) return zh ? `${(days / 365).toFixed(1)} 年` : `${(days / 365).toFixed(1)} years`;
+  return zh ? `${days} 天` : plural(days, "day");
 }
 
 export interface SigAlgInfo {
@@ -83,34 +88,37 @@ export interface SigAlgInfo {
   short: string;
   /** 签名长度（字节），固定值。 */
   sigBytes: number;
-  role: string;
 }
 
 export const SIG_ALGS: Record<string, SigAlgInfo> = {
-  "ML-DSA-44": { name: "ML-DSA-44", short: "ML-DSA-44", sigBytes: 2420, role: "每笔交易都带" },
-  "SLH-DSA-SHA2-128s": { name: "SLH-DSA-SHA2-128s", short: "SLH-DSA-128s", sigBytes: 7856, role: "长期仓单加签" },
-  "ML-DSA-65": { name: "ML-DSA-65", short: "ML-DSA-65", sigBytes: 3309, role: "验证者共识投票" },
+  "ML-DSA-44": { name: "ML-DSA-44", short: "ML-DSA-44", sigBytes: 2420 },
+  "SLH-DSA-SHA2-128s": { name: "SLH-DSA-SHA2-128s", short: "SLH-DSA-128s", sigBytes: 7856 },
+  "ML-DSA-65": { name: "ML-DSA-65", short: "ML-DSA-65", sigBytes: 3309 },
 };
 
 export function sigAlg(name: string): SigAlgInfo {
-  return SIG_ALGS[name] ?? { name, short: name, sigBytes: 0, role: "" };
+  return SIG_ALGS[name] ?? { name, short: name, sigBytes: 0 };
 }
 
-export const TX_TYPE_LABEL: Record<TxType, string> = {
-  REGISTER: "登记",
-  PAY: "转账",
-  ISSUE: "签发",
-  TRANSFER: "转让",
-  REDEEM: "核销",
-};
+/** 一种签名算法在这条链上的用处。不认识的算法返回空串。 */
+export function sigAlgRole(name: string): string {
+  return (messages(sdkText).sigRole as Record<string, string>)[name] ?? "";
+}
 
-export const TIER_LABEL = { single: "单签", dual: "双签" } as const;
-export const STATUS_LABEL = { active: "有效", redeemed: "已核销" } as const;
+export function txTypeLabel(type: TxType | string): string {
+  return (messages(sdkText).txType as Record<string, string>)[type] ?? type;
+}
+
+export function tierLabel(tier: Tier): string {
+  return messages(sdkText).tier[tier];
+}
+
+export function statusLabel(status: AssetStatus): string {
+  return messages(sdkText).status[status];
+}
 
 export const CONSENSUS_STEPS = ["propose", "prevote", "precommit", "commit"] as const;
-export const CONSENSUS_STEP_LABEL: Record<string, string> = {
-  propose: "提议",
-  prevote: "预投票",
-  precommit: "预提交",
-  commit: "确认",
-};
+
+export function consensusStepLabel(step: string): string {
+  return (messages(sdkText).consensusStep as Record<string, string>)[step] ?? step;
+}

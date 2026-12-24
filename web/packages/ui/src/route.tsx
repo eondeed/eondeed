@@ -1,16 +1,15 @@
-import { formatBytes, timeAgo, type AssetStatus, type AssetStep } from "@eondeed/sdk";
+import { timeAgo, type AssetStatus, type AssetStep } from "@eondeed/sdk";
 import { CircleCheckBig } from "lucide-react";
 import type { ReactNode } from "react";
 import { AppLink, cx } from "./core";
+import { useMessages } from "./i18n";
 import { AddressTag } from "./identity";
 import { SigAlgChip } from "./signature";
-
-const stepVerb = { ISSUE: "签发", TRANSFER: "转让", REDEEM: "核销" } as const;
+import { uiText } from "./text";
 
 /**
  * 仓单的流转路线：发行人 → 持有人 → …… →（核销）。
- * 每一段线是一笔交易。只带 ML-DSA-44 的是青色实线；加了 SLH-DSA 的是从青到靛蓝的渐变。
- * 这是整套界面里唯一发光的元素。
+ * 每一段线是一笔交易。只带 ML-DSA-44 的是墨蓝灰，加了 SLH-DSA 的是朱红。
  *
  * 容器够宽时横着排，一行放不下就折到下一行；容器窄（手机、侧边抽屉）时竖着排。
  */
@@ -32,12 +31,13 @@ export function RouteLine({
   /** 给地址配一个名字（钱包里是本机账户名或地址簿里的名字）。 */
   addressLabel?: (a: string) => ReactNode;
 }) {
+  const m = useMessages(uiText);
   const last = steps[steps.length - 1];
   return (
     <div className="@container">
     <ol className="flex flex-col @3xl:flex-row @3xl:flex-wrap @3xl:gap-y-6">
       <li className="@3xl:flex @3xl:items-start">
-        <Stop role="发行人">
+        <Stop role={m.issuer}>
           <AddressTag address={issuer} href={addressHref(issuer)} label={addressLabel?.(issuer)} />
         </Stop>
       </li>
@@ -51,14 +51,14 @@ export function RouteLine({
               <span
                 aria-hidden
                 className={cx(
-                  "route-glow w-[3px] shrink-0 rounded-full @3xl:order-2 @3xl:h-[3px] @3xl:w-full",
-                  dual ? "bg-linear-to-b from-mldsa to-slhdsa @3xl:bg-linear-to-r" : "bg-mldsa",
+                  "w-[3px] shrink-0 rounded-full @3xl:order-2 @3xl:h-[3px] @3xl:w-full",
+                  dual ? "bg-slhdsa" : "bg-mldsa",
                 )}
               />
               <div className="min-w-0 py-2.5 @3xl:contents">
-                <p className="text-sm whitespace-nowrap @3xl:order-1 @3xl:px-3" title={`这一步之后仓单的版本是 ${s.version}`}>
+                <p className="text-sm whitespace-nowrap @3xl:order-1 @3xl:px-3" title={m.versionAfter(s.version)}>
                   <AppLink href={txHref(s.txid)} className="link font-medium">
-                    {stepVerb[s.type]}
+                    {m.verb[s.type]}
                   </AppLink>
                   <span className="ml-2 text-fg-3">{timeAgo(s.time_ms, now)}</span>
                 </p>
@@ -66,19 +66,19 @@ export function RouteLine({
                   {s.sig_algs.map((a) => (
                     <SigAlgChip key={a} alg={a} showBytes={false} />
                   ))}
-                  <span className="num text-sm text-fg-3">共 {formatBytes(s.size)}</span>
+                  <span className="num text-sm text-fg-3">{m.total(s.size)}</span>
                 </div>
               </div>
             </div>
             {s.type === "REDEEM" ? (
-              <Stop role="终点">
+              <Stop role={m.end}>
                 <span className="inline-flex items-center gap-2 text-fg-2">
                   <CircleCheckBig aria-hidden size={18} />
-                  已核销
+                  {m.redeemed}
                 </span>
               </Stop>
             ) : (
-              <Stop role={current ? "当前持有人" : "持有人"} current={current}>
+              <Stop role={current ? m.currentHolder : m.holder} current={current}>
                 <AddressTag address={s.to as string} href={addressHref(s.to as string)} label={addressLabel?.(s.to as string)} />
               </Stop>
             )}

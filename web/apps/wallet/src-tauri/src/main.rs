@@ -7,6 +7,7 @@
 //! 3. 替界面弹出选文件的对话框、用系统浏览器打开区块浏览器。
 //!
 //! 界面（WebView）拿不到别的能力：没有文件系统、没有网络、不能起别的进程。
+//! 窗口没有系统标题栏，所以另外准许界面拖动和放大窗口，见 capabilities/default.json。
 //! 口令只是从界面经过这里转给后台，这里不保存、不打印。
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
@@ -24,7 +25,7 @@ use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
 use tokio::sync::oneshot;
 
-/// 后台对一次请求的回答：成功是结果，失败是 `{code, message}`。
+/// 后台对一次请求的回答：成功是结果，失败是 `{code, message, message_en}`。
 type Reply = Result<Value, Value>;
 
 /// 发给界面的事件名。载荷是 `{event, data}`，event 是后台通知的方法名。
@@ -41,21 +42,50 @@ struct Backend {
     /// 还没等到回答的请求。
     pending: Mutex<HashMap<u64, oneshot::Sender<Reply>>>,
     /// 后台没能启动时的原因，原样告诉界面。
-    failure: Mutex<Option<String>>,
+    failure: Mutex<Option<Fault>>,
 }
 
-fn fail(message: impl Into<String>) -> Value {
-    json!({ "code": "internal", "message": message.into() })
+/// 外壳自己遇到的错误，中英文各一份，由界面按当前语言挑着显示。
+#[derive(Clone)]
+struct Fault {
+    zh: String,
+    en: String,
+}
+
+fn fault(zh: impl Into<String>, en: impl Into<String>) -> Fault {
+    Fault {
+        zh: zh.into(),
+        en: en.into(),
+    }
+}
+
+impl From<Fault> for Value {
+    fn from(f: Fault) -> Value {
+        json!({ "code": "internal", "message": f.zh, "message_en": f.en })
+    }
+}
+
+fn backend_gone() -> Fault {
+    fault("钱包后台已经退出", "The wallet backend has stopped")
 }
 
 impl Backend {
     /// 启动后台，并开一个线程读它的输出。
-    fn start(&self, app: &AppHandle) -> Result<(), String> {
-        let exe = tauri::utils::platform::current_exe()
-            .map_err(|e| format!("找不到钱包应用自己的位置：{e}"))?;
+    fn start(&self, app: &AppHandle) -> Result<(), Fault> {
+        let exe = tauri::utils::platform::current_exe().map_err(|e| {
+            fault(
+                format!("找不到钱包应用自己的位置：{e}"),
+                format!("Couldn't locate the wallet app: {e}"),
+            )
+        })?;
         let path = exe
             .parent()
-            .ok_or("找不到钱包应用所在的目录")?
+            .ok_or_else(|| {
+                fault(
+                    "找不到钱包应用所在的目录",
+                    "Couldn't locate the wallet app's folder",
+                )
+            })?
             .join(SIDECAR);
         let mut child = Command::new(&path)
             // 参数是写死的：界面不能让外壳用别的参数启动后台。
@@ -64,8 +94,18 @@ impl Backend {
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()
-            .map_err(|e| format!("启动不了钱包后台 {}：{e}", path.display()))?;
-        let stdout = child.stdout.take().ok_or("拿不到钱包后台的输出")?;
+            .map_err(|e| {
+                fault(
+                    format!("启动不了钱包后台 {}：{e}", path.display()),
+                    format!("Couldn't start the wallet backend {}: {e}", path.display()),
+                )
+            })?;
+        let stdout = child.stdout.take().ok_or_else(|| {
+            fault(
+                "拿不到钱包后台的输出",
+                "Couldn't read from the wallet backend",
+            )
+        })?;
         *self.stdin.lock().unwrap() = child.stdin.take();
         *self.child.lock().unwrap() = Some(child);
 
@@ -73,18 +113,28 @@ impl Backend {
         thread::Builder::new()
             .name("wallet-backend-reader".into())
             .spawn(move || read_loop(app, stdout))
-            .map_err(|e| format!("开不了读取线程：{e}"))?;
+            .map_err(|e| {
+                fault(
+                    format!("开不了读取线程：{e}"),
+                    format!("Couldn't start the reader thread: {e}"),
+                )
+            })?;
         Ok(())
     }
 
-    fn write_line(&self, line: &str) -> Result<(), String> {
+    fn write_line(&self, line: &str) -> Result<(), Fault> {
         let mut guard = self.stdin.lock().unwrap();
-        let stdin = guard.as_mut().ok_or("钱包后台已经退出")?;
+        let stdin = guard.as_mut().ok_or_else(backend_gone)?;
         stdin
             .write_all(line.as_bytes())
             .and_then(|_| stdin.write_all(b"\n"))
             .and_then(|_| stdin.flush())
-            .map_err(|e| format!("写不进钱包后台：{e}"))
+            .map_err(|e| {
+                fault(
+                    format!("写不进钱包后台：{e}"),
+                    format!("Couldn't write to the wallet backend: {e}"),
+                )
+            })
     }
 
     /// 让后台退出：先关掉它的标准输入（它会上锁、收尾、自己退出），
@@ -144,19 +194,19 @@ async fn wallet_call(
     params: Option<Value>,
 ) -> Result<Value, Value> {
     if let Some(reason) = backend.failure.lock().unwrap().clone() {
-        return Err(fail(reason));
+        return Err(reason.into());
     }
     let (tx, rx) = oneshot::channel();
     if backend.pending.lock().unwrap().insert(id, tx).is_some() {
-        return Err(fail("请求编号重复"));
+        return Err(fault("请求编号重复", "Duplicate request number").into());
     }
     // serde_json 会转义换行，所以一条请求一定只占一行。
     let line = json!({ "id": id, "method": method, "params": params }).to_string();
     if let Err(e) = backend.write_line(&line) {
         backend.pending.lock().unwrap().remove(&id);
-        return Err(fail(e));
+        return Err(e.into());
     }
-    rx.await.unwrap_or_else(|_| Err(fail("钱包后台已经退出")))
+    rx.await.unwrap_or_else(|_| Err(backend_gone().into()))
 }
 
 /// 让用户选一个保存位置。取消时返回 null。

@@ -1,6 +1,8 @@
-import { formatBytes, sigAlg, TIER_LABEL, TX_TYPE_LABEL, type Tier, type TxType } from "@eondeed/sdk";
+import { formatBytes, sigAlg, sigAlgRole, tierLabel, txTypeLabel, type Tier, type TxType } from "@eondeed/sdk";
 import { ArrowLeftRight, CircleCheckBig, KeyRound, Send, Stamp, type LucideIcon } from "lucide-react";
 import { cx } from "./core";
+import { useLang, useMessages } from "./i18n";
+import { uiText } from "./text";
 
 const algColor: Record<string, string> = {
   "ML-DSA-44": "text-mldsa",
@@ -13,33 +15,35 @@ const algFill: Record<string, string> = {
 };
 
 /**
- * 签名等级徽章。一个环是一份签名：单签只有 ML-DSA-44 的青色环，
- * 双签再扣上一个 SLH-DSA 的靛蓝环。
+ * 签名等级徽章。一个方框是一份签名：单签只有 ML-DSA-44 的墨蓝灰方框，
+ * 双签再盖上一枚朱红的印，那是 SLH-DSA 签名。
  */
 export function TierBadge({ tier, className }: { tier: Tier; className?: string }) {
+  useLang();
   const dual = tier === "dual";
   return (
     <span
       className={cx(
         "inline-flex items-center gap-1.5 rounded-chip border px-1.5 py-0.5 text-xs font-medium whitespace-nowrap",
-        dual ? "border-slhdsa/35 bg-slhdsa/10" : "border-mldsa/30 bg-mldsa/8",
+        dual ? "border-slhdsa/40 bg-slhdsa/10 text-brand-text" : "border-mldsa/35 bg-mldsa/8 text-mldsa",
         className,
       )}
     >
-      <svg aria-hidden width={dual ? 21 : 13} height={13} viewBox={dual ? "0 0 21 13" : "0 0 13 13"} fill="none" strokeWidth={1.8}>
-        <circle cx={6.5} cy={6.5} r={4.6} className="stroke-mldsa" />
-        {dual && <circle cx={14.5} cy={6.5} r={4.6} className="stroke-slhdsa" />}
+      <svg aria-hidden width={dual ? 17 : 11} height={11} viewBox={dual ? "0 0 17 11" : "0 0 11 11"} fill="none">
+        <rect x={1} y={1} width={9} height={9} rx={2} strokeWidth={1.6} className="stroke-mldsa" />
+        {dual && <rect x={6.5} y={0.5} width={10} height={10} rx={2.4} className="fill-slhdsa" />}
       </svg>
-      <span className={dual ? "tier-gradient-text" : "text-mldsa"}>{TIER_LABEL[tier]}</span>
+      {tierLabel(tier)}
     </span>
   );
 }
 
 /** 一种签名算法：色点、名称、签名长度。 */
 export function SigAlgChip({ alg, showBytes = true }: { alg: string; showBytes?: boolean }) {
+  useLang();
   const info = sigAlg(alg);
   return (
-    <span className="inline-flex items-baseline gap-1.5 text-sm whitespace-nowrap" title={info.role || undefined}>
+    <span className="inline-flex items-baseline gap-1.5 text-sm whitespace-nowrap" title={sigAlgRole(alg) || undefined}>
       <span aria-hidden className={cx("size-2 translate-y-[-1px] rounded-full bg-current", algColor[alg] ?? "text-fg-3")} />
       <span>{info.short}</span>
       {showBytes && info.sigBytes > 0 && <span className="num text-fg-3">{formatBytes(info.sigBytes)}</span>}
@@ -72,14 +76,15 @@ export function SizeBar({
   max?: number;
   className?: string;
 }) {
+  const m = useMessages(uiText);
   const sigs = sigAlgs.map((a) => ({ alg: a, bytes: sigAlg(a).sigBytes }));
   const body = Math.max(0, size - sigs.reduce((n, s) => n + s.bytes, 0));
   const width = max ? Math.max(4, Math.min(100, (size / max) * 100)) : 100;
-  const parts = [`正文 ${formatBytes(body)}`, ...sigs.map((s) => `${sigAlg(s.alg).short} 签名 ${formatBytes(s.bytes)}`)];
+  const parts = [`${m.body} ${formatBytes(body)}`, ...sigs.map((s) => `${m.sigOf(sigAlg(s.alg).short)} ${formatBytes(s.bytes)}`)];
   return (
     <span
       role="img"
-      aria-label={`共 ${formatBytes(size)}：${parts.join("，")}`}
+      aria-label={m.sizeTotal(size, parts)}
       title={parts.join("\n")}
       className={cx("block h-1.5 overflow-hidden rounded-full bg-line", className)}
     >
@@ -95,10 +100,11 @@ export function SizeBar({
 
 /** 字节构成图的图例。 */
 export function SizeLegend({ className }: { className?: string }) {
+  const m = useMessages(uiText);
   const items = [
-    { fill: "bg-body-bytes", label: "交易正文" },
-    { fill: "bg-mldsa", label: "ML-DSA-44 签名" },
-    { fill: "bg-slhdsa", label: "SLH-DSA 签名" },
+    { fill: "bg-body-bytes", label: m.body },
+    { fill: "bg-mldsa", label: m.sigOf("ML-DSA-44") },
+    { fill: "bg-slhdsa", label: m.sigOf("SLH-DSA") },
   ];
   return (
     <ul className={cx("flex flex-wrap gap-x-4 gap-y-1 text-xs text-fg-2", className)}>
@@ -121,11 +127,12 @@ const typeIcon: Record<TxType, LucideIcon> = {
 };
 
 export function TxTypeTag({ type }: { type: TxType }) {
+  useLang();
   const Icon = typeIcon[type] ?? ArrowLeftRight;
   return (
     <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
       <Icon aria-hidden size={14} className="text-fg-3" />
-      {TX_TYPE_LABEL[type] ?? type}
+      {txTypeLabel(type)}
     </span>
   );
 }

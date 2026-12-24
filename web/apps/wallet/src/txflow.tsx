@@ -1,9 +1,10 @@
 // 所有交易共用的流程：填表 → 摘要 → 签名 → 结果。
 // “签名”这一步逐个列出要带的签名：SLH-DSA 比较慢，过程看得见。
-import { formatBytes, formatInt, retentionLabel, sigAlg, TX_TYPE_LABEL, type TxType } from "@eondeed/sdk";
+import { formatBytes, formatInt, retentionLabel, sigAlg, sigAlgRole, txTypeLabel } from "@eondeed/sdk";
 import { cx, HashText, SizeBar, TierBadge } from "@eondeed/ui";
 import { Check, CircleCheckBig, CircleX, ExternalLink, LoaderCircle } from "lucide-react";
 import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { useM } from "./i18n";
 import { errorText, Modal, Money, Notice, Who } from "./kit";
 import { useExplorer } from "./overlay";
 import { useWallet } from "./store";
@@ -36,6 +37,7 @@ export function TxWizard({
   /** 交易被节点接受之后显示的补充说明。 */
   doneNote?: (sent: Sent) => ReactNode;
 }) {
+  const m = useM();
   const { t, on, toast } = useWallet();
   const [formAt, setFormAt] = useState(0);
   const [phase, setPhase] = useState<Phase>(formSteps.length ? "form" : "summary");
@@ -48,7 +50,7 @@ export function TxWizard({
   const [confirmed, setConfirmed] = useState<Confirmation | null>(null);
   const requestId = useRef<number | null>(null);
 
-  const steps = [...formSteps.map((s) => s.label), "摘要", "签名", "结果"];
+  const steps = [...formSteps.map((s) => s.label), m.flow.summary, m.flow.sign, m.flow.result];
   const at = phase === "form" ? formAt : formSteps.length + (phase === "summary" ? 0 : phase === "signing" ? 1 : 2);
 
   async function review() {
@@ -108,7 +110,7 @@ export function TxWizard({
   }
 
   function close() {
-    if (sent && !confirmed) toast("info", "交易已提交，确认后会在活动里更新。");
+    if (sent && !confirmed) toast("info", m.flow.submittedToast);
     onClose();
   }
 
@@ -141,7 +143,7 @@ export function TxWizard({
       <>
         {formAt > 0 && (
           <button type="button" className="btn" onClick={() => (setError(null), setFormAt(formAt - 1))}>
-            上一步
+            {m.common.back}
           </button>
         )}
         <button
@@ -150,7 +152,7 @@ export function TxWizard({
           disabled={!cur.ready || busy}
           onClick={next}
         >
-          {busy ? "正在检查" : "继续"}
+          {busy ? m.flow.checking : m.common.next}
         </button>
       </>
     );
@@ -160,34 +162,32 @@ export function TxWizard({
         <Summary p={preview} />
         {summaryNote}
         {preview.omits_required_sig && (
-          <Notice tone="warn">
-            实验功能已打开：这张仓单要求双签，但这笔交易只带 ML-DSA-44 签名。节点应当拒绝它，这正是要演示的。
-          </Notice>
+          <Notice tone="warn">{m.flow.omits}</Notice>
         )}
         {!preview.enough && (
           <Notice tone="bad">
-            余额不够：这笔交易一共要 <Money value={preview.total} />，账户里只有 <Money value={preview.balance} />。
+            {m.flow.notEnough(<Money value={preview.total} />, <Money value={preview.balance} />)}
           </Notice>
         )}
       </div>
     ) : error ? (
       <Notice tone="bad">{errorText(error)}</Notice>
     ) : (
-      <p className="py-10 text-center text-fg-2">正在向节点核对</p>
+      <p className="py-10 text-center text-fg-2">{m.flow.fetching}</p>
     );
     footer = (
       <>
         {formSteps.length > 0 ? (
           <button type="button" className="btn" onClick={() => setPhase("form")}>
-            上一步
+            {m.common.back}
           </button>
         ) : (
           <button type="button" className="btn" onClick={onClose}>
-            取消
+            {m.common.cancel}
           </button>
         )}
         <button type="button" className="btn btn-primary" disabled={!preview || !preview.enough} onClick={() => void sign()}>
-          签名并提交
+          {m.flow.signAndSubmit}
         </button>
       </>
     );
@@ -203,28 +203,26 @@ export function TxWizard({
             <LoaderCircle aria-hidden size={28} className="mt-0.5 shrink-0 animate-spin text-fg-2" />
           )}
           <div>
-            <p className="text-lg font-medium">{confirmed ? "已确认" : "已提交，等待打包"}</p>
+            <p className="text-lg font-medium">{confirmed ? m.flow.confirmed : m.flow.waiting}</p>
             <p className="mt-0.5 text-sm text-fg-2">
-              {confirmed
-                ? `交易在高度 ${formatInt(confirmed.height ?? 0)} 确认。`
-                : "节点已经收下这笔交易，通常下一个区块就会确认。可以关掉这个窗口，不影响确认。"}
+              {confirmed ? m.flow.confirmedAt(confirmed.height ?? 0) : m.flow.canClose}
             </p>
           </div>
         </div>
         <dl className="grid gap-2.5 rounded-control border border-line bg-sunken p-4 text-sm">
-          <Row label="交易 ID">
+          <Row label={m.flow.txid}>
             <HashText value={sent.txid} head={14} tail={10} />
           </Row>
           {sent.asset_id && (
-            <Row label="资产 ID">
+            <Row label={m.flow.assetId}>
               <HashText value={sent.asset_id} head={14} tail={10} />
             </Row>
           )}
-          <Row label="长度">
+          <Row label={m.flow.size}>
             <span className="num">{formatBytes(sent.size)}</span>
-            <span className="ml-2 text-fg-3">本机签名用了 {formatInt(sent.sign_ms)} 毫秒</span>
+            <span className="ml-2 text-fg-3">{m.flow.signTook(sent.sign_ms)}</span>
           </Row>
-          <Row label="手续费">
+          <Row label={m.common.fee}>
             <Money value={sent.fee} />
           </Row>
         </dl>
@@ -235,10 +233,10 @@ export function TxWizard({
       <>
         <button type="button" className="btn" onClick={() => explorer(`/tx/${sent.txid}`)}>
           <ExternalLink size={15} />
-          在浏览器中查看
+          {m.common.viewInExplorer}
         </button>
         <button type="button" className="btn btn-primary" data-autofocus onClick={close}>
-          完成
+          {m.common.done}
         </button>
       </>
     );
@@ -250,14 +248,10 @@ export function TxWizard({
           <CircleX aria-hidden size={28} className="mt-0.5 shrink-0 text-bad" />
           <div>
             <p className="text-lg font-medium">
-              {rejected ? "节点拒绝了这笔交易" : error?.code === "uncertain" ? "不确定节点是否收到" : "没有发出去"}
+              {rejected ? m.flow.rejected : error?.code === "uncertain" ? m.flow.uncertain : m.flow.notSent}
             </p>
             <p className="mt-0.5 text-sm text-fg-2">
-              {rejected
-                ? "交易没有上链，账户和仓单都没有变化。"
-                : error?.code === "uncertain"
-                  ? "提交途中连接断了。过一会儿到“活动”里看它有没有确认，先不要重发。"
-                  : "交易没有提交。"}
+              {rejected ? m.flow.rejectedText : error?.code === "uncertain" ? m.flow.uncertainText : m.flow.notSentText}
             </p>
           </div>
         </div>
@@ -270,11 +264,11 @@ export function TxWizard({
       <>
         {error?.code !== "uncertain" && (
           <button type="button" className="btn" onClick={() => (setError(null), setPhase(preview ? "summary" : "form"))}>
-            返回修改
+            {m.flow.revise}
           </button>
         )}
         <button type="button" className="btn btn-primary" data-autofocus onClick={onClose}>
-          关闭
+          {m.common.close}
         </button>
       </>
     );
@@ -289,36 +283,37 @@ export function TxWizard({
 
 function Row({ label, children }: { label: string; children: ReactNode }) {
   return (
-    <div className="grid grid-cols-[5.5rem_1fr] items-baseline gap-3">
+    <div className="grid grid-cols-[7rem_1fr] items-baseline gap-3">
       <dt className="text-fg-2">{label}</dt>
       <dd className="min-w-0">{children}</dd>
     </div>
   );
 }
 
-/** 签名之前给用户看的摘要：发给谁、多少、要带哪些签名、多长、多少手续费。 */
+/** 签名之前给用户看的摘要。这一页不精简，字段一项都不能少：发给谁、多少、要带哪些签名、多长、多少手续费。 */
 export function Summary({ p }: { p: Preview }) {
+  const m = useM();
   const algs = p.sigs.map((s) => s.alg);
   return (
     <dl className="grid gap-3 text-[0.95rem]">
-      <Row label="操作">
-        <span className="font-medium">{TX_TYPE_LABEL[p.type as TxType] ?? p.type}</span>
+      <Row label={m.flow.op}>
+        <span className="font-medium">{txTypeLabel(p.type)}</span>
       </Row>
-      <Row label="账户">
+      <Row label={m.flow.account}>
         <Who address={p.sender} />
       </Row>
       {p.to && (
-        <Row label={p.kind === "pay" ? "收款方" : p.kind === "issue" ? "持有人" : "受让人"}>
+        <Row label={p.kind === "pay" ? m.flow.payee : p.kind === "issue" ? m.flow.holder : m.flow.transferee}>
           <Who address={p.to} />
         </Row>
       )}
       {p.amount && (
-        <Row label="金额">
+        <Row label={m.flow.amount}>
           <Money value={p.amount} className="text-lg font-medium" />
         </Row>
       )}
       {p.asset_id && (
-        <Row label="仓单">
+        <Row label={m.flow.asset}>
           <span className="inline-flex flex-wrap items-center gap-x-3 gap-y-1">
             <HashText value={p.asset_id} head={10} tail={8} />
             {p.tier && <TierBadge tier={p.tier} />}
@@ -326,20 +321,18 @@ export function Summary({ p }: { p: Preview }) {
         </Row>
       )}
       {p.retention_days !== undefined && p.retention_days > 0 && (
-        <Row label="存证期限">
-          <span className="num">{formatInt(p.retention_days)} 天</span>
-          <span className="ml-2 text-fg-3">约 {retentionLabel(p.retention_days)}</span>
+        <Row label={m.flow.retention}>
+          <span className="num">{m.flow.days(p.retention_days)}</span>
+          <span className="ml-2 text-fg-3">{m.flow.about(retentionLabel(p.retention_days))}</span>
         </Row>
       )}
       {p.asset_version !== undefined && (
-        <Row label="资产版本">
-          <span className="num">
-            {p.asset_version} 变为 {p.asset_version + 1}
-          </span>
+        <Row label={m.flow.version}>
+          <span className="num">{m.flow.versionChange(p.asset_version, p.asset_version + 1)}</span>
         </Row>
       )}
       <div className="my-1 border-t border-line" />
-      <Row label="签名">
+      <Row label={m.flow.sigs}>
         <ul className="grid gap-1">
           {p.sigs.map((s) => (
             <li key={s.alg} className="flex items-baseline gap-2">
@@ -350,15 +343,15 @@ export function Summary({ p }: { p: Preview }) {
           ))}
         </ul>
       </Row>
-      <Row label="交易长度">
+      <Row label={m.flow.txSize}>
         <div className="max-w-xs">
           <span className="num">{formatBytes(p.size)}</span>
           <SizeBar size={p.size} sigAlgs={algs} max={13_200} className="mt-1.5" />
         </div>
       </Row>
-      <Row label="手续费">
+      <Row label={m.common.fee}>
         <Money value={p.fee} />
-        <span className="ml-2 text-sm text-fg-3">固定部分加交易的字节数</span>
+        <span className="ml-2 text-sm text-fg-3">{m.flow.feeNote}</span>
       </Row>
     </dl>
   );
@@ -371,6 +364,7 @@ type RowState = "todo" | "doing" | "done";
  * ML-DSA-44 只要几毫秒，时间几乎都花在 SLH-DSA 上。
  */
 export function SignProgress({ sigs, stage, signMs }: { sigs: string[]; stage: ProgressEvent["stage"] | null; signMs: number | null }) {
+  const m = useM();
   const signing: RowState = stage === "signing" ? "doing" : stage ? "done" : "todo";
   const submitting: RowState = stage === "submitting" ? "doing" : "todo";
   const rows: { key: string; label: ReactNode; note?: string; state: RowState }[] = [
@@ -379,20 +373,17 @@ export function SignProgress({ sigs, stage, signMs }: { sigs: string[]; stage: P
       label: (
         <span className="inline-flex items-center gap-2">
           <span aria-hidden className={cx("size-2 rounded-full", alg === "ML-DSA-44" ? "bg-mldsa" : "bg-slhdsa")} />
-          用 {sigAlg(alg).short} 签名
+          {m.flow.signWith(sigAlg(alg).short)}
         </span>
       ),
-      note: sigAlg(alg).role || undefined,
+      note: sigAlgRole(alg) || undefined,
       state: signing,
     })),
-    { key: "submit", label: "提交给节点", state: submitting },
+    { key: "submit", label: m.flow.submitToNode, state: submitting },
   ];
   return (
     <div className="py-2">
-      <p className="text-fg-2">
-        私钥只在本机使用。{sigs.length > 1 ? "SLH-DSA 的签名比较慢，要等一两秒。" : ""}
-      </p>
-      <ol className="mt-4 grid gap-2">
+      <ol className="grid gap-2">
         {rows.map((r) => (
           <li key={r.key} className="flex items-center gap-3 rounded-control border border-line bg-sunken px-4 py-3">
             <span className="grid size-6 shrink-0 place-items-center">
@@ -410,7 +401,7 @@ export function SignProgress({ sigs, stage, signMs }: { sigs: string[]; stage: P
         ))}
       </ol>
       <p className="mt-3 h-5 text-sm text-fg-3" aria-live="polite">
-        {signMs !== null ? `签名完成，用了 ${formatInt(signMs)} 毫秒。` : ""}
+        {signMs !== null ? m.flow.signed(signMs) : sigs.length > 1 ? m.flow.slowSig : ""}
       </p>
     </div>
   );

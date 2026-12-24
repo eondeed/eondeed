@@ -1,10 +1,9 @@
 // 进主界面之前的两道门：第一次用时新建账户，之后每次用口令解锁。
-import { formatBytes } from "@eondeed/sdk";
-import { CopyButton, cx, Identicon } from "@eondeed/ui";
-import { Check, LockKeyhole } from "lucide-react";
-import { useState, type FormEvent, type ReactNode } from "react";
-import { Mark } from "../brand";
-import { AddressBlock, errorText, FormField, Notice } from "../kit";
+import { cx, CopyButton, Identicon, LangSwitch, Logo, Mark } from "@eondeed/ui";
+import { ArrowLeft, ArrowRight, Check, LoaderCircle } from "lucide-react";
+import { useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useM } from "../i18n";
+import { AddressBlock, DragStrip, errorText, FieldError, FormField, Notice } from "../kit";
 import { MOCK_PASSWORD } from "../mock";
 import { useWallet } from "../store";
 import type { KeyEntry } from "../types";
@@ -13,20 +12,24 @@ import type { KeyEntry } from "../types";
 export function CreateAccount({
   onDone,
   onCancel,
+  onCreated,
   inModal = false,
 }: {
   onDone: (name: string) => void;
   onCancel?: () => void;
+  /** 账户建好、进入备份那一步时通知外面。 */
+  onCreated?: () => void;
   /** 放在弹窗里时，标题由弹窗显示，这里不再重复。 */
   inModal?: boolean;
 }) {
+  const m = useM();
   const { t, info, accounts, refreshAccounts, setActive } = useWallet();
   const [name, setName] = useState("");
   const [pw, setPw] = useState("");
   const [pw2, setPw2] = useState("");
   const [ack, setAck] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
+  const [error, setError] = useState<unknown>(null);
   const [created, setCreated] = useState<KeyEntry | null>(null);
   const [backup, setBackup] = useState("");
 
@@ -38,16 +41,17 @@ export function CreateAccount({
   async function create(e: FormEvent) {
     e.preventDefault();
     setBusy(true);
-    setError("");
+    setError(null);
     try {
       const k = await t.call("keys.create", { name, password: pw });
       setPw("");
       setPw2("");
       setCreated(k);
+      onCreated?.();
       await refreshAccounts();
       setActive(k.name);
     } catch (err) {
-      setError(errorText(err));
+      setError(err);
     } finally {
       setBusy(false);
     }
@@ -55,46 +59,49 @@ export function CreateAccount({
 
   async function exportKey() {
     if (!created) return;
-    setError("");
-    const dest = await t.pickSavePath(`${created.name}.key.json`);
-    if (!dest) return;
+    setError(null);
     try {
-      setBackup((await t.call("keys.export", { name: created.name, dest })).file);
+      const dest = await t.pickSavePath(`${created.name}.key.json`);
+      if (dest) setBackup((await t.call("keys.export", { name: created.name, dest })).file);
     } catch (err) {
-      setError(errorText(err));
+      setError(err);
     }
   }
 
   if (created) {
     return (
-      <div className="grid gap-4">
+      <div className="grid gap-5">
+        {!inModal && <h2 className="text-2xl font-semibold tracking-tight">{m.gate.backupTitle}</h2>}
         <div>
-          <h2 className="text-xl font-semibold tracking-tight">备份密钥文件</h2>
-          <p className="mt-1 text-fg-2">账户 {created.name} 已经建好，地址是：</p>
-          <div className="mt-2 flex items-start gap-2">
+          <p className="mb-1.5 text-sm text-fg-2">{created.name}</p>
+          <div className="flex items-start gap-2">
             <AddressBlock address={created.address} />
-            <CopyButton value={created.address} label="复制地址" />
+            <CopyButton value={created.address} label={m.common.copyAddress} />
           </div>
         </div>
-        <Notice tone="warn">
-          私钥存在这台电脑的密钥文件里，用你的口令加密。文件和口令缺一个，账户里的余额和仓单就再也动不了，没有找回的办法。请把密钥文件另存一份到别的地方。
-        </Notice>
-        {backup ? (
+        <Notice tone="warn">{m.gate.backupWarn}</Notice>
+        {backup && (
           <Notice tone="ok">
             <span className="inline-flex items-center gap-1.5">
               <Check size={15} className="text-ok" />
-              已经另存到
+              {m.gate.backupSaved}
             </span>
             <span className="selectable mt-0.5 block font-mono text-[0.8rem] break-all">{backup}</span>
           </Notice>
-        ) : null}
-        {error && <Notice tone="bad">{error}</Notice>}
-        <div className="flex justify-end gap-2.5">
-          <button type="button" className="btn" onClick={() => void exportKey()}>
-            {backup ? "再存一份" : "另存密钥文件"}
-          </button>
-          <button type="button" className={cx("btn", backup && "btn-primary")} onClick={() => onDone(created.name)}>
-            {backup ? "进入钱包" : "以后再备份"}
+        )}
+        {error !== null && <Notice tone="bad">{errorText(error)}</Notice>}
+        <div className="grid gap-2.5">
+          {backup ? (
+            <button type="button" className="btn btn-primary btn-lg" onClick={() => onDone(created.name)}>
+              {inModal ? m.common.done : m.gate.enter}
+            </button>
+          ) : (
+            <button type="button" className="btn btn-primary btn-lg" onClick={() => void exportKey()}>
+              {m.gate.backupSave}
+            </button>
+          )}
+          <button type="button" className="btn btn-lg border-transparent text-fg-2" onClick={() => (backup ? void exportKey() : onDone(created.name))}>
+            {backup ? m.gate.backupAgain : m.gate.backupLater}
           </button>
         </div>
       </div>
@@ -103,198 +110,248 @@ export function CreateAccount({
 
   return (
     <form onSubmit={(e) => void create(e)} className="grid gap-4">
-      <div>
-        {!inModal && <h2 className="text-xl font-semibold tracking-tight">新建账户</h2>}
-        <p className={inModal ? "text-fg-2" : "mt-1 text-fg-2"}>钱包会在本机生成三把后量子密钥，用你的口令加密保存。</p>
-      </div>
-      <FormField
-        label="账户名"
-        hint="只在这台电脑上用来区分账户，不会上链。"
-        error={name && !nameOk ? "只能用字母、数字、下划线和连字符，最长 32 个字符" : taken ? "已经有一个同名的账户" : undefined}
-      >
-        <input value={name} onChange={(e) => setName(e.target.value.trim())} aria-invalid={!!name && (!nameOk || taken)} spellCheck={false} autoComplete="off" placeholder="例如 warehouse-a" className="input" />
+      {!inModal && <h2 className="mb-1 text-2xl font-semibold tracking-tight">{m.gate.createTitle}</h2>}
+      <FormField label={m.gate.name} error={name && !nameOk ? m.gate.nameInvalid : taken ? m.gate.nameTaken : undefined}>
+        <input
+          value={name}
+          onChange={(e) => setName(e.target.value.trim())}
+          aria-invalid={!!name && (!nameOk || taken)}
+          autoFocus
+          spellCheck={false}
+          autoComplete="off"
+          placeholder={m.gate.namePlaceholder}
+          className="input"
+        />
       </FormField>
-      <FormField label="口令" error={pw && !pwOk ? `至少 ${info.min_password_len} 个字符` : undefined} hint={`至少 ${info.min_password_len} 个字符。每次打开钱包都要输入。`}>
+      <FormField label={m.gate.password} error={pw && !pwOk ? m.gate.passwordMin(info.min_password_len) : undefined}>
         <input type="password" value={pw} onChange={(e) => setPw(e.target.value)} aria-invalid={!!pw && !pwOk} autoComplete="new-password" className="input" />
       </FormField>
-      <FormField label="再输一次口令" error={pw2 && !same ? "两次输入的口令不一样" : undefined}>
+      <FormField label={m.gate.passwordAgain} error={pw2 && !same ? m.gate.passwordMismatch : undefined}>
         <input type="password" value={pw2} onChange={(e) => setPw2(e.target.value)} aria-invalid={!!pw2 && !same} autoComplete="new-password" className="input" />
       </FormField>
-      <label className="flex items-start gap-2.5 text-sm">
-        <input type="checkbox" checked={ack} onChange={(e) => setAck(e.target.checked)} className="mt-1 size-4 accent-[var(--text)]" />
-        <span>我知道口令没有找回功能：忘了口令，这个账户就再也打不开。</span>
+      <label className="flex items-start gap-2.5 py-1 text-sm">
+        <input type="checkbox" checked={ack} onChange={(e) => setAck(e.target.checked)} className="mt-0.5 size-4 shrink-0 accent-[var(--text)]" />
+        <span>{m.gate.ack}</span>
       </label>
-      {error && <Notice tone="bad">{error}</Notice>}
-      <div className="flex justify-end gap-2.5">
-        {onCancel && (
+      {error !== null && <Notice tone="bad">{errorText(error)}</Notice>}
+      <div className={inModal ? "flex justify-end gap-2.5" : "grid gap-2.5"}>
+        {inModal && onCancel && (
           <button type="button" className="btn" onClick={onCancel}>
-            取消
+            {m.common.cancel}
           </button>
         )}
-        <button type="submit" className="btn btn-primary" disabled={!nameOk || taken || !pwOk || !same || !pw2 || !ack || busy}>
-          {busy ? "正在生成密钥" : "创建账户"}
+        <button type="submit" className={cx("btn btn-primary", !inModal && "btn-lg")} disabled={!nameOk || taken || !pwOk || !same || !pw2 || !ack || busy}>
+          {busy ? m.gate.creating : m.gate.create}
         </button>
       </div>
     </form>
   );
 }
 
-/** 用口令解锁一个账户。 */
-export function UnlockForm({ name, onDone, onCancel }: { name: string; onDone: () => void; onCancel?: () => void }) {
+/** 用口令解锁一个账户：口令框和方形箭头按钮并排，回车也行。 */
+export function UnlockForm({ name, onDone }: { name: string; onDone?: () => void }) {
+  const m = useM();
   const { t, refreshAccounts, setActive } = useWallet();
   const [pw, setPw] = useState("");
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
+  const [error, setError] = useState<unknown>(null);
+
+  const input = useRef<HTMLInputElement>(null);
 
   async function unlock(e: FormEvent) {
     e.preventDefault();
+    if (!pw || busy) return;
     setBusy(true);
-    setError("");
+    setError(null);
     try {
       await t.call("session.unlock", { name, password: pw });
       setPw("");
       await refreshAccounts();
       setActive(name);
-      onDone();
+      onDone?.();
     } catch (err) {
-      setError(errorText(err));
+      setError(err);
       setBusy(false);
+      // 选中输错的口令，直接重输就能盖掉。
+      input.current?.select();
     }
   }
 
   return (
-    <form onSubmit={(e) => void unlock(e)} className="grid gap-4">
-      <FormField label={`账户 ${name} 的口令`} error={error || undefined} hint={import.meta.env.VITE_MOCK === "1" ? `演示账户的口令是 ${MOCK_PASSWORD}` : undefined}>
+    <form onSubmit={(e) => void unlock(e)} className="w-full">
+      <div className="flex gap-2.5">
         <input
-          key={name}
+          ref={input}
           type="password"
           value={pw}
-          onChange={(e) => setPw(e.target.value)}
-          aria-invalid={!!error}
+          onChange={(e) => {
+            setPw(e.target.value);
+            setError(null);
+          }}
+          aria-label={m.gate.password}
+          aria-invalid={error !== null}
+          placeholder={m.gate.password}
           autoComplete="current-password"
           autoFocus
-          className="input"
+          className="input h-[46px] flex-1"
         />
-      </FormField>
-      <div className="flex justify-end gap-2.5">
-        {onCancel && (
-          <button type="button" className="btn" onClick={onCancel}>
-            取消
-          </button>
-        )}
-        <button type="submit" className="btn btn-primary" disabled={!pw || busy}>
-          {busy ? "正在解锁" : "解锁"}
+        <button
+          type="submit"
+          aria-label={busy ? m.gate.unlocking : m.gate.unlock}
+          title={m.gate.unlock}
+          disabled={!pw || busy}
+          className="btn btn-primary size-[46px] shrink-0 p-0"
+        >
+          {busy ? <LoaderCircle size={19} className="animate-spin" /> : <ArrowRight size={19} />}
         </button>
       </div>
+      {error !== null ? (
+        <FieldError>{errorText(error)}</FieldError>
+      ) : (
+        import.meta.env.VITE_MOCK === "1" && <span className="mt-1.5 block text-sm text-fg-3">{m.gate.mockPassword(MOCK_PASSWORD)}</span>
+      )}
     </form>
   );
 }
 
-function Stage({ children, aside }: { children: ReactNode; aside?: ReactNode }) {
-  const { t } = useWallet();
+/** 右上角的语言切换。放在朱红底上时换一套颜色，保证看得清。 */
+function LangCorner({ onBrand = false }: { onBrand?: boolean }) {
+  const { changeLang } = useWallet();
   return (
-    <div className="grid h-full grid-rows-[auto_1fr] overflow-y-auto">
-      {t.kind === "mock" ? (
-        <p className="border-b border-line bg-warn/10 px-6 py-1.5 text-center text-sm">演示数据：这里没有连接钱包后台，账户、余额和交易都是编的。</p>
-      ) : (
-        <span />
-      )}
-      <div className="mx-auto grid w-full max-w-5xl content-center items-center gap-x-12 gap-y-8 px-8 py-10 lg:grid-cols-[1fr_27rem]">
-        <div className="max-w-md">
-          <div className="flex items-center gap-3">
-            <Mark size={42} />
-            <span className="text-2xl font-semibold tracking-tight">EonDeed 钱包</span>
-          </div>
-          {aside}
-        </div>
-        <div className="rounded-panel border border-line bg-surface p-7 shadow-panel">{children}</div>
-      </div>
+    <div className="absolute top-5 right-5 z-10">
+      <LangSwitch onChange={changeLang} onBrand={onBrand} />
     </div>
   );
 }
 
-const KEYS = [
-  { name: "ML-DSA-44", use: "每笔交易都用它签名", bytes: 2420, dot: "bg-mldsa" },
-  { name: "SLH-DSA-128s", use: "长期仓单再加签一次", bytes: 7856, dot: "bg-slhdsa" },
-  { name: "ML-KEM-768", use: "别人用它把仓单资料加密给你", bytes: 0, dot: "bg-fg-3" },
-];
-
-/** 第一次打开：没有账户，先建一个。 */
-export function Onboarding({ onDone }: { onDone: () => void }) {
+/** 左边一栏、右边一块。欢迎页和新建账户共用。 */
+function Split({ left, children }: { left: ReactNode; children: ReactNode }) {
   return (
-    <Stage
-      aside={
-        <>
-          <p className="mt-6 text-lg leading-relaxed text-fg-2">管理仓单和 RWC 的桌面钱包。私钥只留在这台电脑上，每笔交易先看清摘要再签名。</p>
-          <ul className="mt-8 grid gap-3.5">
-            {KEYS.map((k) => (
-              <li key={k.name} className="flex items-baseline gap-3">
-                <span aria-hidden className={cx("size-2 shrink-0 translate-y-[-1px] rounded-full", k.dot)} />
-                <span className="w-32 shrink-0 font-medium">{k.name}</span>
-                <span className="text-fg-2">
-                  {k.use}
-                  {k.bytes > 0 && <span className="num text-fg-3">，签名 {formatBytes(k.bytes)}</span>}
-                </span>
-              </li>
-            ))}
-          </ul>
-        </>
-      }
-    >
-      <CreateAccount onDone={onDone} />
-    </Stage>
+    <div className="relative flex h-full">
+      <DragStrip />
+      <div className="flex w-[386px] shrink-0 flex-col bg-surface p-10 pt-20">{left}</div>
+      <div className="relative min-w-0 flex-1">{children}</div>
+    </div>
   );
 }
 
-/** 锁屏：选一个账户，输入口令。 */
+/** 新建账户的整页版本：左边是两步的进度，右边是表单。 */
+function CreateStage({ onDone, onBack }: { onDone: () => void; onBack: () => void }) {
+  const m = useM();
+  const [step, setStep] = useState(0);
+  return (
+    <Split
+      left={
+        <>
+          <Logo height={42} className="-ml-1 self-start" />
+          <ol className="mt-12 grid">
+            {m.gate.steps.map((s, i) => (
+              <li key={s} aria-current={i === step ? "step" : undefined} className="relative flex items-center gap-3.5 pb-8 last:pb-0">
+                {i < m.gate.steps.length - 1 && <span aria-hidden className={cx("absolute top-7 bottom-0 left-3.5 w-px", i < step ? "bg-fg-2" : "bg-line-strong")} />}
+                <span
+                  className={cx(
+                    "num grid size-7 shrink-0 place-items-center rounded-full text-sm",
+                    i < step ? "bg-ok/20 text-ok" : i === step ? "bg-fg text-ink" : "border border-line-strong text-fg-3",
+                  )}
+                >
+                  {i < step ? <Check size={15} /> : i + 1}
+                </span>
+                <span className={i === step ? "font-medium" : "text-fg-2"}>{s}</span>
+              </li>
+            ))}
+          </ol>
+          {step === 0 && (
+            <button type="button" className="mt-auto flex w-fit items-center gap-2 text-fg-2 hover:text-fg" onClick={onBack}>
+              <ArrowLeft size={16} />
+              {m.gate.back}
+            </button>
+          )}
+        </>
+      }
+    >
+      <LangCorner />
+      <div className="grid h-full overflow-y-auto px-8 py-16">
+        <div className="m-auto w-full max-w-[400px]">
+          <CreateAccount onDone={onDone} onCreated={() => setStep(1)} />
+        </div>
+      </div>
+    </Split>
+  );
+}
+
+/** 第一次打开：没有账户，先建一个。 */
+export function Onboarding({ onDone }: { onDone: () => void }) {
+  const m = useM();
+  const [started, setStarted] = useState(false);
+  if (started) return <CreateStage onDone={onDone} onBack={() => setStarted(false)} />;
+  return (
+    <Split
+      left={
+        <>
+          <Logo height={42} className="-ml-1 self-start" />
+          <h1 className="mt-12 text-[2rem] leading-tight font-semibold tracking-tight text-balance">{m.gate.welcomeTitle}</h1>
+          <p className="mt-4 text-fg-2">{m.gate.welcomeText}</p>
+          <button type="button" autoFocus className="btn btn-primary btn-lg mt-auto w-full" onClick={() => setStarted(true)}>
+            {m.gate.start}
+          </button>
+        </>
+      }
+    >
+      <LangCorner onBrand />
+      {/* 底色固定用标准朱红，两种主题一样；上面是 kit 的反白版图形。 */}
+      <div className="grid h-full place-items-center bg-[#e4412a]">
+        <Mark tone="white" size={340} />
+      </div>
+    </Split>
+  );
+}
+
+/** 锁屏：整窗居中一列。选账户，输入口令。 */
 export function Unlock() {
+  const m = useM();
   const { accounts } = useWallet();
   const remembered = localStorage.getItem("eondeed.wallet.active");
   const [name, setName] = useState(accounts.find((a) => a.name === remembered)?.name ?? accounts[0]?.name ?? "");
   const [creating, setCreating] = useState(false);
+  if (creating) return <CreateStage onDone={() => setCreating(false)} onBack={() => setCreating(false)} />;
+  const current = accounts.find((a) => a.name === name);
   return (
-    <Stage
-      aside={
-        <p className="mt-6 flex items-start gap-2.5 text-lg leading-relaxed text-fg-2">
-          <LockKeyhole size={20} className="mt-1 shrink-0" />
-          钱包已上锁。输入口令之后才能查看账户和签名。
-        </p>
-      }
-    >
-      {creating ? (
-        <CreateAccount onDone={() => setCreating(false)} onCancel={() => setCreating(false)} />
-      ) : (
-        <div className="grid gap-5">
-          <h2 className="text-xl font-semibold tracking-tight">解锁钱包</h2>
-          {accounts.length > 1 && (
-            <div role="radiogroup" aria-label="账户" className="grid max-h-52 gap-1.5 overflow-y-auto">
+    <div className="relative grid h-full overflow-y-auto">
+      <DragStrip />
+      <LangCorner />
+      <main className="z-[1] m-auto flex w-[336px] flex-col items-center py-16">
+        <Mark size={76} />
+        <h1 className="mt-6 text-2xl font-semibold tracking-tight">{m.gate.welcomeBack}</h1>
+        {accounts.length > 1 ? (
+          <div className="relative mt-6 w-full">
+            {current && (
+              <span className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2">
+                <Identicon value={current.address} size={24} />
+              </span>
+            )}
+            <select aria-label={m.gate.account} value={name} onChange={(e) => setName(e.target.value)} className="input select h-[46px] pl-12 font-medium">
               {accounts.map((a) => (
-                <button
-                  key={a.name}
-                  type="button"
-                  role="radio"
-                  aria-checked={a.name === name}
-                  onClick={() => setName(a.name)}
-                  className={cx(
-                    "flex items-center gap-3 rounded-control border px-3 py-2.5 text-left",
-                    a.name === name ? "border-fg-2 bg-raised" : "border-line hover:border-line-strong",
-                  )}
-                >
-                  <Identicon value={a.address} size={26} />
-                  <span className="min-w-0 flex-1 truncate font-medium">{a.name}</span>
-                  <span className="font-mono text-[0.8rem] text-fg-3">
-                    {a.address.slice(0, 6)}…{a.address.slice(-4)}
-                  </span>
-                </button>
+                <option key={a.name} value={a.name}>
+                  {a.name}
+                </option>
               ))}
-            </div>
-          )}
-          <UnlockForm name={name} onDone={() => undefined} />
-          <button type="button" className="link w-fit text-sm text-fg-2" onClick={() => setCreating(true)}>
-            新建一个账户
-          </button>
+            </select>
+          </div>
+        ) : (
+          current && (
+            <p className="mt-3 flex items-center gap-2 text-fg-2">
+              <Identicon value={current.address} size={20} />
+              {current.name}
+            </p>
+          )
+        )}
+        <div className={cx("w-full", accounts.length > 1 ? "mt-2.5" : "mt-6")}>
+          <UnlockForm key={name} name={name} />
         </div>
-      )}
-    </Stage>
+        <button type="button" className="mt-8 text-sm text-fg-2 hover:text-fg" onClick={() => setCreating(true)}>
+          {m.gate.newAccount}
+        </button>
+      </main>
+    </div>
   );
 }

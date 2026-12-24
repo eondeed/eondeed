@@ -1,3 +1,5 @@
+import { getLang, messages } from "./i18n";
+import { API_ERROR_EN, sdkText } from "./text";
 import type {
   AccountDetail,
   AssetDetail,
@@ -64,6 +66,15 @@ export class ApiError extends Error {
   }
 }
 
+/** 把接口错误说成当前语言。切换语言后重新调用就会跟着变，所以不存成文字。 */
+export function apiErrorText(e: unknown): string {
+  if (!(e instanceof ApiError)) return e instanceof Error ? e.message : String(e);
+  const m = messages(sdkText).api;
+  if (e.code === "offline") return m.offline;
+  if (getLang() === "zh") return e.message || (e.notFound ? m.notFound : m.http(e.status));
+  return API_ERROR_EN[e.message] ?? API_ERROR_EN[e.code] ?? m.http(e.status);
+}
+
 function query(params: object): string {
   const q = new URLSearchParams();
   for (const [k, v] of Object.entries(params)) {
@@ -82,17 +93,17 @@ export function createHttpApi(base = ""): Api {
     try {
       resp = await fetch(root + path + query(params), { headers: { Accept: "application/json" } });
     } catch {
-      throw new ApiError(0, "offline", "连不上浏览器后端");
+      throw new ApiError(0, "offline", "");
     }
     if (!resp.ok) {
       let code = "http_error";
-      let message = `请求失败（HTTP ${resp.status}）`;
+      let message = "";
       try {
         const body = (await resp.json()) as { error?: { code?: string; message?: string } };
         if (body.error?.code) code = body.error.code;
         if (body.error?.message) message = body.error.message;
       } catch {
-        // 响应不是 JSON 时保留上面的默认说明。
+        // 响应不是 JSON 时只报状态码。
       }
       throw new ApiError(resp.status, code, message);
     }

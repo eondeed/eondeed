@@ -1,9 +1,10 @@
 // 各种交易的表单：登记、发送、签发、转让、核销。后半段的摘要、签名、结果是共用的。
-import { formatBytes, formatInt, isHash, retentionLabel, sigAlg } from "@eondeed/sdk";
+import { isHash, retentionLabel, sigAlg } from "@eondeed/sdk";
 import { cx, TierBadge } from "@eondeed/ui";
 import { useQuery } from "@tanstack/react-query";
-import { Plus, Trash2 } from "lucide-react";
+import { Check, Plus, Trash2 } from "lucide-react";
 import { useState } from "react";
+import { currentMessages, useM } from "../i18n";
 import { FormField, Money, Notice, RecipientInput } from "../kit";
 import { useActive, useWallet } from "../store";
 import { TxWizard } from "../txflow";
@@ -13,22 +14,22 @@ const ML = "ML-DSA-44";
 const SLH = "SLH-DSA-SHA2-128s";
 
 export function RegisterFlow({ onClose }: { onClose: () => void }) {
+  const m = useM();
   const me = useActive();
   return (
     <TxWizard
-      title="登记公钥"
+      title={m.register.title}
       request={() => ({ kind: "register", from: me.name })}
       onClose={onClose}
       summaryNote={
-        <Notice>
-          登记把这个账户的三把公钥写到链上，之后才能发交易、接收仓单的资料授权。登记交易带两种签名，证明两把签名私钥都在你手里。只需要做一次。
-        </Notice>
+        <Notice>{m.register.note}</Notice>
       }
     />
   );
 }
 
 export function SendFlow({ onClose, to: initialTo = "" }: { onClose: () => void; to?: string }) {
+  const m = useM();
   const me = useActive();
   const { t } = useWallet();
   const [to, setTo] = useState(initialTo);
@@ -37,27 +38,23 @@ export function SendFlow({ onClose, to: initialTo = "" }: { onClose: () => void;
   const amountOk = /^\d+(\.\d{1,6})?$/.test(amount) && Number(amount) > 0;
   return (
     <TxWizard
-      title="发送"
+      title={m.send.title}
       onClose={onClose}
       request={() => ({ kind: "pay", from: me.name, to, amount: `${amount}rwc` })}
       formSteps={[
         {
-          label: "收款方",
+          label: m.send.payee,
           ready: isHash(to) && to !== me.address,
-          body: <RecipientInput label="发给谁" value={to} onChange={setTo} exclude={me.address} />,
+          body: <RecipientInput label={m.send.to} value={to} onChange={setTo} exclude={me.address} />,
         },
         {
-          label: "金额",
+          label: m.send.amount,
           ready: amountOk,
           body: (
             <FormField
-              label="金额"
-              error={amount && !amountOk ? "写一个大于 0 的数，小数最多 6 位" : undefined}
-              hint={
-                <>
-                  可用余额 <Money value={acct.data?.balance} />。手续费另算，下一步会列出来。
-                </>
-              }
+              label={m.send.amount}
+              error={amount && !amountOk ? m.send.amountInvalid : undefined}
+              hint={m.send.available(<Money value={acct.data?.balance} />)}
             >
               <div className="relative">
                 <input
@@ -85,21 +82,20 @@ interface DocRow {
   value: string;
 }
 
-const DOC_TEMPLATE: DocRow[] = [
-  { key: "品名", value: "" },
-  { key: "数量", value: "" },
-  { key: "单位", value: "吨" },
-  { key: "仓库", value: "" },
-  { key: "垛位", value: "" },
-];
+/** 默认的几个项目，按打开表单时的语言写。第三项是单位，先填上常用的。 */
+function docTemplate(): DocRow[] {
+  const { template, unit } = currentMessages().issue;
+  return template.map((key, i) => ({ key, value: i === 2 ? unit : "" }));
+}
 
 export function IssueFlow({ onClose }: { onClose: () => void }) {
+  const m = useM();
   const me = useActive();
   const { t, info } = useWallet();
   const chain = useQuery({ queryKey: ["chain"], queryFn: () => t.call("chain.status") });
   const [holder, setHolder] = useState("");
   const [days, setDays] = useState("365");
-  const [rows, setRows] = useState<DocRow[]>(DOC_TEMPLATE);
+  const [rows, setRows] = useState<DocRow[]>(docTemplate);
 
   const d = /^\d+$/.test(days) ? Number(days) : 0;
   const daysOk = d >= 1 && d <= info.max_retention_days;
@@ -115,35 +111,34 @@ export function IssueFlow({ onClose }: { onClose: () => void }) {
 
   return (
     <TxWizard
-      title="签发仓单"
+      title={m.issue.title}
       onClose={onClose}
       request={() => ({ kind: "issue", from: me.name, to: holder, days: d, doc })}
       doneNote={(sent) => (
         <Notice tone="warn">
-          资料没有上链，只在这台电脑的资料包里：
+          {m.issue.backup}
           <span className="selectable mt-1 block font-mono text-[0.8rem] break-all">{sent.package}</span>
-          资料包丢了，就再也证明不了仓单的内容。请把它备份到别处。
         </Notice>
       )}
       formSteps={[
         {
-          label: "持有人",
+          label: m.issue.holder,
           ready: isHash(holder),
           body: (
             <div className="grid gap-3">
-              <RecipientInput label="仓单签给谁" value={holder} onChange={setHolder} />
+              <RecipientInput label={m.issue.to} value={holder} onChange={setHolder} />
               <button type="button" className="link w-fit text-sm" onClick={() => setHolder(me.address)}>
-                签给当前账户自己
+                {m.issue.toSelf}
               </button>
             </div>
           ),
         },
         {
-          label: "存证期限",
+          label: m.issue.retention,
           ready: daysOk,
           body: (
             <div className="grid gap-4">
-              <FormField label="这张仓单的记录要保存多少天" error={days && !daysOk ? `填 1 到 ${formatInt(info.max_retention_days)} 之间的整数` : undefined}>
+              <FormField label={m.issue.days} error={days && !daysOk ? m.issue.daysInvalid(info.max_retention_days) : undefined}>
                 <div className="flex flex-wrap items-center gap-2">
                   <input
                     value={days}
@@ -152,7 +147,7 @@ export function IssueFlow({ onClose }: { onClose: () => void }) {
                     aria-invalid={!!days && !daysOk}
                     className="input num w-32 text-lg"
                   />
-                  <span className="text-fg-2">天{daysOk && `，约 ${retentionLabel(d)}`}</span>
+                  <span className="text-fg-2">{m.issue.daysUnit}{daysOk && m.issue.aboutLabel(retentionLabel(d))}</span>
                 </div>
               </FormField>
               <div className="flex flex-wrap gap-1.5">
@@ -172,8 +167,8 @@ export function IssueFlow({ onClose }: { onClose: () => void }) {
               <div className="grid grid-cols-2 gap-2.5" aria-live="polite">
                 {(
                   [
-                    { tier: "single", on: daysOk && !dual, when: threshold > 1 ? `不满 ${formatInt(threshold)} 天` : "所有期限", bytes: single, algs: "ML-DSA-44" },
-                    { tier: "dual", on: daysOk && dual, when: threshold > 0 ? `满 ${formatInt(threshold)} 天` : "这条链不要求", bytes: both, algs: "ML-DSA-44 加 SLH-DSA" },
+                    { tier: "single", on: daysOk && !dual, when: threshold > 1 ? m.issue.below(threshold) : m.issue.always, bytes: single, algs: "ML-DSA-44" },
+                    { tier: "dual", on: daysOk && dual, when: threshold > 0 ? m.issue.atLeast(threshold) : m.issue.never, bytes: both, algs: m.issue.dualAlgs },
                   ] as const
                 ).map((o) => (
                   <div
@@ -185,37 +180,33 @@ export function IssueFlow({ onClose }: { onClose: () => void }) {
                   >
                     <div className="flex items-center justify-between gap-2">
                       <TierBadge tier={o.tier} />
-                      {o.on && <span className="text-xs text-fg-2">这张仓单</span>}
+                      {o.on && <Check aria-hidden size={16} className="text-fg-2" />}
                     </div>
                     <p className="mt-2 text-sm text-fg-2">{o.when}</p>
                     <p className="mt-0.5 text-sm">{o.algs}</p>
-                    <p className="num mt-0.5 text-sm text-fg-3">每笔交易的签名 {formatBytes(o.bytes)}</p>
+                    <p className="num mt-0.5 text-sm text-fg-3">{m.issue.sigSize(o.bytes)}</p>
                   </div>
                 ))}
               </div>
-              <p className="text-sm text-fg-3">
-                签名等级在签发时定下，之后每次转让和核销都按它来。双签的交易更长，手续费按字节算，所以也更贵。
-              </p>
+              <p className="text-sm text-fg-3">{m.issue.tierFixed}</p>
             </div>
           ),
         },
         {
-          label: "资料",
+          label: m.issue.doc,
           ready: filled.length > 0 && !dupKey,
           body: (
             <div className="grid gap-3">
-              <p className="text-sm text-fg-2">
-                资料不上链。链上只写它的哈希承诺；资料加密成资料包留在本机，只有发行人和持有人能解开。
-              </p>
+              <p className="text-sm text-fg-2">{m.issue.docNote}</p>
               <ul className="grid gap-2">
                 {rows.map((r, i) => (
                   <li key={i} className="grid grid-cols-[9rem_1fr_auto] gap-2">
-                    <input value={r.key} onChange={(e) => setRow(i, { key: e.target.value })} placeholder="项目" aria-label={`第 ${i + 1} 项的名称`} className="input" />
-                    <input value={r.value} onChange={(e) => setRow(i, { value: e.target.value })} placeholder="内容" aria-label={`第 ${i + 1} 项的内容`} className="input" />
+                    <input value={r.key} onChange={(e) => setRow(i, { key: e.target.value })} placeholder={m.issue.key} aria-label={m.issue.keyOf(i + 1)} className="input" />
+                    <input value={r.value} onChange={(e) => setRow(i, { value: e.target.value })} placeholder={m.issue.value} aria-label={m.issue.valueOf(i + 1)} className="input" />
                     <button
                       type="button"
                       onClick={() => setRows(rows.filter((_, j) => j !== i))}
-                      aria-label={`删掉第 ${i + 1} 项`}
+                      aria-label={m.issue.removeRow(i + 1)}
                       className="grid size-10 place-items-center rounded-control text-fg-3 hover:bg-line hover:text-fg"
                     >
                       <Trash2 size={15} />
@@ -225,9 +216,9 @@ export function IssueFlow({ onClose }: { onClose: () => void }) {
               </ul>
               <button type="button" className="btn btn-sm w-fit" onClick={() => setRows([...rows, { key: "", value: "" }])}>
                 <Plus size={14} />
-                加一项
+                {m.issue.addRow}
               </button>
-              {dupKey && <Notice tone="bad">“{dupKey}”出现了两次，项目名称不能重复。</Notice>}
+              {dupKey && <Notice tone="bad">{m.issue.dupKey(dupKey)}</Notice>}
             </div>
           ),
         },
@@ -237,23 +228,22 @@ export function IssueFlow({ onClose }: { onClose: () => void }) {
 }
 
 export function TransferFlow({ asset, onClose }: { asset: WalletAsset; onClose: () => void }) {
+  const m = useM();
   const me = useActive();
   const { settings } = useWallet();
   const [to, setTo] = useState("");
   return (
     <TxWizard
-      title="转让仓单"
+      title={m.transfer.title}
       onClose={onClose}
       request={() => ({ kind: "transfer", from: me.name, asset_id: asset.id, to, omit_slhdsa: settings.omit_slhdsa })}
-      summaryNote={<Notice>仓单不可拆分，转让的是整张。转让之后只有受让人能再转让或核销。</Notice>}
-      doneNote={() => (
-        <Notice>受让人要查看仓单资料，还需要你把资料包追加授权给他，并把资料包文件发过去。在仓单详情里可以操作。</Notice>
-      )}
+      summaryNote={<Notice>{m.transfer.note}</Notice>}
+      doneNote={() => <Notice>{m.transfer.after}</Notice>}
       formSteps={[
         {
-          label: "受让人",
+          label: m.transfer.transferee,
           ready: isHash(to) && to !== me.address,
-          body: <RecipientInput label="转让给谁" value={to} onChange={setTo} exclude={me.address} />,
+          body: <RecipientInput label={m.transfer.to} value={to} onChange={setTo} exclude={me.address} />,
         },
       ]}
     />
@@ -261,14 +251,15 @@ export function TransferFlow({ asset, onClose }: { asset: WalletAsset; onClose: 
 }
 
 export function RedeemFlow({ asset, onClose }: { asset: WalletAsset; onClose: () => void }) {
+  const m = useM();
   const me = useActive();
   const { settings } = useWallet();
   return (
     <TxWizard
-      title="核销仓单"
+      title={m.redeem.title}
       onClose={onClose}
       request={() => ({ kind: "redeem", from: me.name, asset_id: asset.id, omit_slhdsa: settings.omit_slhdsa })}
-      summaryNote={<Notice tone="warn">核销表示货已提走。核销之后这张仓单不能再转让，也不能撤销。链上的记录会一直保留。</Notice>}
+      summaryNote={<Notice tone="warn">{m.redeem.note}</Notice>}
     />
   );
 }

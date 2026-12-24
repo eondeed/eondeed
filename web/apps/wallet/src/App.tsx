@@ -1,7 +1,8 @@
-import { LinkProvider, type LinkProps } from "@eondeed/ui";
+import { LinkProvider, Mark, type LinkProps } from "@eondeed/ui";
 import { useState } from "react";
 import { Route, Routes } from "react-router";
-import { Mark } from "./brand";
+import { useM } from "./i18n";
+import { DragStrip } from "./kit";
 import { OverlayProvider, useExplorer } from "./overlay";
 import { AccountsPage } from "./pages/Accounts";
 import { AssetsPage } from "./pages/Assets";
@@ -35,9 +36,10 @@ function ExplorerLink({ href, children, ...rest }: LinkProps) {
 export function Fatal({ title, detail }: { title: string; detail: string }) {
   return (
     <div role="alert" className="grid h-full place-items-center p-8">
+      <DragStrip />
       <div className="max-w-md text-center">
         <div className="mx-auto w-fit">
-          <Mark size={42} />
+          <Mark size={64} />
         </div>
         <h1 className="mt-5 text-xl font-semibold tracking-tight">{title}</h1>
         <p className="selectable mt-2 text-fg-2">{detail}</p>
@@ -47,11 +49,12 @@ export function Fatal({ title, detail }: { title: string; detail: string }) {
 }
 
 export function App() {
+  const m = useM();
   const { accounts, active, dead } = useWallet();
   // 第一次用：建完账户还要走完备份那一步，才进主界面。
   const [firstRun, setFirstRun] = useState(accounts.length === 0);
 
-  if (dead) return <Fatal title="钱包后台已经退出" detail="私钥已经从内存里清掉。请关掉钱包重新打开。" />;
+  if (dead) return <Fatal title={m.fatal.backendExited} detail={m.fatal.backendExitedDetail} />;
   if (firstRun || accounts.length === 0) return <Onboarding onDone={() => setFirstRun(false)} />;
   if (!active) return <Unlock />;
   return (

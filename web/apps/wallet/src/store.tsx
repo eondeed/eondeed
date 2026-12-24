@@ -1,5 +1,8 @@
+import { setLang, systemLang, type Lang } from "@eondeed/sdk";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { errorText } from "./errors";
+import { currentMessages } from "./i18n";
 import type { Transport } from "./transport";
 import type { AppInfo, Events, HeadEvent, KeyEntry, Settings } from "./types";
 
@@ -15,6 +18,8 @@ interface Wallet {
   settings: Settings;
   /** 改设置里的几项，其余不动。 */
   saveSettings: (patch: Partial<Settings>) => Promise<void>;
+  /** 换界面语言：立刻生效，再存进设置。 */
+  changeLang: (lang: Lang) => void;
   /** 本机的全部账户。 */
   accounts: KeyEntry[];
   /** 当前账户：已解锁、正在使用的那一个。 */
@@ -98,9 +103,17 @@ export function WalletProvider({ t, info, children }: { t: Transport; info: AppI
       const saved = await t.call("settings.set", latest.current);
       setSettings(saved);
       // 换了节点地址，链上的数据都要重取。
-      void qc.invalidateQueries({ predicate: (q) => q.queryKey[0] !== "keys" });
+      if (patch.rpc_url !== undefined) void qc.invalidateQueries({ predicate: (q) => q.queryKey[0] !== "keys" });
     },
     [t, qc],
+  );
+
+  const changeLang = useCallback(
+    (lang: Lang) => {
+      setLang(lang);
+      saveSettings({ lang }).catch((e) => toast("bad", errorText(e)));
+    },
+    [saveSettings, toast],
   );
 
   useEffect(
@@ -120,7 +133,7 @@ export function WalletProvider({ t, info, children }: { t: Transport; info: AppI
             break;
           case "session.locked":
             void refreshAccounts();
-            toast("info", "闲置太久，账户已自动上锁。");
+            toast("info", currentMessages().nav.autoLocked);
             break;
           case "backend.exit":
             setDead(true);
@@ -149,6 +162,7 @@ export function WalletProvider({ t, info, children }: { t: Transport; info: AppI
   useEffect(() => {
     document.documentElement.dataset.theme = settings.theme;
   }, [settings.theme]);
+  useEffect(() => setLang(settings.lang || systemLang()), [settings.lang]);
 
   const on = useCallback<Wallet["on"]>((event, handler) => {
     const l = (e: string, data: unknown) => {
@@ -166,7 +180,7 @@ export function WalletProvider({ t, info, children }: { t: Transport; info: AppI
   }, []);
 
   const value: Wallet = {
-    t, info, settings, saveSettings, accounts, active, setActive, refreshAccounts, lockAll,
+    t, info, settings, saveSettings, changeLang, accounts, active, setActive, refreshAccounts, lockAll,
     head, hidden, toggleHidden, toast, toasts, on, dead,
   };
   if (!keys.data) return null;

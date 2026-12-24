@@ -1,5 +1,5 @@
 import { clsx, type ClassValue } from "clsx";
-import { Check, Copy, Moon, Sun } from "lucide-react";
+import { Check, CircleX, Copy, Moon, Sun } from "lucide-react";
 import {
   createContext,
   useCallback,
@@ -9,6 +9,8 @@ import {
   type ComponentType,
   type ReactNode,
 } from "react";
+import { useMessages } from "./i18n";
+import { uiText } from "./text";
 
 export function cx(...v: ClassValue[]): string {
   return clsx(v);
@@ -57,13 +59,15 @@ export function useTheme(): [Theme, (t: Theme) => void] {
 }
 
 export function ThemeToggle({ theme, onChange }: { theme: Theme; onChange: (t: Theme) => void }) {
+  const m = useMessages(uiText);
   const next = theme === "dark" ? "light" : "dark";
+  const label = next === "light" ? m.toLight : m.toDark;
   return (
     <button
       type="button"
       onClick={() => onChange(next)}
-      aria-label={next === "light" ? "切换到浅色主题" : "切换到深色主题"}
-      title={next === "light" ? "切换到浅色主题" : "切换到深色主题"}
+      aria-label={label}
+      title={label}
       className="grid size-9 place-items-center rounded-control border border-line text-fg-2 transition-colors hover:border-line-strong hover:text-fg"
     >
       {theme === "dark" ? <Sun size={16} /> : <Moon size={16} />}
@@ -94,10 +98,11 @@ export async function copyText(value: string): Promise<void> {
   box.select();
   const ok = document.execCommand("copy");
   box.remove();
-  if (!ok) throw new Error("复制失败");
+  if (!ok) throw new Error("copy failed");
 }
 
-export function CopyButton({ value, label = "复制" }: { value: string; label?: string }) {
+export function CopyButton({ value, label }: { value: string; label?: string }) {
+  const m = useMessages(uiText);
   const [done, setDone] = useState(false);
   const copy = useCallback(() => {
     void copyText(value).then(
@@ -112,8 +117,8 @@ export function CopyButton({ value, label = "复制" }: { value: string; label?:
     <button
       type="button"
       onClick={copy}
-      aria-label={done ? "已复制" : label}
-      title={done ? "已复制" : label}
+      aria-label={done ? m.copied : (label ?? m.copy)}
+      title={done ? m.copied : (label ?? m.copy)}
       className="inline-grid size-6 shrink-0 place-items-center rounded-chip text-fg-3 transition-colors hover:bg-line hover:text-fg"
     >
       {done ? <Check size={13} className="text-ok" /> : <Copy size={13} />}
@@ -136,13 +141,14 @@ export function EmptyState({ title, hint, action }: { title: string; hint?: Reac
 }
 
 export function ErrorState({ title, detail, onRetry }: { title: string; detail?: string; onRetry?: () => void }) {
+  const m = useMessages(uiText);
   return (
     <div role="alert" className="px-6 py-14 text-center">
       <p className="text-fg">{title}</p>
       {detail && <p className="mx-auto mt-1.5 max-w-md text-sm text-fg-2">{detail}</p>}
       {onRetry && (
         <button type="button" onClick={onRetry} className="mt-4 rounded-control border border-line-strong px-3.5 py-1.5 text-sm hover:bg-line">
-          重新加载
+          {m.reload}
         </button>
       )}
     </div>
@@ -185,7 +191,8 @@ export function Field({ label, children, hint }: { label: string; children: Reac
   return (
     <div className="grid gap-x-6 gap-y-1 px-5 py-3 sm:grid-cols-[9.5rem_1fr]">
       <dt className="text-sm text-fg-2" title={hint}>
-        {label}
+        {/* 有解释的标签画一条虚线，提示可以悬停。 */}
+        <span className={hint ? "cursor-help underline decoration-dotted decoration-[var(--text-3)] underline-offset-4" : undefined}>{label}</span>
       </dt>
       <dd className="min-w-0">{children}</dd>
     </div>
@@ -204,7 +211,8 @@ const toneClass: Record<Tone, string> = {
 export function StatusPill({ tone, children }: { tone: Tone; children: ReactNode }) {
   return (
     <span className="inline-flex items-center gap-1.5 text-sm whitespace-nowrap">
-      <span aria-hidden className={cx("size-1.5 rounded-full bg-current", toneClass[tone])} />
+      {/* 出错不能只靠颜色：玫红和品牌的朱红离得不远，所以换成图标。 */}
+      {tone === "bad" ? <CircleX aria-hidden size={14} className="text-bad" /> : <span aria-hidden className={cx("size-1.5 rounded-full bg-current", toneClass[tone])} />}
       <span className={tone === "off" ? "text-fg-2" : "text-fg"}>{children}</span>
     </span>
   );
@@ -243,6 +251,7 @@ export function Segmented<T extends string>({
 }
 
 export function LoadMore({ onClick, loading, hasMore }: { onClick: () => void; loading: boolean; hasMore: boolean }) {
+  const m = useMessages(uiText);
   if (!hasMore) return null;
   return (
     <div className="border-t border-line p-3 text-center">
@@ -252,7 +261,7 @@ export function LoadMore({ onClick, loading, hasMore }: { onClick: () => void; l
         disabled={loading}
         className="rounded-control border border-line px-4 py-1.5 text-sm text-fg-2 transition-colors hover:border-line-strong hover:text-fg disabled:opacity-50"
       >
-        {loading ? "正在加载" : "加载更早的"}
+        {loading ? m.loading : m.loadMore}
       </button>
     </div>
   );

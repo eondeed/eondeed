@@ -1,6 +1,6 @@
 // 演示用的假后台：在浏览器里模拟 `rwa serve --stdio`，让界面不靠 Tauri 和节点也能走通。
 // 数据是编的，签名只是等一会儿。界面上会一直标着“演示数据”。
-import type { NodeStatus, Params, Tier } from "@eondeed/sdk";
+import type { Lang, NodeStatus, Params, Tier } from "@eondeed/sdk";
 import type { EventHandler, SendOptions, Transport } from "./transport";
 import {
   WalletError,
@@ -62,8 +62,10 @@ interface Chain {
 
 /**
  * fresh 为真时本机一个账户也没有，用来演示第一次打开钱包的引导。
+ * lang 决定演示数据（联系人、仓单资料）用哪种语言写，打开之后不再变。
  */
-export function createMockTransport(opts: { fresh?: boolean } = {}): Transport {
+export function createMockTransport(opts: { fresh?: boolean; lang?: Lang } = {}): Transport {
+  const say = <T,>(zh: T, en: T): T => (opts.lang === "en" ? en : zh);
   const rand = rng(20270122);
   const hex = (n = 48) => Array.from({ length: n * 2 }, () => Math.floor(rand() * 16).toString(16)).join("");
   const handlers = new Set<EventHandler>();
@@ -94,6 +96,7 @@ export function createMockTransport(opts: { fresh?: boolean } = {}): Transport {
     explorer_url: "http://127.0.0.1:8088",
     auto_lock_minutes: 10,
     theme: "dark",
+    lang: opts.lang ?? "",
     omit_slhdsa: false,
   };
   // 两秒一块。演示数据里最早的记录在十小时前（一万八千块之前），起始高度要比它大。
@@ -117,9 +120,9 @@ export function createMockTransport(opts: { fresh?: boolean } = {}): Transport {
   const docs = new Map<string, unknown>();
   const activity: Activity[] = [];
   let contacts: Contact[] = [
-    { address: outsiders.bank, label: "浦东发展银行 质押部", verified: true, note: "合同附件里的地址", updated_ms: t0 - 86400_000 * 3 },
-    { address: outsiders.auditor, label: "立信审计", verified: true, updated_ms: t0 - 86400_000 * 2 },
-    { address: outsiders.buyer, label: "新客户 王经理", verified: false, note: "微信里发来的，还没核对", updated_ms: t0 - 3600_000 },
+    { address: outsiders.bank, label: say("浦东发展银行 质押部", "Harbour Bank Collateral"), verified: true, note: say("合同附件里的地址", "From the contract appendix"), updated_ms: t0 - 86400_000 * 3 },
+    { address: outsiders.auditor, label: say("立信审计", "Northgate Audit"), verified: true, updated_ms: t0 - 86400_000 * 2 },
+    { address: outsiders.buyer, label: say("新客户 王经理", "New client, Mr. Wang"), verified: false, note: say("微信里发来的，还没核对", "Received by chat, not checked yet"), updated_ms: t0 - 3600_000 },
   ];
 
   const sigsFor = (tier: Tier) => (tier === "dual" ? [ML, SLH] : [ML]);
@@ -159,11 +162,11 @@ export function createMockTransport(opts: { fresh?: boolean } = {}): Transport {
   }
 
   const [zc, li] = accounts as [Acct, Acct];
-  seedAsset(zc, li.address, 365, 300, { 品名: "电解铜", 牌号: "Cu-CATH-1", 数量: "25.000", 单位: "吨", 仓库: "上海洋山 3 号库", 垛位: "A-12-04" });
-  seedAsset(zc, li.address, 3650, 220, { 品名: "铝锭", 牌号: "Al99.70", 数量: "120.000", 单位: "吨", 仓库: "无锡 1 号库", 垛位: "C-03-11", 备注: "长期质押" });
-  seedAsset(zc, zc.address, 7300, 150, { 品名: "锌锭", 牌号: "Zn99.995", 数量: "60.000", 单位: "吨", 仓库: "天津港 2 号库", 垛位: "B-07-02" });
-  seedAsset(zc, outsiders.bank, 5475, 400, { 品名: "阴极镍", 数量: "12.000", 单位: "吨", 仓库: "上海洋山 3 号库" }, [], false);
-  seedAsset(zc, li.address, 180, 600, { 品名: "螺纹钢", 规格: "HRB400E Φ20", 数量: "300.000", 单位: "吨", 仓库: "杭州 5 号库" }, [outsiders.bank, li.address], true);
+  seedAsset(zc, li.address, 365, 300, say<Record<string, string>>({ 品名: "电解铜", 牌号: "Cu-CATH-1", 数量: "25.000", 单位: "吨", 仓库: "上海洋山 3 号库", 垛位: "A-12-04" }, { Goods: "Copper cathode", Grade: "Cu-CATH-1", Quantity: "25.000", Unit: "t", Warehouse: "Yangshan No. 3, Shanghai", Stack: "A-12-04" }));
+  seedAsset(zc, li.address, 3650, 220, say<Record<string, string>>({ 品名: "铝锭", 牌号: "Al99.70", 数量: "120.000", 单位: "吨", 仓库: "无锡 1 号库", 垛位: "C-03-11", 备注: "长期质押" }, { Goods: "Aluminium ingot", Grade: "Al99.70", Quantity: "120.000", Unit: "t", Warehouse: "No. 1, Wuxi", Stack: "C-03-11", Note: "Long-term pledge" }));
+  seedAsset(zc, zc.address, 7300, 150, say<Record<string, string>>({ 品名: "锌锭", 牌号: "Zn99.995", 数量: "60.000", 单位: "吨", 仓库: "天津港 2 号库", 垛位: "B-07-02" }, { Goods: "Zinc ingot", Grade: "Zn99.995", Quantity: "60.000", Unit: "t", Warehouse: "Tianjin Port No. 2", Stack: "B-07-02" }));
+  seedAsset(zc, outsiders.bank, 5475, 400, say<Record<string, string>>({ 品名: "阴极镍", 数量: "12.000", 单位: "吨", 仓库: "上海洋山 3 号库" }, { Goods: "Nickel cathode", Quantity: "12.000", Unit: "t", Warehouse: "Yangshan No. 3, Shanghai" }), [], false);
+  seedAsset(zc, li.address, 180, 600, say<Record<string, string>>({ 品名: "螺纹钢", 规格: "HRB400E Φ20", 数量: "300.000", 单位: "吨", 仓库: "杭州 5 号库" }, { Goods: "Steel rebar", Spec: "HRB400E Φ20", Quantity: "300.000", Unit: "t", Warehouse: "No. 5, Hangzhou" }), [outsiders.bank, li.address], true);
 
   const seedActivity = (a: Partial<Activity> & Pick<Activity, "kind" | "account" | "sender">, agoMin: number) => {
     const algs = a.sig_algs ?? [ML];
@@ -198,14 +201,14 @@ export function createMockTransport(opts: { fresh?: boolean } = {}): Transport {
 
   // -------------------------------------------------------------------------
 
-  const fail = (code: string, message: string): never => {
-    throw new WalletError(code, message);
+  const fail = (code: string, message: string, en: string): never => {
+    throw new WalletError(code, message, en);
   };
-  const find = (name: string): Acct => accounts.find((a) => a.name === name) ?? fail("not_found", `本机没有账户 "${name}"`);
+  const find = (name: string): Acct => accounts.find((a) => a.name === name) ?? fail("not_found", `本机没有账户 "${name}"`, `No account named "${name}" on this computer`);
   const resolve = (v: string): string => {
     if (/^[0-9a-f]{96}$/.test(v)) return v;
     const a = accounts.find((x) => x.name === v);
-    return a ? a.address : fail("invalid", `"${v}" 不是地址，本机也没有叫这个名字的账户`);
+    return a ? a.address : fail("invalid", `"${v}" 不是地址，本机也没有叫这个名字的账户`, `"${v}" is not an address or the name of an account on this computer`);
   };
   const entry = (a: Acct): KeyEntry => ({ name: a.name, address: a.address, unlocked: a.unlocked });
   const view = (addr: string): AccountView => {
@@ -216,7 +219,7 @@ export function createMockTransport(opts: { fresh?: boolean } = {}): Transport {
     const m = /^(\d+)(?:\.(\d{1,6}))?\s*rwc$/i.exec(s.trim());
     if (m) return BigInt(m[1]!) * 1_000_000n + BigInt((m[2] ?? "").padEnd(6, "0") || "0");
     if (/^\d+$/.test(s.trim())) return BigInt(s.trim());
-    return fail("invalid", "金额写法不对");
+    return fail("invalid", "金额写法不对", "That amount isn't valid");
   };
 
   const issueIds = new Map<string, string>();
@@ -229,7 +232,7 @@ export function createMockTransport(opts: { fresh?: boolean } = {}): Transport {
   function plan(req: TxRequest): Plan {
     const acc = find(req.from);
     const me = state(acc.address);
-    if (req.kind !== "register" && !me.registered) fail("invalid", `账户 ${acc.name} 还没有登记公钥，请先登记`);
+    if (req.kind !== "register" && !me.registered) fail("invalid", `账户 ${acc.name} 还没有登记公钥，请先登记`, `Account ${acc.name} hasn't registered its public keys. Register first.`);
     let algs = [ML];
     let to: string | undefined;
     let amount = 0n;
@@ -239,21 +242,21 @@ export function createMockTransport(opts: { fresh?: boolean } = {}): Transport {
     let omits = false;
     switch (req.kind) {
       case "register":
-        if (me.registered) fail("invalid", "这个账户已经登记过了");
+        if (me.registered) fail("invalid", "这个账户已经登记过了", "This account is already registered");
         algs = [ML, SLH];
         break;
       case "pay":
-        if (!req.to || !req.amount) fail("invalid", "收款方和金额都要填");
+        if (!req.to || !req.amount) fail("invalid", "收款方和金额都要填", "Enter a recipient and an amount");
         amount = parseAmount(req.amount!);
-        if (amount === 0n) fail("invalid", "转账金额必须大于 0");
+        if (amount === 0n) fail("invalid", "转账金额必须大于 0", "The amount must be greater than 0");
         to = resolve(req.to!);
         break;
       case "issue": {
-        if (!req.to) fail("invalid", "没有填持有人");
-        if (!req.days || req.days < 1 || req.days > 36500) fail("invalid", "存证天数必须在 1 到 36500 之间");
-        if (!req.doc || typeof req.doc !== "object") fail("invalid", "没有填仓单资料");
+        if (!req.to) fail("invalid", "没有填持有人", "No holder given");
+        if (!req.days || req.days < 1 || req.days > 36500) fail("invalid", "存证天数必须在 1 到 36500 之间", "Retention must be between 1 and 36500 days");
+        if (!req.doc || typeof req.doc !== "object") fail("invalid", "没有填仓单资料", "No receipt document given");
         to = resolve(req.to!);
-        if (to !== acc.address && !state(to).registered) fail("invalid", "持有人还没有登记公钥，无法把资料授权给他");
+        if (to !== acc.address && !state(to).registered) fail("invalid", "持有人还没有登记公钥，无法把资料授权给他", "The holder hasn't registered public keys, so the document can't be shared with them");
         tier = req.days! >= PARAMS.dual_sig_min_days ? "dual" : "single";
         algs = sigsFor(tier);
         // 真的资产 ID 由发行人和 nonce 算出来，所以预览和提交时是同一个。
@@ -263,9 +266,9 @@ export function createMockTransport(opts: { fresh?: boolean } = {}): Transport {
       }
       case "transfer":
       case "redeem": {
-        asset = assets.get(req.asset_id ?? "") ?? fail("not_found", "仓单不存在。如果它刚签发，请等交易确认后再试");
-        if (asset.status !== "active") fail("invalid", "仓单已核销，不能再转让或核销");
-        if (asset.holder !== acc.address) fail("invalid", `账户 ${acc.name} 不是这张仓单的当前持有人`);
+        asset = assets.get(req.asset_id ?? "") ?? fail("not_found", "仓单不存在。如果它刚签发，请等交易确认后再试", "Receipt not found. If it was just issued, wait for the transaction to be confirmed.");
+        if (asset.status !== "active") fail("invalid", "仓单已核销，不能再转让或核销", "This receipt has been redeemed and can't be transferred or redeemed again");
+        if (asset.holder !== acc.address) fail("invalid", `账户 ${acc.name} 不是这张仓单的当前持有人`, `Account ${acc.name} is not the current holder of this receipt`);
         assetId = asset.id;
         tier = asset.tier;
         algs = sigsFor(tier);
@@ -274,10 +277,10 @@ export function createMockTransport(opts: { fresh?: boolean } = {}): Transport {
           omits = true;
         }
         if (req.kind === "transfer") {
-          if (!req.to) fail("invalid", "没有填受让人");
+          if (!req.to) fail("invalid", "没有填受让人", "No transferee given");
           to = resolve(req.to!);
-          if (to === acc.address) fail("invalid", "不能把仓单转给自己");
-          if (!state(to).registered) fail("invalid", "受让人还没有登记公钥，不能接收仓单");
+          if (to === acc.address) fail("invalid", "不能把仓单转给自己", "You can't transfer a receipt to yourself");
+          if (!state(to).registered) fail("invalid", "受让人还没有登记公钥，不能接收仓单", "The transferee hasn't registered public keys and can't receive receipts");
         }
         break;
       }
@@ -336,9 +339,9 @@ export function createMockTransport(opts: { fresh?: boolean } = {}): Transport {
 
   async function send(req: TxRequest, id: number) {
     const acc = find(req.from);
-    if (!acc.unlocked) fail("locked", `账户 ${acc.name} 已上锁，请先输入口令解锁`);
+    if (!acc.unlocked) fail("locked", `账户 ${acc.name} 已上锁，请先输入口令解锁`, `Account ${acc.name} is locked. Unlock it with its password first.`);
     const { preview: p, apply } = plan(req);
-    if (!p.enough) fail("invalid", "余额不足");
+    if (!p.enough) fail("invalid", "余额不足", "Not enough balance");
     const algs = p.sigs.map((s) => s.alg);
     emit("tx.progress", { request_id: id, stage: "signing", sig_algs: algs });
     const signMs = algs.includes(SLH) ? 1150 : 240;
@@ -353,8 +356,9 @@ export function createMockTransport(opts: { fresh?: boolean } = {}): Transport {
     };
     if (p.omits_required_sig) {
       const message = "交易缺少仓单要求的签名：需要 ML-DSA-44 + SLH-DSA-SHA2-128s，只带了 ML-DSA-44";
-      activity.unshift({ ...act, status: "rejected", error: message });
-      fail("rejected", `节点拒绝了交易：${message}`);
+      const en = "The transaction is missing a required signature: ML-DSA-44 + SLH-DSA-SHA2-128s needed, only ML-DSA-44 given";
+      activity.unshift({ ...act, status: "rejected", error: message, error_en: en });
+      fail("rejected", `节点拒绝了交易：${message}`, `The node rejected the transaction. ${en}`);
     }
     activity.unshift(act);
     setTimeout(() => {
@@ -372,7 +376,7 @@ export function createMockTransport(opts: { fresh?: boolean } = {}): Transport {
   }
 
   const asset = (id: string): WalletAsset => {
-    const a = assets.get(id) ?? fail("not_found", "仓单不存在。如果它刚签发，请等交易确认后再试");
+    const a = assets.get(id) ?? fail("not_found", "仓单不存在。如果它刚签发，请等交易确认后再试", "Receipt not found. If it was just issued, wait for the transaction to be confirmed.");
     return { ...a, height };
   };
 
@@ -380,9 +384,9 @@ export function createMockTransport(opts: { fresh?: boolean } = {}): Transport {
     "app.info": () => ({ home: "~/.rwa", settings, min_password_len: 8, max_retention_days: 36500 }),
     "keys.list": () => accounts.map(entry),
     "keys.create": async ({ name, password }) => {
-      if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}$/.test(name)) fail("invalid", "账户名只能包含字母、数字、下划线和连字符，最长 32 个字符");
-      if (password.length < 8) fail("invalid", "口令至少 8 个字符");
-      if (accounts.some((a) => a.name === name)) fail("invalid", `已经有一个叫 "${name}" 的账户`);
+      if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}$/.test(name)) fail("invalid", "账户名只能包含字母、数字、下划线和连字符，最长 32 个字符", "Account names can only use letters, digits, underscores and hyphens, up to 32 characters");
+      if (password.length < 8) fail("invalid", "口令至少 8 个字符", "The password needs at least 8 characters");
+      if (accounts.some((a) => a.name === name)) fail("invalid", `已经有一个叫 "${name}" 的账户`, `An account named "${name}" already exists`);
       await wait(500);
       const a: Acct = { name, address: hex(), password, unlocked: true };
       accounts.push(a);
@@ -397,7 +401,7 @@ export function createMockTransport(opts: { fresh?: boolean } = {}): Transport {
     "session.unlock": async ({ name, password }) => {
       const a = find(name);
       await wait(350);
-      if (password !== a.password) fail("bad_password", "口令不对，或者密钥文件已损坏");
+      if (password !== a.password) fail("bad_password", "口令不对，或者密钥文件已损坏", "Wrong password, or the key file is damaged");
       a.unlocked = true;
       return entry(a);
     },
@@ -421,7 +425,7 @@ export function createMockTransport(opts: { fresh?: boolean } = {}): Transport {
       };
     },
     "asset.get": ({ id }) => asset(id),
-    "asset.history": ({ id }) => history.get(id) ?? fail("not_found", "仓单不存在"),
+    "asset.history": ({ id }) => history.get(id) ?? fail("not_found", "仓单不存在", "Receipt not found"),
     "asset.audit": async ({ asset_id, file, out }) => {
       const id = asset_id ?? [...assets.keys()][0]!;
       const a = asset(id);
@@ -438,27 +442,31 @@ export function createMockTransport(opts: { fresh?: boolean } = {}): Transport {
         anchor: file
           ? `节点 ${settings.rpc_url}（${steps.length + 1} 个区块头逐个比对一致）`
           : `节点 ${settings.rpc_url}（证据刚从它取得，共 ${steps.length + 1} 个区块头）`,
+        anchor_en: file
+          ? `Node ${settings.rpc_url} (all ${steps.length + 1} block headers compared and matched)`
+          : `Node ${settings.rpc_url} (evidence just fetched from it, ${steps.length + 1} block headers)`,
         headers: steps.length + 1, out,
       };
     },
     "doc.verify": async ({ asset_id, as: who, out }) => {
       const acc = find(who);
-      if (!acc.unlocked) fail("locked", `账户 ${acc.name} 已上锁，请先输入口令解锁`);
+      if (!acc.unlocked) fail("locked", `账户 ${acc.name} 已上锁，请先输入口令解锁`, `Account ${acc.name} is locked. Unlock it with its password first.`);
       const a = asset(asset_id ?? [...assets.keys()][0]!);
-      if (!a.recipients?.includes(acc.address)) fail("invalid", `账户 ${acc.name} 不在这份资料包的授权名单里，解不开它`);
+      if (!a.recipients?.includes(acc.address)) fail("invalid", `账户 ${acc.name} 不在这份资料包的授权名单里，解不开它`, `Account ${acc.name} isn't on this package's access list, so it can't open it`);
       await wait(600);
       return {
         valid: true, asset: a, commitment: a.commitment, state_root: hex(),
-        anchor: `节点 ${settings.rpc_url} 上高度 ${height} 的区块头`, document: docs.get(a.id), package: a.package ?? "", out,
+        anchor: `节点 ${settings.rpc_url} 上高度 ${height} 的区块头`,
+        anchor_en: `Block header at height ${height} on node ${settings.rpc_url}`, document: docs.get(a.id), package: a.package ?? "", out,
       };
     },
     "doc.grant": async ({ asset_id, as: who, to }) => {
       const acc = find(who);
-      if (!acc.unlocked) fail("locked", `账户 ${acc.name} 已上锁，请先输入口令解锁`);
-      const a = assets.get(asset_id ?? "") ?? fail("not_found", "本机没有这张仓单的资料包");
+      if (!acc.unlocked) fail("locked", `账户 ${acc.name} 已上锁，请先输入口令解锁`, `Account ${acc.name} is locked. Unlock it with its password first.`);
+      const a = assets.get(asset_id ?? "") ?? fail("not_found", "本机没有这张仓单的资料包", "The document package for this receipt isn't on this computer");
       const addr = resolve(to);
-      if (a.recipients?.includes(addr)) fail("invalid", "这个账户已经在授权名单里");
-      if (!state(addr).registered) fail("invalid", "对方还没有登记公钥");
+      if (a.recipients?.includes(addr)) fail("invalid", "这个账户已经在授权名单里", "This account already has access");
+      if (!state(addr).registered) fail("invalid", "对方还没有登记公钥", "The other account hasn't registered public keys");
       await wait(400);
       a.recipients = [...(a.recipients ?? []), addr];
       return { package: a.package ?? "", asset_id: a.id, granted_to: addr, recipients: a.recipients };
@@ -477,12 +485,13 @@ export function createMockTransport(opts: { fresh?: boolean } = {}): Transport {
       const a = asset([...assets.keys()][1]!);
       return {
         valid: true, asset_id: a.id, asset: a, height: height - 12, state_root: hex(), exists: true, proof_bytes: 1184,
-        anchor: `节点 ${settings.rpc_url} 上高度 ${height - 12} 的区块头`, file,
+        anchor: `节点 ${settings.rpc_url} 上高度 ${height - 12} 的区块头`,
+        anchor_en: `Block header at height ${height - 12} on node ${settings.rpc_url}`, file,
       };
     },
     "book.list": () => [...contacts].sort((a, b) => a.label.localeCompare(b.label, "zh")),
     "book.put": (c) => {
-      if (!c.label.trim()) fail("invalid", "名字不能为空，也不能超过 40 个字");
+      if (!c.label.trim()) fail("invalid", "名字不能为空，也不能超过 40 个字", "The name can't be empty or longer than 40 characters");
       const next: Contact = { ...c, label: c.label.trim(), updated_ms: Date.now() };
       contacts = [...contacts.filter((x) => x.address !== c.address), next];
       return next;
@@ -513,7 +522,7 @@ export function createMockTransport(opts: { fresh?: boolean } = {}): Transport {
       return () => handlers.delete(handler);
     },
     pickSavePath: async (defaultName) => `~/Documents/${defaultName}`,
-    pickOpenPath: async () => "~/Documents/示例文件.json",
+    pickOpenPath: async () => say("~/Documents/示例文件.json", "~/Documents/example.json"),
     openExternal: async (url) => {
       window.open(url, "_blank", "noopener");
     },

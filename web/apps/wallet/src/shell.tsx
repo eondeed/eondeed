@@ -1,11 +1,13 @@
-// 主界面的骨架：左边导航，上面状态栏，中间内容；弹窗和抽屉盖在上面。
+// 主界面的骨架：左边一列导航，右上角一排图标，中间内容；弹窗和抽屉盖在上面。
 import { formatInt } from "@eondeed/sdk";
-import { cx, Identicon } from "@eondeed/ui";
+import { cx, Identicon, Logo } from "@eondeed/ui";
 import {
   ArrowDownLeft,
   ArrowUpRight,
   BookUser,
+  Check,
   ChevronsUpDown,
+  CloudOff,
   Eye,
   EyeOff,
   FilePlus2,
@@ -21,11 +23,12 @@ import {
 import { useEffect, useRef, useState, type ComponentType, type ReactNode } from "react";
 import { NavLink, Outlet, useLocation } from "react-router";
 import { ActivityDrawer } from "./activity";
-import { Mark } from "./brand";
 import { AssetDrawer } from "./flows/asset";
 import { ReceiveModal } from "./flows/receive";
 import { IssueFlow, RedeemFlow, RegisterFlow, SendFlow, TransferFlow } from "./flows/tx";
-import { Modal, Toasts } from "./kit";
+import { useM } from "./i18n";
+import type { Messages } from "./i18n/zh";
+import { DragStrip, Modal, Toasts } from "./kit";
 import { useOverlay, type ModalState } from "./overlay";
 import { ContactModal } from "./pages/Book";
 import { AuditModal, GrantModal, ProofCheckModal, VerifyDocModal } from "./pages/Docs";
@@ -34,36 +37,55 @@ import { useActive, useWallet } from "./store";
 
 type Icon = ComponentType<{ size?: number; className?: string }>;
 
-const PAGES: { to: string; label: string; icon: Icon; end?: boolean }[] = [
-  { to: "/", label: "总览", icon: LayoutGrid, end: true },
-  { to: "/accounts", label: "账户", icon: Wallet },
-  { to: "/assets", label: "仓单", icon: Files },
+/** 侧栏一列到底：有的是页面，有的直接打开一个操作。 */
+type Entry = { label: keyof Messages["nav"]; icon: Icon } & ({ to: string } | { modal: ModalState });
+const NAV: Entry[] = [
+  { to: "/", label: "overview", icon: LayoutGrid },
+  { to: "/accounts", label: "accounts", icon: Wallet },
+  { to: "/assets", label: "assets", icon: Files },
+  { modal: { kind: "send" }, label: "send", icon: ArrowUpRight },
+  { modal: { kind: "receive" }, label: "receive", icon: ArrowDownLeft },
+  { modal: { kind: "issue" }, label: "issue", icon: FilePlus2 },
+  { to: "/docs", label: "docs", icon: ShieldCheck },
+  { to: "/book", label: "book", icon: BookUser },
 ];
-const ACTIONS: { modal: ModalState; label: string; icon: Icon }[] = [
-  { modal: { kind: "send" }, label: "发送", icon: ArrowUpRight },
-  { modal: { kind: "receive" }, label: "接收", icon: ArrowDownLeft },
-  { modal: { kind: "issue" }, label: "签发", icon: FilePlus2 },
-];
-const TOOLS: { to: string; label: string; icon: Icon }[] = [
-  { to: "/docs", label: "资料与审计", icon: ShieldCheck },
-  { to: "/book", label: "地址簿", icon: BookUser },
-  { to: "/settings", label: "设置", icon: Settings },
-];
-const TITLES: Record<string, string> = Object.fromEntries([...PAGES, ...TOOLS].map((p) => [p.to, p.label]));
 
-const itemClass = "flex h-10 w-full items-center gap-3 rounded-control px-3 text-left text-[0.95rem] transition-colors";
+const itemClass = "flex h-11 w-full items-center gap-3.5 rounded-control px-3 text-left transition-colors";
+const idleClass = "text-fg-2 hover:bg-line/60 hover:text-fg";
 
-function NavItem({ to, label, icon: I, end }: { to: string; label: string; icon: Icon; end?: boolean }) {
+function NavList() {
+  const m = useM();
+  const { openModal } = useOverlay();
   return (
-    <NavLink to={to} end={end} className={({ isActive }) => cx(itemClass, isActive ? "bg-line text-fg" : "text-fg-2 hover:bg-line/50 hover:text-fg")}>
-      <I size={17} />
-      {label}
-    </NavLink>
+    <div className="grid gap-0.5">
+      {NAV.map((n) => {
+        const text = m.nav[n.label] as string;
+        if ("modal" in n) {
+          return (
+            <button key={n.label} type="button" onClick={() => openModal(n.modal)} className={cx(itemClass, idleClass)}>
+              <n.icon size={18} />
+              {text}
+            </button>
+          );
+        }
+        return (
+          <NavLink key={n.label} to={n.to} end={n.to === "/"} className={({ isActive }) => cx(itemClass, isActive ? "bg-line font-medium text-fg" : idleClass)}>
+            {({ isActive }) => (
+              <>
+                <n.icon size={18} className={isActive ? "text-brand" : undefined} />
+                {text}
+              </>
+            )}
+          </NavLink>
+        );
+      })}
+    </div>
   );
 }
 
 /** 侧栏底部：当前账户，点开可以换账户。 */
 function AccountSwitcher() {
+  const m = useM();
   const me = useActive();
   const { accounts, setActive } = useWallet();
   const { openModal } = useOverlay();
@@ -100,7 +122,7 @@ function AccountSwitcher() {
                 >
                   <Identicon value={a.address} />
                   <span className="min-w-0 flex-1 truncate">{a.name}</span>
-                  {a.name === me.name ? <span className="text-xs text-fg-3">当前</span> : !a.unlocked ? <Lock size={13} className="text-fg-3" aria-label="已上锁" /> : null}
+                  {a.name === me.name ? <Check size={14} className="text-fg-2" aria-label={m.nav.current} /> : !a.unlocked ? <Lock size={13} className="text-fg-3" aria-label={m.nav.locked} /> : null}
                 </button>
               </li>
             ))}
@@ -112,7 +134,7 @@ function AccountSwitcher() {
             className="flex w-full items-center gap-2.5 border-t border-line px-3 py-2.5 text-left text-sm text-fg-2 hover:bg-line/60 hover:text-fg"
           >
             <Plus size={15} />
-            新建账户
+            {m.nav.newAccount}
           </button>
         </div>
       )}
@@ -121,7 +143,7 @@ function AccountSwitcher() {
         aria-haspopup="menu"
         aria-expanded={open}
         onClick={() => setOpen(!open)}
-        className="flex w-full items-center gap-2.5 rounded-control border border-line px-3 py-2.5 text-left hover:border-line-strong"
+        className="flex w-full items-center gap-2.5 rounded-control px-3 py-2.5 text-left hover:bg-line/60"
       >
         <Identicon value={me.address} size={26} />
         <span className="min-w-0 flex-1">
@@ -136,36 +158,40 @@ function AccountSwitcher() {
   );
 }
 
+/** 节点状态：连上时只显示高度，地址放在悬停提示里。 */
 function NodeStatus() {
+  const m = useM();
   const { head, settings } = useWallet();
-  const ok = head?.connected && head.status;
+  const status = head?.connected ? head.status : undefined;
   return (
-    <span className="inline-flex items-center gap-2 text-sm text-fg-2" title={`节点 ${settings.rpc_url}`}>
-      <span aria-hidden className={cx("size-2 rounded-full", ok ? "bg-ok" : head ? "bg-bad" : "bg-off")} />
-      {ok && head.status ? (
+    <span className="mr-2 inline-flex items-center gap-2 text-sm text-fg-2" title={m.nav.node(settings.rpc_url)}>
+      <span aria-hidden className={cx("size-2 rounded-full", status ? "bg-ok" : head ? "bg-bad" : "bg-off")} />
+      {status ? (
         <span>
-          高度 <span className="num text-fg">{formatInt(head.status.height)}</span>
+          {m.nav.height} <span className="num text-fg">{formatInt(status.height)}</span>
         </span>
       ) : head ? (
-        "连不上节点"
+        m.nav.offline
       ) : (
-        "正在连接"
+        m.nav.connecting
       )}
     </span>
   );
 }
 
+const barClass = "grid size-9 place-items-center rounded-control hover:bg-line hover:text-fg";
+
 function BarButton({ label, onClick, children }: { label: string; onClick: () => void; children: ReactNode }) {
   return (
-    <button type="button" aria-label={label} title={label} onClick={onClick} className="grid size-9 place-items-center rounded-control text-fg-2 hover:bg-line hover:text-fg">
+    <button type="button" aria-label={label} title={label} onClick={onClick} className={cx(barClass, "text-fg-2")}>
       {children}
     </button>
   );
 }
 
 export function Shell() {
+  const m = useM();
   const { t, hidden, toggleHidden, lockAll, head, settings } = useWallet();
-  const { openModal } = useOverlay();
   const location = useLocation();
   const main = useRef<HTMLElement>(null);
   useEffect(() => {
@@ -173,60 +199,43 @@ export function Shell() {
   }, [location.pathname]);
 
   return (
-    <div className="flex h-full">
-      <nav aria-label="主导航" className="flex w-58 shrink-0 flex-col border-r border-line bg-surface px-3 pt-5 pb-3">
-        <div className="mb-6 flex items-center gap-2.5 px-2.5">
-          <Mark />
-          <span className="text-[1.05rem] font-semibold tracking-tight">EonDeed 钱包</span>
-        </div>
-        <div className="grid gap-0.5">
-          {PAGES.map((p) => (
-            <NavItem key={p.to} {...p} />
-          ))}
-        </div>
-        <div className="my-3 border-t border-line" />
-        <div className="grid gap-0.5">
-          {ACTIONS.map((a) => (
-            <button key={a.label} type="button" onClick={() => openModal(a.modal)} className={cx(itemClass, "text-fg-2 hover:bg-line/50 hover:text-fg")}>
-              <a.icon size={17} />
-              {a.label}
-            </button>
-          ))}
-        </div>
-        <div className="my-3 border-t border-line" />
-        <div className="grid gap-0.5">
-          {TOOLS.map((p) => (
-            <NavItem key={p.to} {...p} />
-          ))}
-        </div>
+    <div className="relative flex h-full">
+      <DragStrip />
+      {/* 顶上留给窗口的红黄绿按钮。 */}
+      <nav aria-label={m.nav.main} className="flex w-60 shrink-0 flex-col bg-surface px-3 pt-14 pb-3">
+        <Logo height={30} className="mb-6 ml-1.5 shrink-0" />
+        <NavList />
         <div className="mt-auto pt-4">
           <AccountSwitcher />
         </div>
       </nav>
 
       <div className="flex min-w-0 flex-1 flex-col">
-        <header className="flex h-14 shrink-0 items-center justify-between gap-4 border-b border-line px-7">
-          <h1 className="text-lg font-semibold tracking-tight">{TITLES[location.pathname] ?? "钱包"}</h1>
-          <div className="flex items-center gap-1">
-            <span className="mr-3">
-              <NodeStatus />
+        <header data-tauri-drag-region className="z-[1] flex h-14 shrink-0 items-center justify-end gap-1 px-6">
+          {t.kind === "mock" && (
+            <span title={m.nav.demoHint} className="mr-3 rounded-chip bg-warn/15 px-2 py-0.5 text-sm text-warn">
+              {m.nav.demo}
             </span>
-            <BarButton label={hidden ? "显示金额" : "隐藏金额"} onClick={toggleHidden}>
-              {hidden ? <EyeOff size={17} /> : <Eye size={17} />}
-            </BarButton>
-            <BarButton label="上锁" onClick={() => void lockAll()}>
-              <LockKeyhole size={17} />
-            </BarButton>
-          </div>
+          )}
+          <NodeStatus />
+          <BarButton label={hidden ? m.nav.showAmounts : m.nav.hideAmounts} onClick={toggleHidden}>
+            {hidden ? <EyeOff size={18} /> : <Eye size={18} />}
+          </BarButton>
+          <NavLink to="/settings" aria-label={m.nav.settings} title={m.nav.settings} className={({ isActive }) => cx(barClass, isActive ? "bg-line text-brand" : "text-fg-2")}>
+            <Settings size={18} />
+          </NavLink>
+          <BarButton label={m.nav.lock} onClick={() => void lockAll()}>
+            <LockKeyhole size={18} />
+          </BarButton>
         </header>
-        {t.kind === "mock" && <p className="shrink-0 border-b border-line bg-warn/10 px-7 py-1.5 text-sm">演示数据：这里没有连接钱包后台，账户、余额和交易都是编的。</p>}
         {head && !head.connected && (
-          <p role="alert" className="shrink-0 border-b border-line bg-bad/10 px-7 py-1.5 text-sm">
-            连不上节点 {settings.rpc_url}。看到的余额和仓单可能不是最新的，交易也发不出去。到“设置”里检查节点地址。
+          <p role="alert" className="mx-8 mb-2 flex shrink-0 items-start gap-2.5 rounded-control bg-bad/12 px-4 py-2.5 text-sm">
+            <CloudOff aria-hidden size={16} className="mt-0.5 shrink-0 text-bad" />
+            {m.nav.offlineBanner(settings.rpc_url)}
           </p>
         )}
-        <main ref={main} className="min-h-0 min-w-0 flex-1 overflow-y-auto px-7 py-6">
-          <div className="mx-auto max-w-6xl">
+        <main ref={main} className="min-h-0 min-w-0 flex-1 overflow-y-auto px-8 pt-2 pb-10 [scrollbar-gutter:stable]">
+          <div className="mx-auto max-w-5xl">
             <Outlet />
           </div>
         </main>
@@ -239,6 +248,7 @@ export function Shell() {
 
 /** 当前打开的抽屉和弹窗。 */
 function Overlays() {
+  const text = useM();
   const { modal: m, drawer: d, closeModal, closeDrawer } = useOverlay();
   const me = useActive();
   return (
@@ -262,12 +272,12 @@ function Overlays() {
         </div>
       )}
       {m?.kind === "unlock" && (
-        <Modal title="解锁账户" onClose={closeModal}>
-          <UnlockForm name={m.name} onDone={closeModal} onCancel={closeModal} />
+        <Modal title={`${text.nav.unlockAccount} ${m.name}`} onClose={closeModal}>
+          <UnlockForm name={m.name} onDone={closeModal} />
         </Modal>
       )}
       {m?.kind === "create" && (
-        <Modal title="新建账户" onClose={closeModal}>
+        <Modal title={text.nav.newAccount} onClose={closeModal}>
           <CreateAccount inModal onDone={closeModal} onCancel={closeModal} />
         </Modal>
       )}

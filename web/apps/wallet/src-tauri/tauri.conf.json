@@ -13,7 +13,11 @@
     "windows": [
       {
         "label": "main",
-        "title": "EonDeed 钱包",
+        "title": "EonDeed",
+        "titleBarStyle": "Overlay",
+        "hiddenTitle": true,
+        "trafficLightPosition": { "x": 18, "y": 24 },
+        "backgroundColor": "#0d1826",
         "width": 1240,
         "height": 820,
         "minWidth": 1024,

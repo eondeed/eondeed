@@ -2,55 +2,60 @@
 @source "./";
 
 /*
- * 设计令牌。
+ * 设计令牌，由正式 logo 推出：朱印红 #E4412A、墨蓝 #132337（浅底），
+ * 亮朱红 #FF6047、暖白 #FAF8F3（深底）。
  *
- * 颜色只有一条规则：青色是 ML-DSA-44 签名，靛蓝是 SLH-DSA 签名。
- * 单签仓单只有青色，双签仓单青色加靛蓝。别的东西不用这两种颜色，
- * 所以在任何页面上看到靛蓝，就知道那里多了一份长期签名。
+ * 朱红只用在四处：logo、双签、当前导航项的图标、焦点框。
+ * 单签只有墨蓝灰，双签多一份 SLH-DSA 签名，就像多盖了一枚朱印。
+ * 主按钮用正文色做底，不用朱红；错误色偏玫红，并且总带图标，免得和朱红混淆。
  */
 :root,
 [data-theme="dark"] {
   color-scheme: dark;
-  --ink: #0b0d12;
-  --surface: #12151c;
-  --raised: #181c25;
-  --sunken: #0e1016;
-  --line: rgb(255 255 255 / 0.08);
-  --line-strong: rgb(255 255 255 / 0.15);
-  --text: #e8ebf2;
-  --text-2: #9aa3b5;
-  --text-3: #646d81;
-  --mldsa: #45c8ee;
-  --slhdsa: #8f84ff;
-  --body-bytes: #3a4152;
-  --ok: #58d48b;
-  --warn: #f0b44c;
-  --bad: #f2685c;
-  --off: #6b7385;
-  --glow: rgb(111 152 255 / 0.55);
-  --shadow: 0 1px 0 rgb(255 255 255 / 0.03) inset, 0 12px 32px -18px rgb(0 0 0 / 0.8);
+  --ink: #0d1826;
+  --surface: #132337;
+  --raised: #1b2e46;
+  --sunken: #0a1320;
+  --line: rgb(250 248 243 / 0.09);
+  --line-strong: rgb(250 248 243 / 0.18);
+  --text: #faf8f3;
+  --text-2: #b4bcc6;
+  --text-3: #8d99a9;
+  --brand: #ff6047;
+  --brand-text: #ff6047;
+  --logo-text: #faf8f3;
+  --mldsa: #9db2cc;
+  --slhdsa: var(--brand);
+  --body-bytes: #42566f;
+  --ok: #5cc79a;
+  --warn: #e5b04e;
+  --bad: #ff86a3;
+  --off: #8d99a9;
+  --shadow: 0 12px 32px -20px rgb(0 0 0 / 0.7);
 }
 
 [data-theme="light"] {
   color-scheme: light;
-  --ink: #f2f3f6;
+  --ink: #faf8f3;
   --surface: #ffffff;
   --raised: #ffffff;
-  --sunken: #eceef2;
-  --line: rgb(18 24 38 / 0.1);
-  --line-strong: rgb(18 24 38 / 0.2);
-  --text: #141821;
-  --text-2: #4f586a;
-  --text-3: #8891a2;
-  --mldsa: #0a86ad;
-  --slhdsa: #5646d6;
-  --body-bytes: #c3c8d2;
-  --ok: #1a8f52;
-  --warn: #a96a10;
-  --bad: #c93f34;
-  --off: #8891a2;
-  --glow: rgb(86 70 214 / 0.28);
-  --shadow: 0 1px 2px rgb(18 24 38 / 0.05), 0 10px 28px -20px rgb(18 24 38 / 0.35);
+  --sunken: #f1ede4;
+  --line: rgb(19 35 55 / 0.1);
+  --line-strong: rgb(19 35 55 / 0.22);
+  --text: #132337;
+  --text-2: #4d5a6b;
+  --text-3: #5f6b7c;
+  --brand: #e4412a;
+  --brand-text: #c2321c;
+  --logo-text: #132337;
+  --mldsa: #4a6382;
+  --slhdsa: var(--brand);
+  --body-bytes: #c3c9d1;
+  --ok: #1c7a54;
+  --warn: #8a5d0c;
+  --bad: #a8123e;
+  --off: #5f6b7c;
+  --shadow: 0 1px 2px rgb(19 35 55 / 0.05), 0 10px 28px -20px rgb(19 35 55 / 0.3);
 }
 
 @theme inline {
@@ -63,6 +68,8 @@
   --color-fg: var(--text);
   --color-fg-2: var(--text-2);
   --color-fg-3: var(--text-3);
+  --color-brand: var(--brand);
+  --color-brand-text: var(--brand-text);
   --color-mldsa: var(--mldsa);
   --color-slhdsa: var(--slhdsa);
   --color-body-bytes: var(--body-bytes);
@@ -134,13 +141,13 @@
   }
 
   :focus-visible {
-    outline: 2px solid var(--slhdsa);
+    outline: 2px solid var(--brand);
     outline-offset: 2px;
     border-radius: 4px;
   }
 
   ::selection {
-    background: color-mix(in srgb, var(--slhdsa) 35%, transparent);
+    background: color-mix(in srgb, var(--brand) 30%, transparent);
   }
 
   @media (prefers-reduced-motion: reduce) {
@@ -154,24 +161,6 @@
 }
 
 @layer components {
-  /* 品牌渐变：从 ML-DSA 的青到 SLH-DSA 的靛蓝。只用在三处：首页高度、
-     签名等级徽章、仓单流转路线。 */
-  .tier-gradient-text {
-    background: linear-gradient(100deg, var(--mldsa) 10%, var(--slhdsa) 90%);
-    -webkit-background-clip: text;
-    background-clip: text;
-    color: transparent;
-  }
-
-  .tier-gradient-line {
-    background: linear-gradient(90deg, var(--mldsa), var(--slhdsa));
-  }
-
-  /* 全站唯一发光的元素：仓单流转路线。 */
-  .route-glow {
-    box-shadow: 0 0 14px 0 var(--glow);
-  }
-
   .link {
     text-decoration: underline;
     text-decoration-color: var(--line-strong);

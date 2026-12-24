@@ -1,5 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import { formatAmount, formatBytes, formatDuration, retentionLabel, shortHash, splitHash, timeAgo } from "./format";
+import { setLang, systemLang } from "./i18n";
 import { createMockApi } from "./mock";
 
 describe("formatAmount", () => {
@@ -33,6 +34,24 @@ describe("其他格式化", () => {
     expect(formatDuration(2000)).toBe("2.0 秒");
     expect(retentionLabel(3650)).toBe("10 年");
     expect(retentionLabel(90)).toBe("90 天");
+  });
+});
+
+describe("英文界面", () => {
+  afterEach(() => setLang("zh"));
+  it("时间和期限跟着语言走", () => {
+    setLang("en");
+    expect(timeAgo(0, 42_000)).toBe("42s ago");
+    expect(timeAgo(0, 86_400_000)).toBe("1 day ago");
+    expect(formatDuration(2000)).toBe("2.0 s");
+    expect(retentionLabel(365)).toBe("1 year");
+    expect(retentionLabel(3650)).toBe("10 years");
+    expect(retentionLabel(1)).toBe("1 day");
+  });
+  it("系统语言", () => {
+    expect(systemLang(["zh-Hans-CN", "en"])).toBe("zh");
+    expect(systemLang(["en-US"])).toBe("en");
+    expect(systemLang([])).toBe("en");
   });
 });
 

@@ -4,7 +4,7 @@ import { AppLink, CopyButton, cx } from "./core";
 
 /**
  * 地址头像：由地址的头几个字节决定的 5×5 对称图案。
- * 只用明暗、不用色相：青色和靛蓝在这套界面里专指签名算法。
+ * 只用明暗、不用色相：朱红在这套界面里专指品牌和双签。
  */
 export function Identicon({ value, size = 20 }: { value: string; size?: number }) {
   const cells: boolean[] = [];

@@ -1,5 +1,5 @@
 // 钱包后台（rwa serve --stdio）的接口类型，与 internal/walletapp 的 JSON 一一对应。
-import type { Amount, AssetStatus, Hex, NodeStatus, Params, Tier } from "@eondeed/sdk";
+import type { Amount, AssetStatus, Hex, Lang, NodeStatus, Params, Tier } from "@eondeed/sdk";
 
 export interface KeyEntry {
   name: string;
@@ -21,6 +21,8 @@ export interface Settings {
   /** 闲置多少分钟自动上锁，0 表示不自动上锁。 */
   auto_lock_minutes: number;
   theme: "dark" | "light";
+  /** 界面语言，空串表示跟随系统。 */
+  lang: Lang | "";
   /** 演示开关：转让、核销时省略 SLH-DSA 签名。 */
   omit_slhdsa: boolean;
 }
@@ -173,6 +175,7 @@ export interface AuditResult {
   sig_bytes: number;
   state_root: Hex;
   anchor: string;
+  anchor_en?: string;
   headers: number;
   out?: string;
 }
@@ -183,6 +186,7 @@ export interface DocVerifyResult {
   commitment: Hex;
   state_root: Hex;
   anchor: string;
+  anchor_en?: string;
   document: unknown;
   package: string;
   out?: string;
@@ -204,6 +208,7 @@ export interface ProofInfo {
   exists: boolean;
   proof_bytes: number;
   anchor?: string;
+  anchor_en?: string;
   account?: AccountView;
   asset?: WalletAsset;
   file?: string;
@@ -235,12 +240,14 @@ export interface Activity {
   status: ActivityStatus;
   height?: number;
   error?: string;
+  error_en?: string;
 }
 
 export interface HeadEvent {
   connected: boolean;
   status?: NodeStatus;
   error?: string;
+  error_en?: string;
 }
 
 export interface ProgressEvent {
@@ -256,6 +263,8 @@ export class WalletError extends Error {
   constructor(
     readonly code: string,
     message: string,
+    /** 英文说明。后台没有给时，英文界面也只能显示中文原文。 */
+    readonly messageEn?: string,
   ) {
     super(message);
     this.name = "WalletError";
