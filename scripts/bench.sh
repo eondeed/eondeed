@@ -45,6 +45,14 @@
 #                       的结果移到结果目录的 _disturbed/ 下。跑满仍受干扰的保留
 #                       最后一遍，汇总时会标出来
 #   BENCH_REDO          设为 1 时，把已有结果里受干扰的那些也移走重跑
+#
+# Docker 存数据的盘写满时，虚拟机里的写入会出错，Docker 引擎随后不再回应，
+# docker 命令会一直等下去（2026-12-24 出过一次，脚本挂了近五个小时）。为此：
+#   BENCH_MIN_FREE_GB   每次运行开始前，Docker 数据所在的盘和仓库所在的盘至少要
+#                       剩这么多 GiB，默认 10，0 表示不检查
+# 每次运行开始前还会确认 Docker 引擎有回应，每条 docker compose 命令最多等
+# 300 秒。磁盘不够或 Docker 没有回应时停止整个脚本（退出码 4），处理好之后用
+# 同样的参数再执行会接着跑。
 
 set -euo pipefail
 
@@ -69,6 +77,8 @@ QUIET_WAIT="${BENCH_QUIET_WAIT:-900}"
 PROBE_MAX_US="${BENCH_PROBE_MAX_US:-235}"
 ATTEMPTS="${BENCH_ATTEMPTS:-3}"
 REDO="${BENCH_REDO:-0}"
+MIN_FREE_GB="${BENCH_MIN_FREE_GB:-10}"
+DC_LIMIT=300
 
 OUT="$ROOT/bench/results/$NAME"
 WORKLOADS="$ROOT/bench/workloads"
@@ -78,14 +88,72 @@ WORK="$(mktemp -d "${TMPDIR:-/tmp}/rwa-bench.XXXXXX")"
 NET=""
 RPCS="http://127.0.0.1:$PORT,http://127.0.0.1:$((PORT + 1)),http://127.0.0.1:$((PORT + 2)),http://127.0.0.1:$((PORT + 3))"
 
+# kill_tree <进程号>：结束一个由本脚本启动的进程和它的所有后代，先结束上层。
+kill_tree() {
+  local c kids
+  kids="$(pgrep -P "$1" 2>/dev/null || true)"
+  kill "$1" 2>/dev/null || true
+  for c in $kids; do kill_tree "$c"; done
+}
+
+# limit <秒数> <命令...>：限时执行。到时还没结束就结束它，返回值是 143。
+# 标准输入原样传给命令。
+limit() {
+  local secs="$1" rc=0 pid timer
+  shift
+  "$@" <&0 &
+  pid=$!
+  ( sleep "$secs"; kill_tree "$pid" ) >/dev/null 2>&1 &
+  timer=$!
+  wait "$pid" || rc=$?
+  kill_tree "$timer"
+  wait "$timer" 2>/dev/null || true
+  return "$rc"
+}
+
 dc() {
-  RWA_TESTNET_DIR="$NET" RWA_RPC_RATE=0 RWA_SIGCACHE="$SIGCACHE" \
-  RWA_RPC_PORT0="$PORT" RWA_RPC_PORT1="$((PORT + 1))" RWA_RPC_PORT2="$((PORT + 2))" RWA_RPC_PORT3="$((PORT + 3))" \
+  limit "$DC_LIMIT" env RWA_TESTNET_DIR="$NET" RWA_RPC_RATE=0 RWA_SIGCACHE="$SIGCACHE" \
+    RWA_RPC_PORT0="$PORT" RWA_RPC_PORT1="$((PORT + 1))" RWA_RPC_PORT2="$((PORT + 2))" RWA_RPC_PORT3="$((PORT + 3))" \
     docker compose -p "$PROJECT" -f "$ROOT/deploy/docker-compose.yml" "$@"
 }
 
+# docker_alive：Docker 引擎 10 秒内有没有回应。引擎卡死时 docker 命令会一直等，
+# 所以直接向它的套接字发一个带时限的请求。没有 curl 或不是本机套接字时不检查。
+docker_alive() {
+  local sock="${DOCKER_HOST:-unix:///var/run/docker.sock}"
+  [[ "$sock" == unix://* ]] || return 0
+  command -v curl >/dev/null || return 0
+  [[ "$(curl -s -m 10 --unix-socket "${sock#unix://}" http://localhost/_ping 2>/dev/null)" == "OK" ]]
+}
+
+# free_gb <路径>：这个路径所在的盘还剩多少 GiB，取整。
+free_gb() { df -Pk "$1" 2>/dev/null | awk 'NR == 2 {printf "%d", $4 / 1048576}'; }
+
+# Docker 存数据的地方：Docker Desktop 在用户目录下，Linux 上在 /var/lib/docker。
+DOCKER_DATA="$HOME"
+for d in "$HOME/Library/Containers/com.docker.docker" /var/lib/docker; do
+  if [[ -d "$d" ]]; then DOCKER_DATA="$d"; break; fi
+done
+
+# check_env：Docker 有回应、磁盘够用才返回成功，否则说明原因并返回失败。
+check_env() {
+  local d f
+  if ! docker_alive; then
+    say "Docker 引擎 10 秒内没有回应，停止。重启 Docker 后用同样的参数再执行会接着跑"
+    return 1
+  fi
+  (( MIN_FREE_GB > 0 )) || return 0
+  for d in "$DOCKER_DATA" "$ROOT"; do
+    f="$(free_gb "$d")"
+    if (( ${f:-0} < MIN_FREE_GB )); then
+      say "$d 所在的盘只剩 ${f:-0} GiB，要求至少 $MIN_FREE_GB GiB，停止。腾出空间后用同样的参数再执行会接着跑"
+      return 1
+    fi
+  done
+}
+
 cleanup() {
-  if [[ -n "$NET" ]]; then dc down -v --remove-orphans >/dev/null 2>&1 || true; fi
+  if [[ -n "$NET" ]] && docker_alive; then dc down -v --remove-orphans >/dev/null 2>&1 || true; fi
   if [[ "${BENCH_KEEP:-0}" == "1" ]]; then
     echo "临时目录保留在 $WORK"
   else
@@ -193,8 +261,9 @@ save_logs() {
 # ---------------------------------------------------------------------------
 
 command -v docker >/dev/null || die "找不到 docker 命令"
-docker info >/dev/null 2>&1 || die "Docker 没有运行"
 command -v python3 >/dev/null || die "找不到 python3"
+check_env || exit 4
+limit 60 docker info >/dev/null 2>&1 || die "Docker 没有运行"
 for g in $GROUPS_LIST; do
   case "$g" in A|B|C) ;; *) die "组别只能是 A、B、C，给的是 $g" ;; esac
 done
@@ -277,12 +346,18 @@ print(max(int(math.ceil(need)), $LANES * 3))")"
           while :; do
             if (( attempt == 1 )); then say "[$done_runs/$total] $run"; else say "[$done_runs/$total] $run（第 $attempt 遍）"; fi
             rm -rf "$OUT/$run"
+            check_env || exit 4
             dc down -v --remove-orphans >/dev/null 2>&1 || true
             if ! wait_quiet; then
               say "宿主机 $QUIET_WAIT 秒内没有空下来（空闲 CPU ${IDLE}%，要求不低于 ${MIN_IDLE}%），停止。之后用同样的参数再执行会接着跑"
               exit 3
             fi
-            dc up -d > "$WORK/compose.log" 2>&1 || { cat "$WORK/compose.log" >&2; die "容器启动失败"; }
+            check_env || exit 4
+            dc up -d > "$WORK/compose.log" 2>&1 || {
+              cat "$WORK/compose.log" >&2
+              check_env || exit 4
+              die "容器启动失败"
+            }
             if ! wait_ready 90; then
               mkdir -p "$OUT/$run.failed"; save_logs "$OUT/$run.failed"
               say "    四个节点 90 秒内没有就绪，日志在 $OUT/$run.failed"

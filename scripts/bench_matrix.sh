@@ -21,6 +21,9 @@
 # 停止（退出码 3）。全部跑完后还剩受干扰的运行时，加上 BENCH_REDO=1 再执行
 # 一次，只重跑那些。有关的参数见 scripts/bench.sh 开头，这里原样传下去。
 #
+# Docker 没有回应，或者磁盘空间不够（BENCH_MIN_FREE_GB，默认 10 GiB）时也会
+# 停止（退出码 4），处理好之后用同样的参数再执行会接着跑。
+#
 # 运行期间不要改动仓库里的文件。每次运行都记下代码版本，有未提交的改动时
 # 版本号带 dirty。
 #
@@ -53,6 +56,15 @@ DRAIN=120
 OUT="$ROOT/bench/results/$NAME"
 mkdir -p "$OUT"
 
+# Docker 引擎卡死时 docker 命令会一直等，下面记录环境时就会挂住，所以先问一下。
+sock="${DOCKER_HOST:-unix:///var/run/docker.sock}"
+if [[ "$sock" == unix://* ]] && command -v curl >/dev/null; then
+  if [[ "$(curl -s -m 10 --unix-socket "${sock#unix://}" http://localhost/_ping 2>/dev/null)" != "OK" ]]; then
+    printf '%s Docker 引擎 10 秒内没有回应，没有开始。重启 Docker 后再执行\n' "$(date +%H:%M:%S)"
+    exit 4
+  fi
+fi
+
 # 记下运行环境。每执行一次追加一段，续跑时能看出环境有没有变。
 {
   echo "记录时间：$(date '+%Y-%m-%d %H:%M:%S %z')"
@@ -68,6 +80,7 @@ mkdir -p "$OUT"
   fi
   echo "Go：$(go version | awk '{print $3}')"
   echo "Docker：$(docker version --format '{{.Server.Version}}' 2>/dev/null)，$(docker info --format '虚拟机 {{.NCPU}} 核、{{.MemTotal}} 字节内存，内核 {{.KernelVersion}}' 2>/dev/null)"
+  echo "磁盘剩余：用户目录所在的盘 $(df -Pk "$HOME" | awk 'NR == 2 {printf "%d", $4 / 1048576}') GiB，仓库所在的盘 $(df -Pk "$ROOT" | awk 'NR == 2 {printf "%d", $4 / 1048576}') GiB"
   echo "每个节点容器的限制：CPU ${RWA_NODE_CPUS:-4} 核，内存 ${RWA_NODE_MEM:-4g}（默认值写在 deploy/docker-compose.yml 里）"
   echo "矩阵：轮数 $ROUNDS，固定到达率 $RATE 笔每秒，限速网络 $NETEM，测量窗口 $DURATION 秒，A 组和 B 组占比 $AB_SHARE，C 组占比 $C_SHARES"
   echo "固定到达率：$FIXED_LANES 条序列，预热 $FIXED_WARMUP 秒。不限速发送：$OPEN_LANES 条序列，预热 $OPEN_WARMUP 秒。最多排空 $DRAIN 秒"
@@ -86,6 +99,10 @@ part() {
   if (( rc == 3 )); then
     printf '%s 宿主机太忙，矩阵停在第 %s 轮。之后用同样的参数再执行会接着跑\n' "$(date +%H:%M:%S)" "$round"
     exit 3
+  fi
+  if (( rc == 4 )); then
+    printf '%s Docker 没有回应或磁盘空间不够，矩阵停在第 %s 轮。处理好之后用同样的参数再执行会接着跑\n' "$(date +%H:%M:%S)" "$round"
+    exit 4
   fi
   (( rc == 0 )) || parts_failed=$((parts_failed + 1))
 }
