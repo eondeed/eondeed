@@ -87,19 +87,26 @@ impl Backend {
                 )
             })?
             .join(SIDECAR);
-        let mut child = Command::new(&path)
+        let mut command = Command::new(&path);
+        command
             // 参数是写死的：界面不能让外壳用别的参数启动后台。
             .args(["serve", "--stdio"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .map_err(|e| {
-                fault(
-                    format!("启动不了钱包后台 {}：{e}", path.display()),
-                    format!("Couldn't start the wallet backend {}: {e}", path.display()),
-                )
-            })?;
+            .stderr(Stdio::inherit());
+        // 后台是命令行程序，不加这个标志，Windows 会给它弹一个黑色窗口。
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+        let mut child = command.spawn().map_err(|e| {
+            fault(
+                format!("启动不了钱包后台 {}：{e}", path.display()),
+                format!("Couldn't start the wallet backend {}: {e}", path.display()),
+            )
+        })?;
         let stdout = child.stdout.take().ok_or_else(|| {
             fault(
                 "拿不到钱包后台的输出",

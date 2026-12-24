@@ -50,6 +50,8 @@ const NAV: Entry[] = [
   { to: "/book", label: "book", icon: BookUser },
 ];
 
+const WINDOWS = navigator.userAgent.includes("Windows");
+
 const itemClass = "flex h-11 w-full items-center gap-3.5 rounded-control px-3 text-left transition-colors";
 const idleClass = "text-fg-2 hover:bg-line/60 hover:text-fg";
 
@@ -201,8 +203,8 @@ export function Shell() {
   return (
     <div className="relative flex h-full">
       <DragStrip />
-      {/* 顶上留给窗口的红黄绿按钮。 */}
-      <nav aria-label={m.nav.main} className="flex w-60 shrink-0 flex-col bg-surface px-3 pt-14 pb-3">
+      {/* macOS 上顶部留给窗口的红黄绿按钮。Windows 有自己的标题栏，不用留。 */}
+      <nav aria-label={m.nav.main} className={cx("flex w-60 shrink-0 flex-col bg-surface px-3 pb-3", WINDOWS ? "pt-3.5" : "pt-14")}>
         <Logo height={30} className="mb-6 ml-1.5 shrink-0" />
         <NavList />
         <div className="mt-auto pt-4">

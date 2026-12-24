@@ -143,12 +143,19 @@ type Settings struct {
 	OmitSLHDSA bool `json:"omit_slhdsa"`
 }
 
-// DefaultSettings 返回默认设置。rpcURL 为空时用本机的默认端口。
+// 默认的节点和区块浏览器地址，指向本机。给别人用的安装包在编译时用 -ldflags -X
+// 换成线上的，见 web/apps/wallet/scripts/build-sidecar.mjs。
+var (
+	DefaultRPC      = "http://127.0.0.1:8545"
+	DefaultExplorer = "http://127.0.0.1:8088"
+)
+
+// DefaultSettings 返回默认设置。rpcURL 为空时用 DefaultRPC。
 func DefaultSettings(rpcURL string) Settings {
 	if rpcURL == "" {
-		rpcURL = "http://127.0.0.1:8545"
+		rpcURL = DefaultRPC
 	}
-	return Settings{RPCURL: rpcURL, ExplorerURL: "http://127.0.0.1:8088", AutoLockMinutes: 10, Theme: "dark"}
+	return Settings{RPCURL: rpcURL, ExplorerURL: DefaultExplorer, AutoLockMinutes: 10, Theme: "dark"}
 }
 
 // Service 是一个钱包目录上的服务。方法可以并发调用。

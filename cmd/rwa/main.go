@@ -19,6 +19,7 @@ import (
 	"eondeed/internal/state"
 	"eondeed/internal/types"
 	"eondeed/internal/wallet"
+	"eondeed/internal/walletapp"
 )
 
 // app 保存全局选项。
@@ -33,7 +34,7 @@ func main() {
 	fs := flag.NewFlagSet("rwa", flag.ExitOnError)
 	fs.Usage = usage
 	fs.StringVar(&a.home, "home", envOr("RWA_HOME", defaultHome()), "钱包目录")
-	fs.StringVar(&a.rpcURL, "rpc", envOr("RWA_RPC", "http://127.0.0.1:8545"), "节点 JSON-RPC 地址")
+	fs.StringVar(&a.rpcURL, "rpc", envOr("RWA_RPC", walletapp.DefaultRPC), "节点 JSON-RPC 地址")
 	fs.BoolVar(&a.jsonOut, "json", false, "查询结果以 JSON 输出")
 	_ = fs.Parse(os.Args[1:])
 	args := fs.Args()
@@ -52,7 +53,7 @@ func usage() {
 
 全局选项:
   --home DIR    钱包目录，默认 ~/.rwa，也可用环境变量 RWA_HOME
-  --rpc URL     节点地址，默认 http://127.0.0.1:8545，也可用 RWA_RPC
+  --rpc URL     节点地址，默认 `+walletapp.DefaultRPC+`，也可用 RWA_RPC
   --json        查询结果以 JSON 输出
 
 密钥:

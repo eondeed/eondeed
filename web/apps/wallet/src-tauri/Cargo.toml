@@ -21,7 +21,7 @@ codegen-units = 1
 lto = true
 opt-level = "s"
 # 不让 rustc 去掉符号，连默认的“去掉调试信息”也关掉。
-# Tauri 按 tauri.conf.json 里的最低系统版本 12.0 链接，产物用的是 chained fixups；
+# Tauri 按 tauri.conf.json 里的最低系统版本 13.0 链接，产物用的是 chained fixups；
 # Rust 1.95 自带的 objcopy 处理过这种文件之后，macOS 27 拒绝加载
 # （mis-aligned LINKEDIT string pool）。过程宏也是这样被处理的，所以连编译都过不去，
 # 报的是 can't find crate for `某个过程宏`。代价是可执行文件大几兆。

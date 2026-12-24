@@ -10,7 +10,7 @@
     "preview": "vite preview",
     "typecheck": "tsc -p tsconfig.json",
     "test": "vitest run --passWithNoTests",
-    "sidecar": "bash scripts/build-sidecar.sh",
+    "sidecar": "node scripts/build-sidecar.mjs",
     "tauri": "tauri"
   },
   "dependencies": {
