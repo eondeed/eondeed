@@ -2,7 +2,10 @@
 """汇总一组实验运行的结果，出表和图。
 
 用法:
-    python3 bench/analyze.py <结果目录>
+    python3 bench/analyze.py <结果目录> [受干扰的界限]
+
+第二个参数是判断一次运行受没受干扰的界限（共识验签平均每次的微秒数），默认
+235，0 表示不判断。受干扰的运行在 tables.md 开头列出，不从汇总里剔除。
 
 结果目录下每次运行一个子目录，里面有 rwabench run 写的 summary.json
 （scripts/bench.sh 就是这样放的）。输出写在 <结果目录>/analysis/：
@@ -139,6 +142,18 @@ def to_float(text):
         return float("nan")
 
 
+def probe_us(summary):
+    """窗口内共识投票（ML-DSA-65）平均每次验签用的微秒数。
+
+    这种验签在所有配置下是同一种计算，耗时只随机器快慢变化，用来判断一次运行
+    有没有被宿主机上别的程序拖慢。
+    """
+    for v in summary.get("verify") or []:
+        if v["alg"] == "ML-DSA-65" and v["count"]:
+            return v["total_ms"] / v["count"] * 1000
+    return float("nan")
+
+
 def load_runs(root):
     rows = []
     for path in sorted(root.glob("*/summary.json")):
@@ -153,7 +168,10 @@ def load_runs(root):
             "netem": labels.get("netem", "none"),
             "round": int(labels.get("round", 1)),
             "commit": labels.get("commit", ""),
+            "attempt": int(labels.get("attempt", 1)),
             "host_load": to_float(labels.get("host_load")),
+            "host_idle": to_float(labels.get("host_idle")),
+            "probe_us": probe_us(s),
             "lanes": s.get("lanes", float("nan")),
             "warmup_s": s.get("warmup_s", float("nan")),
             "nodes": s["nodes"],
@@ -413,7 +431,7 @@ def pm(row, metric, scale=1.0, digits=None):
     return f"{fmt(mean, digits)} ± {fmt(std, digits)}"
 
 
-def make_tables(runs, agg):
+def make_tables(runs, agg, probe_max, set_aside):
     out = ["# 实验结果汇总", ""]
     out.append(f"共 {len(runs)} 次运行，{runs['nodes'].iloc[0]} 个节点，测量窗口 {fmt(runs['duration_s'].iloc[0])} 秒。"
                "表里的数是同一配置各轮的均值，± 后面是标准差。")
@@ -426,6 +444,21 @@ def make_tables(runs, agg):
     if len(load):
         out.append("")
         out.append(f"每次运行开始前宿主机一分钟平均负载：最小 {load.min():.1f}，中位 {load.median():.1f}，最大 {load.max():.1f}。")
+    probe = runs["probe_us"].dropna()
+    if len(probe):
+        out.append("")
+        line = (f"共识验签（ML-DSA-65）平均每次用时：最小 {probe.min():.0f} 微秒，中位 {probe.median():.0f}，"
+                f"最大 {probe.max():.0f}。这个数只随机器快慢变化")
+        if probe_max > 0:
+            slow = runs[runs["probe_us"] > probe_max]
+            line += f"，超过 {probe_max:.0f} 微秒的运行算受了宿主机上别的程序干扰。"
+            line += (f"表里有 {len(slow)} 次受干扰的运行：" + "、".join(slow["run"]) + "。" if len(slow)
+                     else "表里没有受干扰的运行。")
+            if set_aside:
+                line += f"另有 {set_aside} 遍受干扰的结果已被重跑的结果替换，原件在 _disturbed/ 下。"
+        else:
+            line += "。"
+        out.append(line)
     changed = runs[runs["blocks_after_round_0"] > 0]
     if len(changed):
         out.append("")
@@ -497,10 +530,12 @@ def make_tables(runs, agg):
 
 
 def main():
-    if len(sys.argv) != 2:
+    if len(sys.argv) not in (2, 3):
         print(__doc__, file=sys.stderr)
         sys.exit(2)
     root = pathlib.Path(sys.argv[1])
+    probe_max = float(sys.argv[2]) if len(sys.argv) == 3 else 235.0
+    set_aside = len(list((root / "_disturbed").glob("*/summary.json")))
     runs = load_runs(root)
     if runs.empty:
         print(f"{root} 下没有找到任何 summary.json", file=sys.stderr)
@@ -512,7 +547,7 @@ def main():
     runs.to_csv(out / "runs.csv", index=False)
     agg = aggregate(runs)
     agg.to_csv(out / "summary.csv", index=False)
-    (out / "tables.md").write_text(make_tables(runs, agg), encoding="utf-8")
+    (out / "tables.md").write_text(make_tables(runs, agg, probe_max, set_aside), encoding="utf-8")
     figures = make_figures(agg, out)
 
     print(f"汇总了 {len(runs)} 次运行，{len(agg)} 种配置")

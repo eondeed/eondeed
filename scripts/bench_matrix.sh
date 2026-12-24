@@ -16,6 +16,11 @@
 # 中断后用同样的参数再执行会接着跑：已有结果的运行跳过，失败过的运行重试。
 # 失败的运行在结果目录里留有 <运行名>.failed 目录。
 #
+# 宿主机上别的程序抢 CPU 时计时类的结果会失真。scripts/bench.sh 在每次运行前
+# 等宿主机空下来，跑完判断是否受了干扰，受干扰的自动重跑；长时间空不下来就
+# 停止（退出码 3）。全部跑完后还剩受干扰的运行时，加上 BENCH_REDO=1 再执行
+# 一次，只重跑那些。有关的参数见 scripts/bench.sh 开头，这里原样传下去。
+#
 # 运行期间不要改动仓库里的文件。每次运行都记下代码版本，有未提交的改动时
 # 版本号带 dirty。
 #
@@ -76,7 +81,13 @@ part() {
   BENCH_NAME="$NAME" BENCH_GROUPS="$1" BENCH_SHARES="$2" BENCH_RATES="$3" \
   BENCH_NETEMS="none $NETEM" BENCH_LANES="$4" BENCH_WARMUP="$5" BENCH_ROUNDS="$6" \
   BENCH_DURATION="$DURATION" BENCH_DRAIN="$DRAIN" BENCH_LOGS=1 \
-    "$ROOT/scripts/bench.sh" || parts_failed=$((parts_failed + 1))
+    "$ROOT/scripts/bench.sh"
+  local rc=$?
+  if (( rc == 3 )); then
+    printf '%s 宿主机太忙，矩阵停在第 %s 轮。之后用同样的参数再执行会接着跑\n' "$(date +%H:%M:%S)" "$round"
+    exit 3
+  fi
+  (( rc == 0 )) || parts_failed=$((parts_failed + 1))
 }
 
 for round in $(seq 1 "$ROUNDS"); do
@@ -89,6 +100,7 @@ done
 
 have="$(find "$OUT" -mindepth 2 -maxdepth 2 -name summary.json | wc -l | tr -d ' ')"
 left="$(find "$OUT" -mindepth 1 -maxdepth 1 -type d -name '*.failed' | wc -l | tr -d ' ')"
-printf '%s 矩阵结束：有结果的运行 %s 次，留有失败记录的运行 %s 个，出过失败的批次 %s 个\n' \
-  "$(date +%H:%M:%S)" "$have" "$left" "$parts_failed"
+aside="$(find "$OUT/_disturbed" -mindepth 2 -maxdepth 2 -name summary.json 2>/dev/null | wc -l | tr -d ' ')"
+printf '%s 矩阵结束：有结果的运行 %s 次，留有失败记录的运行 %s 个，出过失败的批次 %s 个，因受干扰被替换的结果 %s 遍\n' \
+  "$(date +%H:%M:%S)" "$have" "$left" "$parts_failed" "$aside"
 (( parts_failed == 0 ))

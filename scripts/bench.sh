@@ -31,6 +31,20 @@
 #   BENCH_PORT      四个节点 RPC 的起始端口，默认 18545
 #   BENCH_KEEP      设为 1 时保留临时目录，便于排查
 #   BENCH_LOGS      设为 1 时每次运行都保存四个节点的日志（默认只在失败时保存）
+#
+# 宿主机上别的程序抢 CPU 时，节点跑得慢，CPU、验签和确认时间这些计时类的结果
+# 会失真。为此做三件事：
+#   BENCH_MIN_IDLE      每次运行开始前等宿主机空下来：空闲 CPU 连续三次取样都不
+#                       低于这个百分数，默认 50，0 表示不等
+#   BENCH_QUIET_WAIT    最多等多少秒，默认 900。到时还没空下来就停止整个脚本
+#                       （退出码 3），之后用同样的参数再执行会接着跑
+#   BENCH_PROBE_MAX_US  判断一次运行是否受了干扰。共识投票的 ML-DSA-65 验签在
+#                       所有配置下是同一种计算，窗口内它平均每次用的微秒数超过
+#                       这个值就算受干扰，默认 235（安静时约 180），0 表示不判断
+#   BENCH_ATTEMPTS      受干扰的运行重跑，这是每次运行最多跑几遍，默认 3。被替换
+#                       的结果移到结果目录的 _disturbed/ 下。跑满仍受干扰的保留
+#                       最后一遍，汇总时会标出来
+#   BENCH_REDO          设为 1 时，把已有结果里受干扰的那些也移走重跑
 
 set -euo pipefail
 
@@ -50,6 +64,11 @@ LANES="${BENCH_LANES:-2000}"
 SEED="${BENCH_SEED:-1}"
 SIGCACHE="${BENCH_SIGCACHE:-200000}"
 PORT="${BENCH_PORT:-18545}"
+MIN_IDLE="${BENCH_MIN_IDLE:-50}"
+QUIET_WAIT="${BENCH_QUIET_WAIT:-900}"
+PROBE_MAX_US="${BENCH_PROBE_MAX_US:-235}"
+ATTEMPTS="${BENCH_ATTEMPTS:-3}"
+REDO="${BENCH_REDO:-0}"
 
 OUT="$ROOT/bench/results/$NAME"
 WORKLOADS="$ROOT/bench/workloads"
@@ -118,6 +137,54 @@ host_load() {
   printf '%s' "${v:-0}"
 }
 
+# host_idle：宿主机最近两秒空闲的 CPU 百分数。取不到时当作 100。
+host_idle() {
+  local v=""
+  case "$(uname -s)" in
+    Darwin) v="$(top -l 2 -n 0 -s 2 2>/dev/null | awk '/CPU usage/ {v = $7} END {sub("%", "", v); print v}')" ;;
+    Linux)  v="$(vmstat 2 2 2>/dev/null | tail -1 | awk '{print $15}')" ;;
+  esac
+  printf '%s' "${v:-100}"
+}
+
+# wait_quiet：等宿主机空下来，连续三次取样都够空闲才算。等不到返回失败。
+# 最后一次取样的值留在 IDLE 里。
+IDLE=100
+wait_quiet() {
+  if (( MIN_IDLE <= 0 )); then IDLE="$(host_idle)"; return 0; fi
+  local deadline=$((SECONDS + QUIET_WAIT)) okay=0 told=0
+  while :; do
+    IDLE="$(host_idle)"
+    if awk -v a="$IDLE" -v b="$MIN_IDLE" 'BEGIN {exit !(a >= b)}'; then okay=$((okay + 1)); else okay=0; fi
+    (( okay >= 3 )) && return 0
+    (( SECONDS >= deadline )) && return 1
+    if (( okay == 0 )); then
+      if (( told == 0 )); then say "    宿主机空闲 CPU 只有 ${IDLE}%，等它空下来（最多 $QUIET_WAIT 秒）"; told=1; fi
+      sleep 5
+    fi
+  done
+}
+
+# probe_us <运行目录>：窗口内共识投票（ML-DSA-65）平均每次验签用的微秒数，取整。
+# 没有数据时输出 0。
+probe_us() {
+  python3 -c "
+import json, sys
+s = json.load(open(sys.argv[1], encoding='utf-8'))
+us = [v['total_ms'] / v['count'] * 1000 for v in s.get('verify') or [] if v['alg'] == 'ML-DSA-65' and v['count']]
+print(round(us[0]) if us else 0)" "$1/summary.json"
+}
+
+disturbed() { (( PROBE_MAX_US > 0 )) && (( $(probe_us "$1") > PROBE_MAX_US )); }
+
+# set_aside <运行名>：把一次受干扰的结果移到 _disturbed/ 下，留作记录。
+set_aside() {
+  local n=1
+  mkdir -p "$OUT/_disturbed"
+  while [[ -e "$OUT/_disturbed/$1.$n" ]]; do n=$((n + 1)); done
+  mv "$OUT/$1" "$OUT/_disturbed/$1.$n"
+}
+
 save_logs() {
   local i
   for i in 0 1 2 3; do dc logs --no-log-prefix "node$i" > "$1/node$i.log" 2>&1 || true; done
@@ -154,7 +221,7 @@ for r in $RATES; do
   if [[ "$r" == "0" ]]; then UNLIMITED=1; elif (( r > MAX_RATE )); then MAX_RATE="$r"; fi
 done
 
-total=0; done_runs=0; skipped=0; failed=0
+total=0; done_runs=0; skipped=0; failed=0; redone=0; still=0
 for g in $GROUPS_LIST; do for s in $SHARES; do for r in $RATES; do for n in $NETEMS; do
   total=$((total + ROUNDS))
 done; done; done; done
@@ -198,33 +265,56 @@ print(max(int(math.ceil(need)), $LANES * 3))")"
           run="$g-p$share-r$rate-$netem_label-$round"
           done_runs=$((done_runs + 1))
           if [[ -f "$OUT/$run/summary.json" ]]; then
-            skipped=$((skipped + 1))
-            continue
+            if [[ "$REDO" == "1" ]] && disturbed "$OUT/$run"; then
+              say "[$done_runs/$total] $run 已有的结果受过干扰（$(probe_us "$OUT/$run") 微秒），移走重跑"
+              set_aside "$run"
+            else
+              skipped=$((skipped + 1))
+              continue
+            fi
           fi
-          say "[$done_runs/$total] $run"
-          rm -rf "$OUT/$run"
-          dc down -v --remove-orphans >/dev/null 2>&1 || true
-          dc up -d > "$WORK/compose.log" 2>&1 || { cat "$WORK/compose.log" >&2; die "容器启动失败"; }
-          if ! wait_ready 90; then
-            mkdir -p "$OUT/$run.failed"; save_logs "$OUT/$run.failed"
-            say "    四个节点 90 秒内没有就绪，日志在 $OUT/$run.failed"
-            failed=$((failed + 1))
-            continue
-          fi
-          netem "$netem_spec"
-          sleep 3
-          if bin/rwabench run --workload "$wl" --rpc "$RPCS" --rate "$rate" \
-              --warmup "${WARMUP}s" --duration "${DURATION}s" --drain "${DRAIN}s" --out "$OUT/$run" \
-              --label "group=$g,share=$share,rate=$rate,netem=$netem_label,round=$round,propose_ms=$propose,commit=$COMMIT,host_load=$(host_load)" \
-              > "$WORK/run.log" 2>&1; then
-            sed -n 's/^吞吐 */    吞吐 /p; s/^  全部 /    确认时间 /p' "$WORK/run.log"
-            if [[ "${BENCH_LOGS:-0}" == "1" ]]; then save_logs "$OUT/$run"; fi
-          else
-            rm -rf "$OUT/$run"; mkdir -p "$OUT/$run.failed"
-            cp "$WORK/run.log" "$OUT/$run.failed/run.log"; save_logs "$OUT/$run.failed"
-            say "    压测失败：$(tail -1 "$WORK/run.log")。日志在 $OUT/$run.failed"
-            failed=$((failed + 1))
-          fi
+          attempt=1
+          while :; do
+            if (( attempt == 1 )); then say "[$done_runs/$total] $run"; else say "[$done_runs/$total] $run（第 $attempt 遍）"; fi
+            rm -rf "$OUT/$run"
+            dc down -v --remove-orphans >/dev/null 2>&1 || true
+            if ! wait_quiet; then
+              say "宿主机 $QUIET_WAIT 秒内没有空下来（空闲 CPU ${IDLE}%，要求不低于 ${MIN_IDLE}%），停止。之后用同样的参数再执行会接着跑"
+              exit 3
+            fi
+            dc up -d > "$WORK/compose.log" 2>&1 || { cat "$WORK/compose.log" >&2; die "容器启动失败"; }
+            if ! wait_ready 90; then
+              mkdir -p "$OUT/$run.failed"; save_logs "$OUT/$run.failed"
+              say "    四个节点 90 秒内没有就绪，日志在 $OUT/$run.failed"
+              failed=$((failed + 1))
+              break
+            fi
+            netem "$netem_spec"
+            sleep 3
+            if bin/rwabench run --workload "$wl" --rpc "$RPCS" --rate "$rate" \
+                --warmup "${WARMUP}s" --duration "${DURATION}s" --drain "${DRAIN}s" --out "$OUT/$run" \
+                --label "group=$g,share=$share,rate=$rate,netem=$netem_label,round=$round,propose_ms=$propose,commit=$COMMIT,attempt=$attempt,host_load=$(host_load),host_idle=$IDLE" \
+                > "$WORK/run.log" 2>&1; then
+              sed -n 's/^吞吐 */    吞吐 /p; s/^  全部 /    确认时间 /p' "$WORK/run.log"
+              if [[ "${BENCH_LOGS:-0}" == "1" ]]; then save_logs "$OUT/$run"; fi
+              if disturbed "$OUT/$run"; then
+                if (( attempt < ATTEMPTS )); then
+                  say "    受干扰：共识验签平均每次 $(probe_us "$OUT/$run") 微秒，超过 $PROBE_MAX_US。这一遍移到 _disturbed/，重跑"
+                  set_aside "$run"
+                  attempt=$((attempt + 1)); redone=$((redone + 1))
+                  continue
+                fi
+                say "    跑了 $ATTEMPTS 遍仍受干扰（共识验签平均每次 $(probe_us "$OUT/$run") 微秒），保留这一遍，汇总时会标出来"
+                still=$((still + 1))
+              fi
+            else
+              rm -rf "$OUT/$run"; mkdir -p "$OUT/$run.failed"
+              cp "$WORK/run.log" "$OUT/$run.failed/run.log"; save_logs "$OUT/$run.failed"
+              say "    压测失败：$(tail -1 "$WORK/run.log")。日志在 $OUT/$run.failed"
+              failed=$((failed + 1))
+            fi
+            break
+          done
         done
       done
       dc down -v --remove-orphans >/dev/null 2>&1 || true
@@ -233,6 +323,6 @@ print(max(int(math.ceil(need)), $LANES * 3))")"
   done
 done
 
-say "运行结束：共 $total 次，其中已有结果跳过 $skipped 次，失败 $failed 次"
-python3 "$ROOT/bench/analyze.py" "$OUT"
+say "运行结束：共 $total 次，其中已有结果跳过 $skipped 次，失败 $failed 次；因受干扰重跑 $redone 遍，仍受干扰 $still 次"
+python3 "$ROOT/bench/analyze.py" "$OUT" "$PROBE_MAX_US"
 (( failed == 0 ))
