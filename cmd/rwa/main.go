@@ -101,6 +101,9 @@ func usage() {
   proof verify --file <文件> [--root <状态根>]
       不给 --root 时向节点查询该高度的区块头并比对状态根
 
+图形钱包:
+  serve --stdio              在标准输入输出上提供服务，由图形钱包启动，不需要手工执行
+
 口令从环境变量 RWA_PASSWORD 读取，未设置时在终端提示输入。
 `)
 }
@@ -145,6 +148,8 @@ func (a *app) run(cmd string, args []string) error {
 		return a.asset(args)
 	case "doc":
 		return a.doc(args)
+	case "serve":
+		return a.serve(args)
 	case "help", "-h", "--help":
 		usage()
 		return nil

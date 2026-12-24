@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- 钱包图标：深色底上两个相扣的环，青色是 ML-DSA-44，靛蓝是 SLH-DSA。 -->
+  <rect x="100" y="100" width="824" height="824" rx="186" fill="#12151c"/>
+  <rect x="103" y="103" width="818" height="818" rx="183" fill="none" stroke="#ffffff" stroke-opacity="0.09" stroke-width="6"/>
+  <g fill="none" stroke-width="58">
+    <circle cx="410" cy="512" r="168" stroke="#45c8ee"/>
+    <circle cx="614" cy="512" r="168" stroke="#8f84ff"/>
+    <!-- 两个环在上面的交点是靛蓝压青色，在下面的交点补一段青色压回去，这样才是扣在一起的。 -->
+    <path d="M 562.3 583 A 168 168 0 0 1 439.2 677.4" stroke="#45c8ee"/>
+  </g>
+</svg>

@@ -1,0 +1,135 @@
+import type {
+  AccountDetail,
+  AssetDetail,
+  AssetRow,
+  BlockDetail,
+  BlockRow,
+  ChainParams,
+  NodeInfo,
+  Page,
+  PageParams,
+  ProofResult,
+  SearchResult,
+  StreamHandlers,
+  Summary,
+  TxDetail,
+  TxRow,
+  ValidatorList,
+} from "./types";
+
+export interface TxQuery extends PageParams {
+  type?: string;
+  addr?: string;
+}
+
+export interface AssetQuery extends PageParams {
+  status?: string;
+  tier?: string;
+  issuer?: string;
+  holder?: string;
+}
+
+/** 浏览器前端用到的全部数据接口。HTTP 实现和演示用的假实现都满足它。 */
+export interface Api {
+  summary(): Promise<Summary>;
+  blocks(q?: PageParams): Promise<Page<BlockRow>>;
+  block(ref: string | number): Promise<BlockDetail>;
+  txs(q?: TxQuery): Promise<Page<TxRow>>;
+  tx(id: string, raw?: boolean): Promise<TxDetail>;
+  account(addr: string): Promise<AccountDetail>;
+  accountProof(addr: string, height?: number): Promise<ProofResult>;
+  assets(q?: AssetQuery): Promise<Page<AssetRow>>;
+  asset(id: string, height?: number): Promise<AssetDetail>;
+  assetProof(id: string, height?: number): Promise<ProofResult>;
+  validators(): Promise<ValidatorList>;
+  nodes(): Promise<{ items: NodeInfo[] }>;
+  params(): Promise<ChainParams>;
+  search(q: string): Promise<SearchResult>;
+  series(limit?: number): Promise<{ items: BlockRow[] }>;
+  /** 订阅新区块。返回取消订阅的函数。 */
+  subscribe(h: StreamHandlers): () => void;
+}
+
+export class ApiError extends Error {
+  constructor(
+    readonly status: number,
+    readonly code: string,
+    message: string,
+  ) {
+    super(message);
+    this.name = "ApiError";
+  }
+  get notFound(): boolean {
+    return this.status === 404;
+  }
+}
+
+function query(params: object): string {
+  const q = new URLSearchParams();
+  for (const [k, v] of Object.entries(params)) {
+    if (v !== undefined && v !== "" && v !== false) q.set(k, v === true ? "1" : String(v));
+  }
+  const s = q.toString();
+  return s ? `?${s}` : "";
+}
+
+/** 连到 rwascan 的 HTTP 实现。base 是站点根，同源部署时留空。 */
+export function createHttpApi(base = ""): Api {
+  const root = `${base.replace(/\/$/, "")}/api/v1`;
+
+  async function get<T>(path: string, params: object = {}): Promise<T> {
+    let resp: Response;
+    try {
+      resp = await fetch(root + path + query(params), { headers: { Accept: "application/json" } });
+    } catch {
+      throw new ApiError(0, "offline", "连不上浏览器后端");
+    }
+    if (!resp.ok) {
+      let code = "http_error";
+      let message = `请求失败（HTTP ${resp.status}）`;
+      try {
+        const body = (await resp.json()) as { error?: { code?: string; message?: string } };
+        if (body.error?.code) code = body.error.code;
+        if (body.error?.message) message = body.error.message;
+      } catch {
+        // 响应不是 JSON 时保留上面的默认说明。
+      }
+      throw new ApiError(resp.status, code, message);
+    }
+    return (await resp.json()) as T;
+  }
+
+  return {
+    summary: () => get("/summary"),
+    blocks: (q) => get("/blocks", q),
+    block: (ref) => get(`/blocks/${ref}`),
+    txs: (q) => get("/txs", q),
+    tx: (id, raw) => get(`/txs/${id}`, { raw }),
+    account: (addr) => get(`/accounts/${addr}`),
+    accountProof: (addr, height) => get(`/accounts/${addr}/proof`, { height }),
+    assets: (q) => get("/assets", q),
+    asset: (id, height) => get(`/assets/${id}`, { height }),
+    assetProof: (id, height) => get(`/assets/${id}/proof`, { height }),
+    validators: () => get("/validators"),
+    nodes: () => get("/nodes"),
+    params: () => get("/params"),
+    search: (q) => get("/search", { q }),
+    series: (limit) => get("/stats/series", { limit }),
+
+    subscribe(h) {
+      const es = new EventSource(`${root}/stream`);
+      // 第一次 hello 只说明连上了；断线重连后再收到的 hello 意味着中间可能漏了
+      // 区块，按重置处理，让页面重新取数据。
+      let seen = false;
+      es.addEventListener("hello", () => {
+        h.onStatus?.(true);
+        if (seen) h.onReset?.();
+        seen = true;
+      });
+      es.addEventListener("block", (e) => h.onBlock?.(JSON.parse((e as MessageEvent<string>).data)));
+      es.addEventListener("reset", () => h.onReset?.());
+      es.onerror = () => h.onStatus?.(false);
+      return () => es.close();
+    },
+  };
+}

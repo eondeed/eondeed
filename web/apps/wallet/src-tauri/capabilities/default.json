@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "界面只需要收后台转来的事件。调用钱包后台、选文件、开浏览器都走外壳自己定义的四个命令，不给界面任何插件权限。",
+  "windows": ["main"],
+  "permissions": ["core:event:allow-listen", "core:event:allow-unlisten"]
+}

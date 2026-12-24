@@ -1,0 +1,28 @@
+[package]
+name = "eondeed-wallet"
+version = "0.1.0"
+description = "EonDeed 图形钱包的外壳：启动并看管钱包后台 rwa，在界面和它之间转发消息"
+edition = "2021"
+rust-version = "1.92"
+publish = false
+
+[build-dependencies]
+tauri-build = { version = "2.8.1", features = [] }
+
+[dependencies]
+serde_json = "1"
+tauri = { version = "2.13.1", features = [] }
+tauri-plugin-dialog = "2.9.0"
+tauri-plugin-opener = "2.7.3"
+tokio = { version = "1", features = ["sync"] }
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+# 不让 rustc 去掉符号，连默认的“去掉调试信息”也关掉。
+# Tauri 按 tauri.conf.json 里的最低系统版本 12.0 链接，产物用的是 chained fixups；
+# Rust 1.95 自带的 objcopy 处理过这种文件之后，macOS 27 拒绝加载
+# （mis-aligned LINKEDIT string pool）。过程宏也是这样被处理的，所以连编译都过不去，
+# 报的是 can't find crate for `某个过程宏`。代价是可执行文件大几兆。
+strip = false
