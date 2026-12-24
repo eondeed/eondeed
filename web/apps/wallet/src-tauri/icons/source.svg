@@ -1,11 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
-  <!-- 钱包图标：深色底上两个相扣的环，青色是 ML-DSA-44，靛蓝是 SLH-DSA。 -->
-  <rect x="100" y="100" width="824" height="824" rx="186" fill="#12151c"/>
-  <rect x="103" y="103" width="818" height="818" rx="183" fill="none" stroke="#ffffff" stroke-opacity="0.09" stroke-width="6"/>
-  <g fill="none" stroke-width="58">
-    <circle cx="410" cy="512" r="168" stroke="#45c8ee"/>
-    <circle cx="614" cy="512" r="168" stroke="#8f84ff"/>
-    <!-- 两个环在上面的交点是靛蓝压青色，在下面的交点补一段青色压回去，这样才是扣在一起的。 -->
-    <path d="M 562.3 583 A 168 168 0 0 1 439.2 677.4" stroke="#45c8ee"/>
-  </g>
+  <!-- 钱包图标：墨蓝底，亮朱红的 Mark。图形取自 packages/ui/brand/Dark/EonDeed-Mark-Dark.svg，只做等比放大。 -->
+  <rect x="100" y="100" width="824" height="824" rx="186" fill="#132337"/>
+  <path fill="#FF6047" transform="translate(249.6 277.7) scale(4.686)" d="M16 0H52L34 18H19V41H62V59H19V82H34L52 100H16Q0 100 0 84V16Q0 0 16 0ZM62 0H78C99 0 112 13 112 34V66C112 87 99 100 78 100H62L44 82V66H62V82H76C87 82 93 76 93 65V35C93 24 87 18 76 18H62V34H44V18Z"/>
 </svg>

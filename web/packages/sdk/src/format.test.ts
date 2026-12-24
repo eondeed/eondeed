@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
+import { nodeErrorText } from "./client";
 import { formatAmount, formatBytes, formatDuration, retentionLabel, shortHash, splitHash, timeAgo } from "./format";
 import { setLang, systemLang } from "./i18n";
 import { createMockApi } from "./mock";
@@ -47,6 +48,14 @@ describe("英文界面", () => {
     expect(retentionLabel(365)).toBe("1 year");
     expect(retentionLabel(3650)).toBe("10 years");
     expect(retentionLabel(1)).toBe("1 day");
+  });
+  it("后端转来的节点错误", () => {
+    const raw = "无法连接节点 http://127.0.0.1:8545: connection refused";
+    expect(nodeErrorText(raw)).toBe(raw);
+    setLang("en");
+    expect(nodeErrorText(raw)).toBe("Can't reach node http://127.0.0.1:8545: connection refused");
+    expect(nodeErrorText("3s 内没有响应")).toBe("No response within 3s");
+    expect(nodeErrorText("别的错误")).toBe("别的错误");
   });
   it("系统语言", () => {
     expect(systemLang(["zh-Hans-CN", "en"])).toBe("zh");

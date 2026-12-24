@@ -1,4 +1,4 @@
-import { getLang, messages, plural } from "./i18n";
+import { messages } from "./i18n";
 import { sdkText } from "./text";
 import type { Amount, AssetStatus, Tier, TxType } from "./types";
 
@@ -75,10 +75,9 @@ export function formatDuration(ms: number): string {
 
 /** 存证天数的口语化说法：3650 天约 10 年。 */
 export function retentionLabel(days: number): string {
-  const zh = getLang() === "zh";
-  if (days % 365 === 0) return zh ? `${days / 365} 年` : plural(days / 365, "year");
-  if (days >= 365) return zh ? `${(days / 365).toFixed(1)} 年` : `${(days / 365).toFixed(1)} years`;
-  return zh ? `${days} 天` : plural(days, "day");
+  const m = messages(sdkText).retention;
+  if (days < 365) return m.days(days);
+  return m.years(days % 365 === 0 ? String(days / 365) : (days / 365).toFixed(1));
 }
 
 export interface SigAlgInfo {

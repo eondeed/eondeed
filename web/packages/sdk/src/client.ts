@@ -1,5 +1,5 @@
 import { getLang, messages } from "./i18n";
-import { API_ERROR_EN, sdkText } from "./text";
+import { API_ERROR_EN, NODE_ERROR_EN, sdkText } from "./text";
 import type {
   AccountDetail,
   AssetDetail,
@@ -80,12 +80,7 @@ export function apiErrorText(e: unknown): string {
  */
 export function nodeErrorText(raw: string): string {
   if (getLang() === "zh") return raw;
-  return raw
-    .replace(/^(\S+) 内没有响应$/, "No response within $1")
-    .replace(/^无法连接节点 (\S+): /, "Can't reach node $1: ")
-    .replace(/^节点返回了无法解析的响应（HTTP (\d+)）$/, "The node sent a response that couldn't be parsed (HTTP $1)")
-    .replace(/^结果无法解析: /, "The result couldn't be parsed: ")
-    .replace("节点上的链与已有索引接不上", "The chain on the node doesn't match the existing index");
+  return NODE_ERROR_EN.reduce((text, [zh, en]) => text.replace(zh, en), raw);
 }
 
 function query(params: object): string {

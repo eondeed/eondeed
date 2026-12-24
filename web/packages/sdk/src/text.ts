@@ -16,6 +16,7 @@ const zh = {
     hourMin: (h: number, m: number) => `${h} 小时 ${m} 分`,
     dayHour: (d: number, h: number) => `${d} 天 ${h} 小时`,
   },
+  retention: { years: (n: string) => `${n} 年`, days: (n: number) => `${n} 天` },
   txType: { REGISTER: "登记", PAY: "转账", ISSUE: "签发", TRANSFER: "转让", REDEEM: "核销" },
   tier: { single: "单签", dual: "双签" },
   status: { active: "有效", redeemed: "已核销" },
@@ -47,6 +48,7 @@ const en: typeof zh = {
     hourMin: (h, m) => `${h} h ${m} min`,
     dayHour: (d, h) => `${d} d ${h} h`,
   },
+  retention: { years: (n) => (n === "1" ? "1 year" : `${n} years`), days: (n) => plural(n, "day") },
   txType: { REGISTER: "Register", PAY: "Payment", ISSUE: "Issue", TRANSFER: "Transfer", REDEEM: "Redeem" },
   tier: { single: "Single-signed", dual: "Dual-signed" },
   status: { active: "Active", redeemed: "Redeemed" },
@@ -80,3 +82,12 @@ export const API_ERROR_EN: Record<string, string> = {
   "交易 ID 无效": "Invalid transaction ID",
   "资产 ID 无效": "Invalid receipt ID",
 };
+
+/** 节点连不上时 rwascan 转来的原文里常见的几种。 */
+export const NODE_ERROR_EN: readonly (readonly [RegExp, string])[] = [
+  [/^(\S+) 内没有响应$/, "No response within $1"],
+  [/^无法连接节点 (\S+): /, "Can't reach node $1: "],
+  [/^节点返回了无法解析的响应（HTTP (\d+)）$/, "The node sent a response that couldn't be parsed (HTTP $1)"],
+  [/^结果无法解析: /, "The result couldn't be parsed: "],
+  [/节点上的链与已有索引接不上/, "The chain on the node doesn't match the existing index"],
+];

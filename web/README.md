@@ -3,13 +3,32 @@
 这里有两个应用：区块浏览器和桌面钱包。它们共用一套类型（`packages/sdk`）和一套组件（`packages/ui`）。
 
 ```
-packages/sdk      类型、浏览器接口的客户端、金额和哈希的格式化
-packages/ui       设计令牌和共用组件
+packages/sdk      类型、浏览器接口的客户端、金额和哈希的格式化、当前语言
+packages/ui       设计令牌、logo 和共用组件；brand/ 是 logo 的 SVG 原件
 apps/explorer     区块浏览器（Vite + React）
 apps/wallet       钱包界面（Vite + React）和 src-tauri/ 里的 Tauri 外壳
 ```
 
-颜色只有一条规则：青色是 ML-DSA-44 签名，靛蓝是 SLH-DSA 签名。单签仓单只有青色，双签仓单两种都有。
+## 颜色和 logo
+
+颜色都从 logo 来，定义在 `packages/ui/src/styles.css`，深浅两套：
+
+- 墨蓝做底和正文，主按钮用中性色（深色主题下暖白，浅色主题下墨蓝）。
+- 朱红只用在四处：logo、双签、当前导航项的图标、焦点框。
+- ML-DSA-44 签名是墨蓝灰，SLH-DSA 签名是朱红。单签仓单只有前一种，双签仓单两种都有。
+- 错误用玫红，并且总带图标，不与朱红混淆。
+
+logo 用 `@eondeed/ui` 的 `Mark`（只有图形）和 `Logo`（横版，中文界面带“恒契链”），不要另外画。保持等比，四周至少留图形高度的四分之一，不加阴影和描边，小尺寸只用 `Mark`。
+
+钱包图标改 `apps/wallet/src-tauri/icons/source.svg`，再用 `pnpm --filter @eondeed/wallet exec tauri icon src-tauri/icons/source.svg` 重新生成。它会多生成手机和 Windows 商店用的尺寸，仓库里只留 `tauri.conf.json` 列出的几个。
+
+## 中英文
+
+界面文字都在词典里：两个应用各有 `src/i18n/zh.tsx` 和 `en.tsx`，共用包在 `src/text.ts`。英文的类型取自中文，漏译一条类型检查就过不去；词典以外写了中文，`apps/wallet/src/language.test.ts` 会失败。
+
+默认跟随系统语言。浏览器把选择存在 `localStorage`，钱包存在 `settings.json`。
+
+钱包后台和节点的说明是中文的。后台按 `internal/walletapp/messages_en.go` 的对照表给每条说明附上英文，新加说明时要在表里补一条，测试会检查。表里没有的节点内部错误，英文界面会显示中文原文。
 
 ## 准备
 
@@ -56,7 +75,7 @@ go run ./cmd/rwascan --rpc http://127.0.0.1:8545 --static web/apps/explorer/dist
 钱包分三层，密钥只在最里面一层：
 
 ```
-界面（WebView）       不能联网，不能读写文件，只能调外壳的四个命令
+界面（WebView）       不能联网，不能读写文件，只能调外壳的四个命令，以及拖动和放大窗口
    ⇅ Tauri IPC
 外壳（Rust）          启动并看管钱包后台，来回转发消息，弹选文件的对话框
    ⇅ 标准输入输出，一行一条 JSON
