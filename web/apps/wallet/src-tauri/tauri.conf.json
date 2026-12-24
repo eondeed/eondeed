@@ -20,8 +20,10 @@
         "backgroundColor": "#0d1826",
         "width": 1240,
         "height": 820,
-        "minWidth": 1024,
-        "minHeight": 680
+        "minWidth": 960,
+        "minHeight": 600,
+        "center": true,
+        "preventOverflow": true
       }
     ],
     "security": {
