@@ -36,6 +36,7 @@ type Chain struct {
 	gen     *types.Genesis
 	genHash codec.Hash
 	genRoot codec.Hash
+	vals    *types.ValidatorSet
 	valHash codec.Hash
 	exec    *state.Executor
 	pool    *mempool.Pool
@@ -47,16 +48,20 @@ type Chain struct {
 	// 那样按高度可读，所以读索引时要同时知道它对应哪个链头。
 	indexMu sync.RWMutex
 
-	commitMu sync.Mutex // 串行化组块和提交
-	built    *builtBlock
+	commitMu sync.Mutex // 串行化组块、校验和提交
+	// cands 记住在当前链头之上组出或校验过的候选区块的执行结果，提交时不必
+	// 再执行一遍。一个高度可能有多个候选（共识换轮时），提交后清空。
+	cands map[codec.Hash]*candidate
 }
 
-// builtBlock 记住本节点刚组出的区块的执行结果，提交时不必再执行一遍。
-type builtBlock struct {
-	id  codec.Hash
+// candidate 是一个候选区块的执行结果。
+type candidate struct {
 	txs []*types.Tx
 	res *state.Result
 }
+
+// maxCandidates 限制同时记住的候选区块个数。
+const maxCandidates = 8
 
 // Open 在存储之上打开一条链。
 //
@@ -97,7 +102,9 @@ func Open(st *store.Store, gen *types.Genesis, cfg Config) (*Chain, error) {
 		gen:     gen,
 		genHash: gen.Hash(),
 		genRoot: genRes.StateRoot,
+		vals:    types.NewValidatorSet(gen.Validators),
 		valHash: types.ValidatorSetHash(gen.Validators),
+		cands:   map[codec.Hash]*candidate{},
 		exec:    state.NewExecutor(gen.ChainID, gen.Params, state.NewSigCache(cfg.SigCacheSize)),
 	}
 	head, ok, err := st.Head()
@@ -173,6 +180,9 @@ func (c *Chain) Genesis() *types.Genesis { return c.gen }
 // GenesisHash 返回创世哈希。
 func (c *Chain) GenesisHash() codec.Hash { return c.genHash }
 
+// Validators 返回验证者集合。目前集合在创世时固定。
+func (c *Chain) Validators() *types.ValidatorSet { return c.vals }
+
 // Executor 返回交易执行器。
 func (c *Chain) Executor() *state.Executor { return c.exec }
 
@@ -219,12 +229,22 @@ func (c *Chain) SubmitTx(raw []byte) (codec.Hash, error) {
 }
 
 // BuildBlock 在链头之上组一个新区块。交易从交易池按优先级取，
-// 逐笔在临时状态上试执行，区块只按字节数限制。
+// 逐笔在临时状态上试执行，区块只按字节数限制。区块携带链头区块的提交证书。
 func (c *Chain) BuildBlock(proposer types.Address, nowMs int64) (*types.Block, error) {
 	c.commitMu.Lock()
 	defer c.commitMu.Unlock()
 
 	head := c.Head()
+	var lastCommit []byte
+	if head.Height > 0 {
+		var err error
+		if lastCommit, err = c.st.Commit(head.Height); err != nil {
+			return nil, err
+		}
+		if lastCommit == nil {
+			return nil, fmt.Errorf("缺少高度 %d 的提交证书", head.Height)
+		}
+	}
 	o := state.NewOverlay(state.NewView(c.st, head.StateRoot))
 	txs := c.pool.Select(c.gen.Params.MaxBlockBytes, func(tx *types.Tx) error {
 		return c.exec.Apply(o, tx)
@@ -257,18 +277,66 @@ func (c *Chain) BuildBlock(proposer types.Address, nowMs int64) (*types.Block, e
 			StateRoot:          res.StateRoot,
 			ValidatorsHash:     c.valHash,
 			NextValidatorsHash: c.valHash,
-			LastCommitHash:     types.CommitHash(nil),
+			LastCommitHash:     types.CommitHash(lastCommit),
 			Proposer:           proposer,
 		},
-		Txs: raws,
+		Txs:        raws,
+		LastCommit: lastCommit,
 	}
-	c.built = &builtBlock{id: b.Header.ID(), txs: txs, res: res}
+	c.remember(b.Header.ID(), &candidate{txs: txs, res: res})
 	return b, nil
 }
 
-// ValidateBlock 独立检查一个区块能否接在当前链头之后：
-// 区块头各字段、字节限额、交易根，然后重放全部交易并比对状态根。
+func (c *Chain) remember(id codec.Hash, cand *candidate) {
+	if len(c.cands) >= maxCandidates {
+		for k := range c.cands {
+			delete(c.cands, k)
+			break
+		}
+	}
+	c.cands[id] = cand
+}
+
+// CheckBlock 校验一个候选区块能否接在当前链头之后，并记住执行结果。
+// 共识在给区块投票之前调用它。
+func (c *Chain) CheckBlock(b *types.Block) error {
+	c.commitMu.Lock()
+	defer c.commitMu.Unlock()
+	_, err := c.candidateFor(b)
+	return err
+}
+
+// candidateFor 返回区块的执行结果，没有记住的就现在校验。
+// 调用方持有 commitMu。
+func (c *Chain) candidateFor(b *types.Block) (*candidate, error) {
+	id := b.Header.ID()
+	head := c.Head()
+	// 区块 ID 只覆盖区块头。复用执行结果之前必须确认区块体确实是区块头
+	// 承诺的那一份，否则换掉交易的区块会借着相同的 ID 混进来。
+	if cand, ok := c.cands[id]; ok &&
+		b.Header.Height == head.Height+1 && b.Header.PrevHash == head.BlockID &&
+		types.TxRoot(b.Txs) == b.Header.TxRoot &&
+		types.CommitHash(b.LastCommit) == b.Header.LastCommitHash {
+		return cand, nil
+	}
+	txs, res, err := c.validateBlock(b)
+	if err != nil {
+		return nil, err
+	}
+	cand := &candidate{txs: txs, res: res}
+	c.remember(id, cand)
+	return cand, nil
+}
+
+// ValidateBlock 独立检查一个区块能否接在当前链头之后：区块头各字段、
+// 上一块的提交证书、字节限额、交易根，然后重放全部交易并比对状态根。
 func (c *Chain) ValidateBlock(b *types.Block) ([]*types.Tx, *state.Result, error) {
+	c.commitMu.Lock()
+	defer c.commitMu.Unlock()
+	return c.validateBlock(b)
+}
+
+func (c *Chain) validateBlock(b *types.Block) ([]*types.Tx, *state.Result, error) {
 	head := c.Head()
 	h := &b.Header
 	switch {
@@ -287,8 +355,23 @@ func (c *Chain) ValidateBlock(b *types.Block) ([]*types.Tx, *state.Result, error
 	case h.LastCommitHash != types.CommitHash(b.LastCommit):
 		return nil, nil, errors.New("提交证书哈希不符")
 	}
-	if !c.isValidator(h.Proposer) {
+	if _, ok := c.vals.Get(h.Proposer); !ok {
 		return nil, nil, errors.New("提议者不在验证者集合中")
+	}
+	// 第 1 块之前没有区块，证书必须为空。之后的每一块都必须带着上一块的
+	// 提交证书：它证明上一块确实得到了超过三分之二投票权的预提交。
+	if h.Height == 1 {
+		if len(b.LastCommit) != 0 {
+			return nil, nil, errors.New("第 1 块不应携带提交证书")
+		}
+	} else {
+		lc, err := types.DecodeCommit(b.LastCommit)
+		if err != nil {
+			return nil, nil, err
+		}
+		if err := c.vals.VerifyCommit(c.gen.ChainID, lc, head.Height, head.BlockID); err != nil {
+			return nil, nil, fmt.Errorf("上一块的提交证书无效: %w", err)
+		}
 	}
 	if b.TxBytes() > c.gen.Params.MaxBlockBytes {
 		return nil, nil, errors.New("区块超过字节上限")
@@ -314,44 +397,33 @@ func (c *Chain) ValidateBlock(b *types.Block) ([]*types.Tx, *state.Result, error
 	return txs, res, nil
 }
 
-func (c *Chain) isValidator(addr types.Address) bool {
-	for _, v := range c.gen.Validators {
-		if v.Operator == addr {
-			return true
-		}
-	}
-	return false
-}
-
-// CommitBlock 把区块接到链头并落盘。区块如果不是本节点刚组出的，先完整校验。
-// 区块、交易索引、状态树节点、新登记的公钥、仓单索引和链头记录在同一个批次里
-// 同步写入。
-func (c *Chain) CommitBlock(b *types.Block) error {
+// CommitBlock 把区块接到链头并落盘。commit 是这个区块自己的提交证书。
+// 区块如果没有在本节点组出或校验过，先完整校验。
+//
+// 区块、提交证书、交易索引、状态树节点、新登记的公钥、仓单索引和链头记录
+// 在同一个批次里同步写入，同时清掉这个高度的共识签名记录。
+func (c *Chain) CommitBlock(b *types.Block, commit *types.Commit) error {
 	c.commitMu.Lock()
 	defer c.commitMu.Unlock()
 
 	id := b.Header.ID()
-	head := c.Head()
-	var txs []*types.Tx
-	var res *state.Result
-	// 区块 ID 只覆盖区块头。复用执行结果之前必须确认区块体确实是区块头
-	// 承诺的那一份，否则换掉交易的区块会借着相同的 ID 混进来。
-	if c.built != nil && c.built.id == id &&
-		b.Header.Height == head.Height+1 && b.Header.PrevHash == head.BlockID &&
-		types.TxRoot(b.Txs) == b.Header.TxRoot &&
-		types.CommitHash(b.LastCommit) == b.Header.LastCommitHash {
-		txs, res = c.built.txs, c.built.res
-	} else {
-		var err error
-		txs, res, err = c.ValidateBlock(b)
-		if err != nil {
-			return fmt.Errorf("区块 %d 无效: %w", b.Header.Height, err)
-		}
+	if commit == nil {
+		return fmt.Errorf("区块 %d 没有提交证书", b.Header.Height)
 	}
-	c.built = nil
+	if err := c.vals.VerifyCommit(c.gen.ChainID, commit, b.Header.Height, id); err != nil {
+		return fmt.Errorf("区块 %d 的提交证书无效: %w", b.Header.Height, err)
+	}
+	cand, err := c.candidateFor(b)
+	if err != nil {
+		return fmt.Errorf("区块 %d 无效: %w", b.Header.Height, err)
+	}
+	txs, res := cand.txs, cand.res
+	c.cands = map[codec.Hash]*candidate{}
 
 	batch := c.st.NewBatch()
 	batch.PutBlock(b.Header.Height, id, b.Encode())
+	batch.PutCommit(b.Header.Height, commit.Encode())
+	batch.DeleteJournalThrough(b.Header.Height)
 	for i, tx := range txs {
 		batch.PutTxLocation(tx.ID(), store.TxLocation{Height: b.Header.Height, Index: uint32(i)})
 	}
@@ -400,6 +472,18 @@ func (c *Chain) BlockAt(height uint64) (*types.Block, error) {
 		return nil, ErrNotFound
 	}
 	return types.DecodeBlock(raw)
+}
+
+// CommitAt 返回指定高度区块的提交证书。
+func (c *Chain) CommitAt(height uint64) (*types.Commit, error) {
+	raw, err := c.st.Commit(height)
+	if err != nil {
+		return nil, err
+	}
+	if raw == nil {
+		return nil, ErrNotFound
+	}
+	return types.DecodeCommit(raw)
 }
 
 // BlockByID 按区块 ID 查区块。
@@ -543,8 +627,8 @@ type ReplayReport struct {
 }
 
 // Replay 把 src 里的区块从第 1 块起逐块在 dst 上重新校验并提交。
-// dst 必须是同一创世配置下的空链。每一块都会重新验签、重新执行并比对状态根，
-// 任何不一致都会让重放在该高度失败。
+// dst 必须是同一创世配置下的空链。每一块都会重新核对提交证书、重新验签、
+// 重新执行并比对状态根，任何不一致都会让重放在该高度失败。
 func Replay(src *store.Store, dst *Chain, progress func(height uint64)) (*ReplayReport, error) {
 	srcHead, ok, err := src.Head()
 	if err != nil {
@@ -569,7 +653,18 @@ func Replay(src *store.Store, dst *Chain, progress func(height uint64)) (*Replay
 		if err != nil {
 			return nil, fmt.Errorf("区块 %d 无法解码: %w", h, err)
 		}
-		if err := dst.CommitBlock(b); err != nil {
+		rawCommit, err := src.Commit(h)
+		if err != nil {
+			return nil, err
+		}
+		if rawCommit == nil {
+			return nil, fmt.Errorf("源数据缺少区块 %d 的提交证书", h)
+		}
+		commit, err := types.DecodeCommit(rawCommit)
+		if err != nil {
+			return nil, fmt.Errorf("区块 %d: %w", h, err)
+		}
+		if err := dst.CommitBlock(b, commit); err != nil {
 			return nil, err
 		}
 		rep.Blocks++

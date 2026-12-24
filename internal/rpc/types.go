@@ -8,6 +8,7 @@ import (
 	"errors"
 
 	"eondeed/internal/codec"
+	"eondeed/internal/consensus"
 	"eondeed/internal/smt"
 	"eondeed/internal/state"
 	"eondeed/internal/types"
@@ -27,6 +28,9 @@ const (
 	MethodAsset        = "asset_get"
 	MethodAssetHistory = "asset_history"
 	MethodAssetList    = "asset_list"
+
+	MethodConsensus = "consensus_state"
+	MethodNetInfo   = "net_info"
 )
 
 // 错误码。前四个是 JSON-RPC 2.0 规定的，后面是本项目自定义的。
@@ -59,6 +63,41 @@ type Status struct {
 	TimeMs       int64      `json:"time_ms"`
 	MempoolTxs   int        `json:"mempool_txs"`
 	MempoolBytes int        `json:"mempool_bytes"`
+	// Validators 是验证者个数，Peers 是本节点当前连着的节点个数。
+	Validators int `json:"validators"`
+	Peers      int `json:"peers"`
+}
+
+// ConsensusState 是 consensus_state 的结果：本节点正在进行的那个高度的共识状态。
+type ConsensusState struct {
+	consensus.Snapshot
+	// Validator 是本节点的验证者地址。只跟随、不投票的节点为 null。
+	Validator *types.Address `json:"validator"`
+}
+
+// Peer 描述一个对端节点。
+type Peer struct {
+	ID        string `json:"id"`
+	Addr      string `json:"addr,omitempty"`
+	Connected bool   `json:"connected"`
+	// Height 是对方最近一次通告的已确认高度。
+	Height uint64 `json:"height"`
+}
+
+// NetInfo 是 net_info 的结果。单节点运行、没有联网时 NodeID 为空。
+type NetInfo struct {
+	NodeID string   `json:"node_id"`
+	Listen []string `json:"listen"`
+	Peers  []Peer   `json:"peers"`
+}
+
+// Backend 是 RPC 需要、而链本身不知道的那部分节点信息。
+type Backend interface {
+	// BroadcastTx 把一笔已经进入本节点交易池的交易广播给其他节点。
+	BroadcastTx(raw []byte)
+	// ConsensusState 在共识尚未启动时返回 nil。
+	ConsensusState() *ConsensusState
+	NetInfo() NetInfo
 }
 
 // ChainParams 是 chain_params 的结果。
@@ -237,12 +276,24 @@ type BlockParam struct {
 
 // Block 是 block_get 的结果。
 type Block struct {
-	ID      codec.Hash     `json:"id"`
-	Header  types.Header   `json:"header"`
-	TxCount int            `json:"tx_count"`
-	TxBytes uint64         `json:"tx_bytes"`
-	TxIDs   []codec.Hash   `json:"txids"`
-	Raw     codec.HexBytes `json:"raw,omitempty"`
+	ID      codec.Hash   `json:"id"`
+	Header  types.Header `json:"header"`
+	TxCount int          `json:"tx_count"`
+	TxBytes uint64       `json:"tx_bytes"`
+	TxIDs   []codec.Hash `json:"txids"`
+	// Commit 是确认这个区块的提交证书的摘要。证书本身在下一个区块里。
+	Commit *BlockCommit   `json:"commit,omitempty"`
+	Raw    codec.HexBytes `json:"raw,omitempty"`
+}
+
+// BlockCommit 是一份提交证书的摘要。
+type BlockCommit struct {
+	// Round 是区块得到确认的轮次，0 表示第一轮就确认了。
+	Round   uint32          `json:"round"`
+	Signers []types.Address `json:"signers"`
+	// Power 是签名者的投票权之和，TotalPower 是全部验证者的投票权。
+	Power      uint64 `json:"power"`
+	TotalPower uint64 `json:"total_power"`
 }
 
 // StateProofParam 是 state_proof 的参数。Address 和 AssetID 给且只给一个，

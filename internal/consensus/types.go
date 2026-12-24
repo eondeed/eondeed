@@ -1,0 +1,231 @@
+// Package consensus 是共识的核心：一个不碰网络、时钟和磁盘的状态机。
+//
+// 算法是 Tendermint（Buchman、Kwon、Milosevic，arXiv 1807.04938）的算法 1。
+// 每个高度分若干轮，每轮三步：提议、预投票、预提交。一个区块在同一轮得到
+// 严格超过三分之二投票权的预提交就被确认。作恶的投票权不到三分之一时，
+// 两个诚实节点不会在同一高度确认不同的区块。
+//
+// 状态机的输入是提议、区块正文、投票、到期的定时器和已确认的区块，都由调用方
+// 传进来，同时传入当前时刻。输出是要发出的消息、要设置的定时器和确认结果，
+// 由调用方执行。所以同一串输入总是得到同一串输出，可以在内存里的仿真网络上
+// 反复重放各种故障场景，再接到真实网络上。
+//
+// 与论文的三点差别：
+//   - 提议只带区块 ID，正文另行传输。确认一个区块需要的是它的正文和足够的
+//     预提交，不要求持有提议者的签名。
+//   - 重新提议一个更早轮次里得到过足够预投票的区块时，提议附带那些预投票，
+//     没收到它们的节点也能跟上。
+//   - 论文假设消息终将送达。这里在长时间没有进展时重发自己的消息，
+//     并在看到落后的节点时把它所在那一轮的投票补发给它。
+package consensus
+
+import (
+	"errors"
+	"time"
+
+	"eondeed/internal/codec"
+	"eondeed/internal/types"
+)
+
+// Step 是一轮之内的阶段。
+type Step uint8
+
+const (
+	// StepNewHeight 表示上一块已确认，正在等本高度的开始时刻。
+	StepNewHeight Step = iota
+	// StepPropose 表示在等这一轮的提议。
+	StepPropose
+	// StepPrevote 表示已预投票，在等预投票的结果。
+	StepPrevote
+	// StepPrecommit 表示已预提交，在等预提交的结果。
+	StepPrecommit
+)
+
+// String 返回阶段名称。
+func (s Step) String() string {
+	switch s {
+	case StepNewHeight:
+		return "new-height"
+	case StepPropose:
+		return "propose"
+	case StepPrevote:
+		return "prevote"
+	case StepPrecommit:
+		return "precommit"
+	default:
+		return "unknown"
+	}
+}
+
+// Config 是共识的时间参数。它们只影响活性，不影响安全性，各节点可以不同。
+type Config struct {
+	ChainID string
+	// BlockInterval 是目标出块间隔：一个高度的第 0 轮最早在上一个高度的
+	// 第 0 轮开始之后这么久才开始。
+	BlockInterval time.Duration
+	// 三个阶段的等待时间。第 r 轮的等待时间是基础值加 r 倍的增量，
+	// 网络越慢，轮次越靠后，等得越久。
+	TimeoutPropose        time.Duration
+	TimeoutProposeDelta   time.Duration
+	TimeoutPrevote        time.Duration
+	TimeoutPrevoteDelta   time.Duration
+	TimeoutPrecommit      time.Duration
+	TimeoutPrecommitDelta time.Duration
+	// Rebroadcast 是没有进展时重发自己消息的间隔。
+	Rebroadcast time.Duration
+}
+
+// DefaultConfig 返回默认时间参数。
+func DefaultConfig(chainID string, blockInterval time.Duration) Config {
+	return Config{
+		ChainID:               chainID,
+		BlockInterval:         blockInterval,
+		TimeoutPropose:        3 * time.Second,
+		TimeoutProposeDelta:   time.Second,
+		TimeoutPrevote:        time.Second,
+		TimeoutPrevoteDelta:   500 * time.Millisecond,
+		TimeoutPrecommit:      time.Second,
+		TimeoutPrecommitDelta: 500 * time.Millisecond,
+		Rebroadcast:           2 * time.Second,
+	}
+}
+
+func scaled(base, delta time.Duration, round uint32) time.Duration {
+	return base + time.Duration(round)*delta
+}
+
+// App 是共识对链的全部要求。
+type App interface {
+	// Head 返回已确认的链头高度和区块 ID。
+	Head() (uint64, codec.Hash)
+	// BuildBlock 在链头之上组一个候选区块。
+	BuildBlock(proposer types.Address, nowMs int64) (*types.Block, error)
+	// CheckBlock 校验一个候选区块能否接在链头之后。
+	CheckBlock(b *types.Block) error
+	// CommitBlock 把区块连同它的提交证书接到链头并落盘。
+	CommitBlock(b *types.Block, c *types.Commit) error
+}
+
+// ErrConflict 表示本节点在同一个位置已经签过不同的内容。
+var ErrConflict = errors.New("consensus: 同一位置已签过不同的内容")
+
+// Signer 替本节点签署共识消息。
+//
+// 它必须保证两件事：签名返回之前，这条消息已经同步写到磁盘上；同一个位置
+// （同一高度、同一轮、同一阶段）不会签出两份不同的内容，包括进程重启之后。
+// 同一位置再次请求相同的内容时返回原来的签名，请求不同的内容时返回 ErrConflict。
+type Signer interface {
+	// Address 返回本节点的验证者地址。
+	Address() types.Address
+	// SignVote 给投票签名并填入 Signature。
+	SignVote(v *types.Vote) error
+	// SignProposal 给提议签名并填入 Signature。b 是被提议的区块，
+	// 与提议一起保存：只有一个验证者时，重启后没有别处可以取回它。
+	SignProposal(p *types.Proposal, b *types.Block) error
+	// Recover 返回本节点在该高度签过的全部消息，重启后用来恢复状态。
+	Recover(height uint64) (*Recovered, error)
+}
+
+// Recovered 是本节点在一个高度上签过的消息。
+type Recovered struct {
+	Votes     []*types.Vote
+	Proposals []SignedProposal
+}
+
+// SignedProposal 是本节点签过的一份提议和它的区块。
+type SignedProposal struct {
+	Proposal *types.Proposal
+	Block    *types.Block
+}
+
+// TimerKind 区分定时器的用途。
+type TimerKind uint8
+
+const (
+	// TimerNewHeight 到期时开始本高度的第 0 轮。
+	TimerNewHeight TimerKind = iota + 1
+	// TimerPropose 到期时还没收到提议，就投空的预投票。
+	TimerPropose
+	// TimerPrevote 到期时预投票还没有结果，就投空的预提交。
+	TimerPrevote
+	// TimerPrecommit 到期时这一轮没有确认区块，进入下一轮。
+	TimerPrecommit
+	// TimerRebroadcast 周期性到期，用来在没有进展时重发消息。
+	TimerRebroadcast
+)
+
+// Timer 标识一个定时器。到期时调用方把它原样交回 HandleTimeout，
+// 状态机靠高度和轮次判断它是否已经过时。
+type Timer struct {
+	Height uint64
+	Round  uint32
+	Kind   TimerKind
+}
+
+// Output 是状态机要求调用方执行的一个动作。
+type Output interface{ isOutput() }
+
+// SendProposal 要求广播一份提议。Block 是它的正文，调用方要能把正文
+// 提供给来取的节点。POL 是重新提议时附带的预投票。
+type SendProposal struct {
+	Proposal *types.Proposal
+	Block    *types.Block
+	POL      []*types.Vote
+}
+
+// SendVote 要求广播一张投票。
+type SendVote struct{ Vote *types.Vote }
+
+// StartTimer 要求在 After 之后把 Timer 交回 HandleTimeout。
+type StartTimer struct {
+	Timer Timer
+	After time.Duration
+}
+
+// Decided 通知一个区块已确认并已提交到链上。
+type Decided struct {
+	Block  *types.Block
+	Commit *types.Commit
+}
+
+// WantBlock 要求取回一个区块的正文，取到后交给 HandleBlock。
+// Holders 是已知持有它的验证者（提议者和给它投过票的）。
+type WantBlock struct {
+	Height  uint64
+	BlockID codec.Hash
+	Holders []types.Address
+}
+
+// Misbehavior 报告观察到一个验证者在同一位置发出了两份不同的消息。
+// 目前只记录，不处罚。
+type Misbehavior struct {
+	Validator types.Address
+	Height    uint64
+	Round     uint32
+	Kind      string // "proposal"、"prevote" 或 "precommit"
+	First     codec.Hash
+	Second    codec.Hash
+}
+
+func (SendProposal) isOutput() {}
+func (SendVote) isOutput()     {}
+func (StartTimer) isOutput()   {}
+func (Decided) isOutput()      {}
+func (WantBlock) isOutput()    {}
+func (Misbehavior) isOutput()  {}
+
+// Snapshot 是状态机当前状态的只读摘要，供查询和日志使用。
+type Snapshot struct {
+	Height      uint64        `json:"height"`
+	Round       uint32        `json:"round"`
+	Step        string        `json:"step"`
+	Proposer    types.Address `json:"proposer"`
+	LockedRound int32         `json:"locked_round"`
+	LockedBlock codec.Hash    `json:"locked_block"`
+	ValidRound  int32         `json:"valid_round"`
+	ValidBlock  codec.Hash    `json:"valid_block"`
+	// 当前轮已收到的预投票和预提交的投票权。
+	PrevotePower   uint64 `json:"prevote_power"`
+	PrecommitPower uint64 `json:"precommit_power"`
+	TotalPower     uint64 `json:"total_power"`
+}

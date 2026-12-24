@@ -23,8 +23,9 @@ const (
 )
 
 // 签名上下文字符串，对应 FIPS 204 和 FIPS 205 的 context 参数。
-// 交易签名和共识投票用不同的上下文，一种签名不能被拿去当另一种用。
+// 交易签名、共识投票和区块提议用不同的上下文，一种签名不能被拿去当另一种用。
 const (
-	CtxTx   = "rwa/v1/tx-sig"
-	CtxVote = "rwa/v1/vote-sig"
+	CtxTx       = "rwa/v1/tx-sig"
+	CtxVote     = "rwa/v1/vote-sig"
+	CtxProposal = "rwa/v1/proposal-sig"
 )

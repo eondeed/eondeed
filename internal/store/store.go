@@ -1,8 +1,10 @@
 // Package store 是节点的持久化层，底层为 Pebble。
 //
-// 一个区块带来的所有写入（区块本体、交易索引、新的状态树节点、新登记的
-// 公钥、仓单索引、链头记录）放在同一个批次里同步落盘。进程在任何时刻被杀掉，
-// 重启后看到的要么是提交前的完整状态，要么是提交后的完整状态。
+// 一个区块带来的所有写入（区块本体、提交证书、交易索引、新的状态树节点、
+// 新登记的公钥、仓单索引、链头记录）放在同一个批次里同步落盘。进程在任何时刻
+// 被杀掉，重启后看到的要么是提交前的完整状态，要么是提交后的完整状态。
+//
+// 共识签名记录（前缀 w）不走批次：每条记录在对应的消息发出之前单独同步落盘。
 package store
 
 import (
@@ -27,6 +29,8 @@ const (
 	prefixKeys      = 'k' // k + 地址 -> 账户公钥
 	prefixAssetHist = 'r' // r + 资产 ID + 版本(8) -> 交易 ID
 	prefixHolding   = 'o' // o + 持有人地址 + 资产 ID -> 空
+	prefixCommit    = 'c' // c + 高度(8) -> 该高度区块的提交证书
+	prefixJournal   = 'w' // w + 高度(8) + 名称 -> 本节点在该高度签过的共识消息
 )
 
 var (
@@ -128,6 +132,35 @@ func (s *Store) Genesis() ([]byte, error) { return s.get(keyGenesis) }
 // Block 返回指定高度的区块字节，没有时返回 nil。
 func (s *Store) Block(height uint64) ([]byte, error) {
 	return s.get(heightKey(prefixBlock, height))
+}
+
+// Commit 返回指定高度区块的提交证书字节，没有时返回 nil。
+func (s *Store) Commit(height uint64) ([]byte, error) {
+	return s.get(heightKey(prefixCommit, height))
+}
+
+func journalKey(height uint64, name string) []byte {
+	return append(heightKey(prefixJournal, height), name...)
+}
+
+// PutJournal 同步写入一条共识签名记录。返回后记录已在磁盘上。
+// 调用方必须在把对应的消息发到网络之前调用它。
+func (s *Store) PutJournal(height uint64, name string, value []byte) error {
+	if err := s.db.Set(journalKey(height, name), value, pebble.Sync); err != nil {
+		return fmt.Errorf("store: 写入签名记录失败: %w", err)
+	}
+	return nil
+}
+
+// Journal 返回本节点在指定高度的全部签名记录，按名称排序。
+func (s *Store) Journal(height uint64) (names []string, values [][]byte, err error) {
+	lower := heightKey(prefixJournal, height)
+	err = s.scan(lower, prefixEnd(lower), func(key, value []byte) bool {
+		names = append(names, string(key[len(lower):]))
+		values = append(values, append([]byte(nil), value...))
+		return true
+	})
+	return names, values, err
 }
 
 // BlockHeight 按区块 ID 查高度。
@@ -294,6 +327,21 @@ func (b *Batch) PutBlock(height uint64, id codec.Hash, raw []byte) {
 	var hb [8]byte
 	binary.BigEndian.PutUint64(hb[:], height)
 	_ = b.b.Set(hashKey(prefixBlockHash, id[:]), hb[:], nil)
+}
+
+// PutCommit 保存指定高度区块的提交证书。
+func (b *Batch) PutCommit(height uint64, raw []byte) {
+	_ = b.b.Set(heightKey(prefixCommit, height), raw, nil)
+}
+
+// DeleteJournalThrough 删除不高于 height 的全部共识签名记录。
+// 区块提交之后，这个高度的签名记录不再需要。
+func (b *Batch) DeleteJournalThrough(height uint64) {
+	if height == ^uint64(0) {
+		_ = b.b.DeleteRange([]byte{prefixJournal}, []byte{prefixJournal + 1}, nil)
+		return
+	}
+	_ = b.b.DeleteRange([]byte{prefixJournal}, heightKey(prefixJournal, height+1), nil)
 }
 
 // PutTxLocation 记录交易所在的高度和下标。

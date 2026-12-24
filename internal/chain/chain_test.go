@@ -47,6 +47,7 @@ type env struct {
 	c        *Chain
 	gen      *types.Genesis
 	proposer types.Address
+	cons     *crypto.Signer // 唯一验证者的共识密钥
 	now      int64
 }
 
@@ -86,7 +87,18 @@ func newEnvParams(t *testing.T, params types.Params, funded, registered []*actor
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &env{t: t, st: st, c: c, gen: gen, proposer: op.addr, now: 2_000}
+	return &env{t: t, st: st, c: c, gen: gen, proposer: op.addr, cons: cons, now: 2_000}
+}
+
+// commitFor 让唯一的验证者给区块签出提交证书。
+func (e *env) commitFor(b *types.Block) *types.Commit {
+	e.t.Helper()
+	c, err := types.SignCommit(testChainID, b.Header.Height, 0, b.Header.ID(),
+		map[types.Address]*crypto.Signer{e.proposer: e.cons})
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return c
 }
 
 // mine 出一个块并返回它。
@@ -97,7 +109,7 @@ func (e *env) mine() *types.Block {
 	if err != nil {
 		e.t.Fatal(err)
 	}
-	if err := e.c.CommitBlock(b); err != nil {
+	if err := e.c.CommitBlock(b, e.commitFor(b)); err != nil {
 		e.t.Fatal(err)
 	}
 	return b
@@ -436,7 +448,7 @@ func TestInvalidBlocksRejected(t *testing.T) {
 			t.Fatal(err)
 		}
 		f(b)
-		if err := e.c.CommitBlock(b); err == nil {
+		if err := e.c.CommitBlock(b, e.commitFor(b)); err == nil {
 			t.Fatalf("%s：无效区块被提交了", name)
 		}
 		if e.c.Head() != head {
@@ -460,7 +472,7 @@ func TestInvalidBlocksRejected(t *testing.T) {
 	mutate("塞入证书但哈希为零", func(b *types.Block) { b.LastCommit = []byte{1} })
 
 	// 没改动的区块仍然可以提交。
-	if err := e.c.CommitBlock(good); err != nil {
+	if err := e.c.CommitBlock(good, e.commitFor(good)); err != nil {
 		t.Fatalf("有效区块应可提交: %v", err)
 	}
 	if e.account(bob.addr).Balance != 10 {
@@ -529,7 +541,7 @@ func TestBlockByteLimit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e := &env{t: t, st: st, c: c, gen: gen, proposer: op.addr, now: 2_000}
+	e := &env{t: t, st: st, c: c, gen: gen, proposer: op.addr, cons: cons, now: 2_000}
 	for _, a := range actors {
 		e.mustSubmit(e.registerTx(a))
 	}

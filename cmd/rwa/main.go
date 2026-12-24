@@ -91,7 +91,9 @@ func usage() {
   status                     链头高度、状态根和交易池
   account <名字或地址>       余额、Nonce 和登记状态
   tx <交易 ID>               交易状态和回执
-  block [高度]               区块头和交易列表，省略高度时取链头
+  block [高度]               区块头、交易列表和提交证书，省略高度时取链头
+  consensus                  节点正在进行的那个高度的共识状态
+  peers                      节点连着哪些节点，各自到了什么高度
 
 状态证明:
   proof get <名字或地址> [--height H] [--out 文件]
@@ -133,6 +135,10 @@ func (a *app) run(cmd string, args []string) error {
 		return a.tx(args)
 	case "block":
 		return a.block(args)
+	case "consensus":
+		return a.consensus()
+	case "peers":
+		return a.peers()
 	case "proof":
 		return a.proof(args)
 	case "asset":
@@ -475,6 +481,62 @@ func (a *app) status() error {
 	fmt.Printf("状态根      %s\n", s.StateRoot)
 	fmt.Printf("链头时间    %s\n", time.UnixMilli(s.TimeMs).Format(time.RFC3339))
 	fmt.Printf("交易池      %d 笔，%d 字节\n", s.MempoolTxs, s.MempoolBytes)
+	fmt.Printf("验证者      %d 个\n", s.Validators)
+	fmt.Printf("已连接节点  %d 个\n", s.Peers)
+	return nil
+}
+
+func (a *app) consensus() error {
+	var s rpc.ConsensusState
+	if err := a.client().Call(rpc.MethodConsensus, nil, &s); err != nil {
+		return err
+	}
+	if a.jsonOut {
+		return a.printJSON(s)
+	}
+	role := "只跟随，不投票"
+	if s.Validator != nil {
+		role = "验证者 " + s.Validator.String()
+	}
+	fmt.Printf("本节点      %s\n", role)
+	fmt.Printf("高度        %d\n", s.Height)
+	fmt.Printf("轮次        %d\n", s.Round)
+	fmt.Printf("阶段        %s\n", s.Step)
+	fmt.Printf("本轮提议者  %s\n", s.Proposer)
+	fmt.Printf("预投票      %d / %d\n", s.PrevotePower, s.TotalPower)
+	fmt.Printf("预提交      %d / %d\n", s.PrecommitPower, s.TotalPower)
+	if s.LockedRound >= 0 {
+		fmt.Printf("锁定        第 %d 轮的区块 %s\n", s.LockedRound, s.LockedBlock)
+	} else {
+		fmt.Printf("锁定        无\n")
+	}
+	return nil
+}
+
+func (a *app) peers() error {
+	var info rpc.NetInfo
+	if err := a.client().Call(rpc.MethodNetInfo, nil, &info); err != nil {
+		return err
+	}
+	if a.jsonOut {
+		return a.printJSON(info)
+	}
+	if info.NodeID == "" {
+		fmt.Println("节点没有联网（单节点运行）")
+		return nil
+	}
+	fmt.Printf("本节点      %s\n", info.NodeID)
+	for _, l := range info.Listen {
+		fmt.Printf("监听        %s\n", l)
+	}
+	fmt.Printf("对端节点    %d 个\n", len(info.Peers))
+	for _, p := range info.Peers {
+		state := "未连接"
+		if p.Connected {
+			state = "已连接"
+		}
+		fmt.Printf("  %s  %s  高度 %-6d %s\n", p.ID, state, p.Height, p.Addr)
+	}
 	return nil
 }
 
@@ -570,6 +632,13 @@ func (a *app) block(args []string) error {
 	fmt.Printf("提议者      %s\n", h.Proposer)
 	fmt.Printf("交易根      %s\n", h.TxRoot)
 	fmt.Printf("状态根      %s\n", h.StateRoot)
+	fmt.Printf("上块证书    %s\n", h.LastCommitHash)
+	if c := b.Commit; c != nil {
+		fmt.Printf("确认        第 %d 轮，%d 个验证者签名，投票权 %d / %d\n", c.Round, len(c.Signers), c.Power, c.TotalPower)
+		for _, v := range c.Signers {
+			fmt.Printf("  签名者    %s\n", v)
+		}
+	}
 	fmt.Printf("交易        %d 笔，%d 字节\n", b.TxCount, b.TxBytes)
 	for i, id := range b.TxIDs {
 		fmt.Printf("  %-4d %s\n", i, id)

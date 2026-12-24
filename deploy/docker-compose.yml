@@ -1,0 +1,70 @@
+# 四个验证者的本机测试网。
+#
+# 节点目录由 `rwad testnet --hosts 10.77.0.10,10.77.0.11,10.77.0.12,10.77.0.13`
+# 生成，放在 RWA_TESTNET_DIR 下（node0 到 node3）。目录里是创世文件、密钥和配置，
+# 以只读方式挂进容器；链的数据放在命名卷里，容器重建后仍在。
+#
+# 环境变量：
+#   RWA_TESTNET_DIR   节点目录所在的路径（必填）
+#   RWA_RPC_PORT0 到 RWA_RPC_PORT3   各节点的 RPC 在宿主机上的端口，
+#                     默认 18545 到 18548，只监听 127.0.0.1
+#
+# 每个容器有固定的地址，并带 NET_ADMIN 权限，以便在容器里用 iptables 制造分区。
+name: rwa-testnet
+
+x-node: &node
+  image: rwa-node:local
+  cap_add: [NET_ADMIN]
+  cpus: 4
+  mem_limit: 4g
+  stop_grace_period: 5s
+
+services:
+  node0:
+    <<: *node
+    command: ["start", "--home", "/node", "--data", "/data", "--rpc", "0.0.0.0:8545"]
+    volumes:
+      - ${RWA_TESTNET_DIR:?需要设置 RWA_TESTNET_DIR}/node0:/node:ro
+      - data0:/data
+    ports: ["127.0.0.1:${RWA_RPC_PORT0:-18545}:8545"]
+    networks:
+      rwanet: {ipv4_address: 10.77.0.10}
+  node1:
+    <<: *node
+    command: ["start", "--home", "/node", "--data", "/data", "--rpc", "0.0.0.0:8545"]
+    volumes:
+      - ${RWA_TESTNET_DIR}/node1:/node:ro
+      - data1:/data
+    ports: ["127.0.0.1:${RWA_RPC_PORT1:-18546}:8545"]
+    networks:
+      rwanet: {ipv4_address: 10.77.0.11}
+  node2:
+    <<: *node
+    command: ["start", "--home", "/node", "--data", "/data", "--rpc", "0.0.0.0:8545"]
+    volumes:
+      - ${RWA_TESTNET_DIR}/node2:/node:ro
+      - data2:/data
+    ports: ["127.0.0.1:${RWA_RPC_PORT2:-18547}:8545"]
+    networks:
+      rwanet: {ipv4_address: 10.77.0.12}
+  node3:
+    <<: *node
+    command: ["start", "--home", "/node", "--data", "/data", "--rpc", "0.0.0.0:8545"]
+    volumes:
+      - ${RWA_TESTNET_DIR}/node3:/node:ro
+      - data3:/data
+    ports: ["127.0.0.1:${RWA_RPC_PORT3:-18548}:8545"]
+    networks:
+      rwanet: {ipv4_address: 10.77.0.13}
+
+volumes:
+  data0:
+  data1:
+  data2:
+  data3:
+
+networks:
+  rwanet:
+    ipam:
+      config:
+        - subnet: 10.77.0.0/24

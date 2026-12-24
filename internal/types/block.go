@@ -12,9 +12,9 @@ const BlockVersion = 1
 
 // Header 是区块头。区块 ID 是它的规范编码的哈希。
 //
-// ValidatorsHash、NextValidatorsHash 和 LastCommitHash 在单节点阶段没有实际
-// 作用，从第一版起就放进区块头，是为了以后加入多节点共识和验证者集合变更时
-// 不必改区块格式。
+// LastCommitHash 是区块携带的上一块提交证书的哈希。ValidatorsHash 和
+// NextValidatorsHash 目前总是相等：验证者集合在创世时固定。两个字段都放进
+// 区块头，是为了以后加入验证者集合变更时不必改区块格式。
 type Header struct {
 	_                  struct{}   `cbor:",toarray"`
 	Version            uint8      `json:"version"`

@@ -53,6 +53,7 @@ type env struct {
 	c        *chain.Chain
 	params   types.Params
 	proposer types.Address
+	cons     *crypto.Signer
 	now      int64
 }
 
@@ -79,7 +80,7 @@ func newEnv(t *testing.T, actors ...*actor) *env {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &env{t: t, c: c, params: gen.Params, proposer: op.addr, now: 2_000}
+	return &env{t: t, c: c, params: gen.Params, proposer: op.addr, cons: cons, now: 2_000}
 }
 
 // send 用发送者的下一个 Nonce 签一笔付最低手续费的交易并提交。
@@ -122,7 +123,12 @@ func (e *env) mine() {
 	if err != nil {
 		e.t.Fatal(err)
 	}
-	if err := e.c.CommitBlock(b); err != nil {
+	commit, err := types.SignCommit(chainID, b.Header.Height, 0, b.Header.ID(),
+		map[types.Address]*crypto.Signer{e.proposer: e.cons})
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	if err := e.c.CommitBlock(b, commit); err != nil {
 		e.t.Fatal(err)
 	}
 }

@@ -105,7 +105,8 @@ func (e *env) blockWith(txs ...*types.Tx) *types.Block {
 func (e *env) mustRejectBlock(name string, tx *types.Tx, want error) {
 	e.t.Helper()
 	head := e.c.Head()
-	err := e.c.CommitBlock(e.blockWith(tx))
+	bad := e.blockWith(tx)
+	err := e.c.CommitBlock(bad, e.commitFor(bad))
 	if err == nil {
 		e.t.Fatalf("%s：含无效交易的区块被提交了", name)
 	}

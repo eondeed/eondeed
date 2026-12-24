@@ -35,10 +35,15 @@ type response struct {
 
 // Server 把链的查询和交易提交暴露为 JSON-RPC。
 type Server struct {
-	c   *chain.Chain
-	lim *limiter
-	log *slog.Logger
+	c       *chain.Chain
+	backend Backend
+	lim     *limiter
+	log     *slog.Logger
 }
+
+// SetBackend 接上节点的共识和网络信息。不设置时相关方法返回空结果，
+// 提交的交易也只进本节点的交易池。
+func (s *Server) SetBackend(b Backend) { s.backend = b }
 
 // NewServer 创建服务。ratePerSec 是每个来源地址每秒允许的请求数，
 // 0 表示不限。
@@ -156,6 +161,9 @@ func (s *Server) dispatch(method string, params json.RawMessage) (any, *Error) {
 			// 交易被拒绝的原因直接告诉提交者。
 			return nil, &Error{CodeTxRejected, err.Error()}
 		}
+		if s.backend != nil {
+			s.backend.BroadcastTx(p.Tx)
+		}
 		return SubmitResult{TxID: id}, nil
 	case MethodTx:
 		var p TxParam
@@ -195,6 +203,25 @@ func (s *Server) dispatch(method string, params json.RawMessage) (any, *Error) {
 			return nil, e
 		}
 		return s.assetList(p)
+	case MethodConsensus:
+		if s.backend != nil {
+			if st := s.backend.ConsensusState(); st != nil {
+				return st, nil
+			}
+		}
+		return nil, &Error{CodeNotFound, "共识尚未启动"}
+	case MethodNetInfo:
+		info := NetInfo{}
+		if s.backend != nil {
+			info = s.backend.NetInfo()
+		}
+		if info.Listen == nil {
+			info.Listen = []string{}
+		}
+		if info.Peers == nil {
+			info.Peers = []Peer{}
+		}
+		return info, nil
 	default:
 		return nil, &Error{CodeMethodNotFound, "未知方法 " + method}
 	}
@@ -203,7 +230,17 @@ func (s *Server) dispatch(method string, params json.RawMessage) (any, *Error) {
 func (s *Server) status() Status {
 	head := s.c.Head()
 	n, b := s.c.Pool().Stats()
+	peers := 0
+	if s.backend != nil {
+		for _, p := range s.backend.NetInfo().Peers {
+			if p.Connected {
+				peers++
+			}
+		}
+	}
 	return Status{
+		Validators:   s.c.Validators().Len(),
+		Peers:        peers,
 		ChainID:      s.c.Genesis().ChainID,
 		GenesisHash:  s.c.GenesisHash(),
 		Height:       head.Height,
@@ -295,6 +332,16 @@ func (s *Server) block(p BlockParam) (any, *Error) {
 			return nil, s.internal(err)
 		}
 		out.TxIDs = append(out.TxIDs, tx.ID())
+	}
+	if cm, err := s.c.CommitAt(b.Header.Height); err == nil {
+		vals := s.c.Validators()
+		bc := &BlockCommit{Round: cm.Round, Power: cm.Power(vals), TotalPower: vals.TotalPower()}
+		for _, sig := range cm.Sigs {
+			bc.Signers = append(bc.Signers, sig.Validator)
+		}
+		out.Commit = bc
+	} else if !errors.Is(err, chain.ErrNotFound) {
+		return nil, s.internal(err)
 	}
 	if p.Raw {
 		out.Raw = b.Encode()

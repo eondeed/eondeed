@@ -1,4 +1,4 @@
-# 端到端验收脚本的公共部分，由 m1_e2e.sh 和 m2_e2e.sh 引用，不单独执行。
+# 端到端验收脚本的公共部分，由 m1_e2e.sh、m2_e2e.sh 和 m3_e2e.sh 引用，不单独执行。
 #
 # 引用前先设置 E2E_NAME（用于临时目录名）。引用后可以使用：
 #   $ROOT $WORK $NODE_HOME $PORT，以及 step、ok、fail、field、rwa、rwad、
