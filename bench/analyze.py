@@ -349,10 +349,25 @@ def make_figures(agg, out):
             ("ledger_bytes_per_tx", "每笔交易占的账本（含区块头和提交证书）", "字节", 1, None),
         ], path=out / f"bytes-{tag}", title="字节开销", where=where, **common))
 
+        # 固定到达率下没跟上的配置圈出来：它们的确认时间是排队排出来的。
+        over = cond[cond["sent_tps_mean"] < 0.95 * rate] if rate > 0 else cond.iloc[0:0]
+
+        def ring(metric):
+            def draw(ax, single):
+                if single:
+                    return
+                for _, r in over.iterrows():
+                    ax.plot([r["share"]], [r[f"{metric}_mean"]], marker="o", markersize=15, markerfacecolor="none",
+                            markeredgecolor=INK2, markeredgewidth=1.2, linestyle="none", zorder=5)
+            return draw
+
+        latency_note = note
+        if not over.empty:
+            latency_note += f"圈出的点没有达到每秒 {fmt(rate)} 笔，确认时间反映的是排队。"
         made.append(figure([
-            ("latency_p50", "确认时间 P50", "毫秒", 1, None),
-            ("latency_p95", "确认时间 P95", "毫秒", 1, None),
-        ], path=out / f"latency-{tag}", title="从提交到确认", where=where, **common))
+            ("latency_p50", "确认时间 P50", "毫秒", 1, ring("latency_p50")),
+            ("latency_p95", "确认时间 P95", "毫秒", 1, ring("latency_p95")),
+        ], path=out / f"latency-{tag}", title="从提交到确认", where=where, **{**common, "note": latency_note}))
 
         def target(ax, single):
             if rate > 0:
@@ -481,7 +496,7 @@ def overloaded(cond, rate):
             for _, r in rows.sort_values(["group", "share"]).iterrows()]
 
 
-def make_tables(runs, agg, probe_max, set_aside):
+def make_tables(runs, agg, probe_max, set_aside, excluded=()):
     out = ["# 实验结果汇总", ""]
     out.append(f"共 {len(runs)} 次运行，{runs['nodes'].iloc[0]} 个节点，测量窗口 {fmt(runs['duration_s'].iloc[0])} 秒。"
                "表里的数是同一配置各轮的均值，± 后面是标准差。")
@@ -510,6 +525,10 @@ def make_tables(runs, agg, probe_max, set_aside):
         else:
             line += "。"
         out.append(line)
+    if excluded:
+        out.append("")
+        out.append("另有一些运行没有计入汇总：" + "、".join(f"{name}/ 下 {n} 次" for name, n in excluded)
+                   + "。原因写在各目录的“说明.txt”里。")
     changed = runs[runs["blocks_after_round_0"] > 0]
     if len(changed):
         out.append("")
@@ -586,6 +605,16 @@ def make_tables(runs, agg, probe_max, set_aside):
             out.append(md_table(["长期仓单占比"] + [name for _, name in cols] + ["签名字节：算式 / 实测"], rows))
             out += ["", "算式是 2,420 + 7,856 × 占比。实测按窗口内确认的交易计，窗口里双签交易的实际占比与名义占比"
                     "有一点出入，窗口越长越接近。"]
+            # 固定到达率下，对比的两边有一边没跟上时，延迟和吞吐的差别不是同一负载下的差别。
+            if rate > 0:
+                lagging = []
+                for s in sorted(shared):
+                    for name, tbl in (("B 组", b), ("C 组", cc)):
+                        if tbl.loc[s, "sent_tps_mean"] < 0.95 * rate:
+                            lagging.append(f"{fmt(s)}% 这一行的 {name}")
+                if lagging:
+                    out += ["", "**" + "、".join(lagging) + f"没有达到每秒 {fmt(rate)} 笔。** 这样的行里，P50、P95 和确认吞吐"
+                            "两栏比的是“一边跟得上、一边跟不上”，不是同一负载下的延迟和吞吐；字节和验签时间各栏不受影响。"]
     return "\n".join(out) + "\n"
 
 
@@ -607,7 +636,13 @@ def main():
     runs.to_csv(out / "runs.csv", index=False)
     agg = aggregate(runs)
     agg.to_csv(out / "summary.csv", index=False)
-    (out / "tables.md").write_text(make_tables(runs, agg, probe_max, set_aside), encoding="utf-8")
+    # 除了受干扰被替换的，结果目录里以下划线开头的子目录放的也是不计入汇总的运行。
+    excluded = []
+    for d in sorted(q for q in root.glob("_*") if q.is_dir() and q.name != "_disturbed"):
+        n = len(list(d.glob("*/summary.json")))
+        if n:
+            excluded.append((d.name, n))
+    (out / "tables.md").write_text(make_tables(runs, agg, probe_max, set_aside, excluded), encoding="utf-8")
     figures = make_figures(agg, out)
 
     print(f"汇总了 {len(runs)} 次运行，{len(agg)} 种配置")

@@ -275,6 +275,31 @@ wait_height "$TARGET" 120 "${NODES[@]}" || fail "恢复后 120 秒内四个节�
 same_block "$TARGET" "${NODES[@]}" >/dev/null
 ok "恢复后 $((SECONDS - HEALED)) 秒内四个节点都确认到高度 $TARGET，区块相同"
 
+step "四个节点同时强杀，只回来三个：缺哪一个都继续出块"
+# 全体停机后，正在进行的那个高度只能靠各节点磁盘上的签名记录接着走：自己签过
+# 的票、预提交时存下的区块正文和预投票。缺席的正好是那个区块的提议者时，正文
+# 只在别的节点的签名记录里。四个节点轮流缺席一次。
+for missing in "${NODES[@]}"; do
+  H="$(max_height "${NODES[@]}")"
+  dc kill -s KILL node0 node1 node2 node3 >/dev/null 2>&1
+  BACK=()
+  for i in "${NODES[@]}"; do
+    [[ "$i" == "$missing" ]] && continue
+    dc start "node$i" >/dev/null 2>&1
+    BACK+=("$i")
+  done
+  for i in "${BACK[@]}"; do wait_rpc "$i"; done
+  # 连着四个高度里必有一个轮到缺席的节点提议，要换轮才能过去。
+  wait_height $((H + 4)) 120 "${BACK[@]}" ||
+    fail "四个节点同时停下后只启动了 node${BACK[*]}，120 秒内没有确认到高度 $((H + 4))（停机前是 $H）"
+  dc start "node$missing" >/dev/null 2>&1
+  wait_rpc "$missing"
+  TARGET="$(max_height "${BACK[@]}")"
+  wait_height "$TARGET" 90 "${NODES[@]}" || fail "node$missing 回来后 90 秒内没有追到高度 $TARGET（停在 $(height "$missing")）"
+  same_block "$TARGET" "${NODES[@]}" >/dev/null
+done
+ok "四次全体强杀，每次缺一个不同的节点：其余三个都从停下的地方接着出块，缺席的节点回来后追上，确认到高度 $TARGET"
+
 step "强杀并重启：签名记录在磁盘上，重启后不会对同一位置签出不同内容"
 for i in 1 2 0 3; do
   dc kill -s KILL "node$i" >/dev/null 2>&1
