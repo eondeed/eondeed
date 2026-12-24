@@ -19,10 +19,15 @@ type Client struct {
 
 // NewClient 创建指向 url 的客户端。连接会被复用；压测工具并发提交时
 // 同时打开的连接多，所以空闲连接的上限比标准库的默认值（2）高。
+//
+// 节点会关掉空闲 15 秒的连接（cmd/rwad 里 RPC 服务的 ReadTimeout）。客户端
+// 这边空闲的连接要更早丢掉：隔着 Docker 的端口转发，节点关连接的消息不一定
+// 及时传到，再用这样的连接发 POST 会得到 EOF，而标准库不会自动重发 POST。
 func NewClient(url string) *Client {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	tr.MaxIdleConns = 512
 	tr.MaxIdleConnsPerHost = 256
+	tr.IdleConnTimeout = 10 * time.Second
 	return &Client{url: url, http: &http.Client{Timeout: 15 * time.Second, Transport: tr}}
 }
 
