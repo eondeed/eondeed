@@ -330,6 +330,7 @@ export const zh = {
     votes: "参与投票",
     follows: "只跟随，不投票",
     id: "节点 ID",
+    noId: "无（单节点运行，没有联网）",
     latency: "应答耗时",
     ms: (n: number) => `${n} 毫秒`,
     uptime: "已运行",

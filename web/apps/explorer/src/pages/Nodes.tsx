@@ -99,9 +99,14 @@ function NodeCard({ n, top }: { n: NodeInfo; top: number }) {
             )}
             {n.net && (
               <Row label={t.id}>
-                <span className="font-mono text-[0.86em]" title={n.net.node_id}>
-                  {shortHash(n.net.node_id, 10, 8)}
-                </span>
+                {/* 单节点运行、没有联网时，节点返回的 ID 是空的。 */}
+                {n.net.node_id ? (
+                  <span className="font-mono text-[0.86em]" title={n.net.node_id}>
+                    {shortHash(n.net.node_id, 10, 8)}
+                  </span>
+                ) : (
+                  <span className="text-fg-3">{t.noId}</span>
+                )}
               </Row>
             )}
             <Row label={t.latency}>

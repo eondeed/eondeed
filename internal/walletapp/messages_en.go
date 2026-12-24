@@ -87,7 +87,7 @@ var messagesEN = [][2]string{
 	{"手工给出的状态根", "The state root you entered"},
 	{"节点 %s 上高度 %d 的区块头", "Block header at height {2} on node {1}"},
 	{"校验失败：%v", "Check failed: {1}"},
-	{"校验失败：证明里的状态根与给出的状态根不同", "Check failed: the state root in the proof differs from the one you entered"},
+	{"校验失败：证据里的状态根与给出的状态根不同", "Check failed: the state root in the evidence differs from the one you entered"},
 	{"校验失败：证明里的状态根与节点上高度 %d 的区块头不同", "Check failed: the state root in the proof differs from the node's block header at height {1}"},
 	{"高度 0 没有区块头可比对，请给出创世状态根", "Height 0 has no block header to compare with. Enter the genesis state root"},
 	{"资产 ID 和资料包文件至少给一个", "Give a receipt ID or a document package file"},

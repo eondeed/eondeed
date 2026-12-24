@@ -317,6 +317,22 @@ func TestWalletFlow(t *testing.T) {
 	if rep2, err := svc.Audit(AuditRequest{File: bundle}); err != nil || len(rep2.Steps) != 3 {
 		t.Fatalf("证据包应能再次核验: %v", err)
 	}
+	// 给了状态根就一定要比对，不管证据是刚从节点取的还是文件里的。
+	last := rep.Asset.Height
+	for _, req := range []AuditRequest{{AssetID: longID, Height: &last}, {File: bundle}} {
+		req.Root = rep.StateRoot.String()
+		if ok, err := svc.Audit(req); err != nil || !ok.Valid || ok.StateRoot != rep.StateRoot {
+			t.Fatalf("状态根对得上时审计应通过: %v %+v", err, req)
+		}
+		req.Root = codec.Sum("x", nil).String()
+		if _, err := svc.Audit(req); code(err) != CodeCheckFailed {
+			t.Fatalf("状态根对不上时审计不能通过，得到 %v %+v", err, req)
+		}
+		req.Root = "zz"
+		if _, err := svc.Audit(req); code(err) != CodeInvalid {
+			t.Fatalf("状态根格式不对应报 invalid，得到 %v %+v", err, req)
+		}
+	}
 
 	// 状态证明：取、存、再校验。
 	proofFile := filepath.Join(e.home, "proof.json")
