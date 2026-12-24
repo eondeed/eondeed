@@ -20,7 +20,7 @@ $app = Start-Process $main -PassThru
 Start-Sleep 15
 $app.Refresh()
 if ($app.HasExited) { throw "应用启动后退出了" }
-if ($app.MainWindowTitle -ne "EonDeed") { throw "窗口标题是“$($app.MainWindowTitle)”" }
+if ($app.MainWindowTitle -ne "EonDeed") { throw "窗口标题不对：$($app.MainWindowTitle)" }
 $backend = @(Get-CimInstance Win32_Process -Filter "Name='rwa.exe'")
 if ($backend.Count -ne 1 -or $backend[0].ParentProcessId -ne $app.Id) { throw "应用没有启动钱包后台" }
 if ((Get-Process -Id $backend[0].ProcessId).MainWindowHandle -ne 0) { throw "钱包后台弹出了命令行窗口" }
