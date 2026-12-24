@@ -154,16 +154,21 @@ type Summary struct {
 	CPUMsPerTx     float64 `json:"cpu_ms_per_tx"`
 	DiskGrowthMean float64 `json:"disk_growth_bytes_mean"`
 	// 每次同步写入平均等多久，以及各节点启动以来最久的一次。
-	SyncMsMean       float64         `json:"sync_write_ms_mean"`
-	SyncMsMax        uint64          `json:"sync_write_ms_max"`
-	DBStalls         uint64          `json:"db_stalls"`
-	P2POutBytes      uint64          `json:"p2p_out_bytes"`
-	P2POutPerTx      float64         `json:"p2p_out_bytes_per_tx"`
-	P2POutMbpsMean   float64         `json:"p2p_out_mbps_mean"`
-	Protocols        []ProtocolTotal `json:"protocols"`
-	Verify           []VerifyTotal   `json:"verify"`
-	TxVerifyMsPerTx  float64         `json:"tx_verify_ms_per_tx"`
-	TxVerifyCPUShare float64         `json:"tx_verify_cpu_share"`
+	SyncMsMean      float64         `json:"sync_write_ms_mean"`
+	SyncMsMax       uint64          `json:"sync_write_ms_max"`
+	DBStalls        uint64          `json:"db_stalls"`
+	P2POutBytes     uint64          `json:"p2p_out_bytes"`
+	P2POutPerTx     float64         `json:"p2p_out_bytes_per_tx"`
+	P2POutMbpsMean  float64         `json:"p2p_out_mbps_mean"`
+	Protocols       []ProtocolTotal `json:"protocols"`
+	Verify          []VerifyTotal   `json:"verify"`
+	TxVerifyMsPerTx float64         `json:"tx_verify_ms_per_tx"`
+	// TxVerifyCPUShare 是交易验签耗时与节点 CPU 时间之比。验签耗时是节点在验签
+	// 调用前后读时钟得到的墙上时间，CPU 时间来自操作系统对进程的统计，两者口径
+	// 不同：CPU 不够用时，验签线程等待调度的时间也算进了前者，这个比值会偏高，
+	// 可以超过 1。它只适合在同一网络、同一负载强度下比较各组，不能当作
+	// “验签占了百分之多少的 CPU”。
+	TxVerifyCPUShare float64 `json:"tx_verify_cpu_share"`
 
 	Env Env `json:"env"`
 }
@@ -548,11 +553,15 @@ func (res *Result) Save(dir string) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	data, err := json.MarshalIndent(&res.Summary, "", "  ")
-	if err != nil {
+	// summary.json 最后写，而且是先写临时文件再改名：别的脚本看到它，就可以认为
+	// 这次运行的几个文件都已写全。重写一个已有的目录时先把旧的拿掉，
+	// 免得中途失败后留下旧的汇总配着新的明细。
+	summaryPath := filepath.Join(dir, SummaryFile)
+	if err := os.Remove(summaryPath); err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	if err := os.WriteFile(filepath.Join(dir, SummaryFile), append(data, '\n'), 0o644); err != nil {
+	data, err := json.MarshalIndent(&res.Summary, "", "  ")
+	if err != nil {
 		return err
 	}
 
@@ -623,7 +632,18 @@ func (res *Result) Save(dir string) error {
 		}
 		rows = append(rows, row)
 	}
-	return writeCSV(filepath.Join(dir, NodesCSV), rows)
+	if err := writeCSV(filepath.Join(dir, NodesCSV), rows); err != nil {
+		return err
+	}
+	tmp := summaryPath + ".tmp"
+	if err := os.WriteFile(tmp, append(data, '\n'), 0o644); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, summaryPath); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 func writeCSV(path string, rows [][]string) error {

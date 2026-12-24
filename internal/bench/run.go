@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"strings"
 	"sync"
 	"time"
 
@@ -241,6 +242,9 @@ func Run(ctx context.Context, w *Workload, cfg RunConfig) (*Result, error) {
 	if r.fatal != nil {
 		return nil, r.fatal
 	}
+	if err := r.sameChain(); err != nil {
+		return nil, err
+	}
 	if metricsErr != nil {
 		return nil, fmt.Errorf("取节点指标失败: %w", metricsErr)
 	}
@@ -254,9 +258,52 @@ func Run(ctx context.Context, w *Workload, cfg RunConfig) (*Result, error) {
 	return res, nil
 }
 
-// preflight 确认各节点跑的是负载对应的那条链，而且链还没执行过这份负载。
+// sameChain 在运行结束后确认各节点记下的是同一条链。
+//
+// 运行期间“某个区块在节点 n 上确认”是按节点 n 的链头高度判断的，区块内容
+// 只从最先到达那个高度的节点取了一次。这样判断的前提是各节点同一高度上
+// 是同一个区块。这里核对这个前提：取每个节点最后观察到的那个高度的区块，
+// 它的 ID 要与运行中记下的相同。区块头含上一块的 ID，记下的区块在取回时
+// 又逐块核对过前后相接，所以最后一块相同，之前的每一块就都相同。
+func (r *runner) sameChain() error {
+	for n := range r.clients {
+		h := r.nodeHeight[n]
+		if h <= r.base {
+			continue
+		}
+		b, err := r.fetch(n, h)
+		if err != nil {
+			return fmt.Errorf("运行结束后取不到节点 %d 高度 %d 的区块: %w", n, h, err)
+		}
+		if want := r.blocks[h].info.ID; b.ID != want {
+			return fmt.Errorf("节点 %d 在高度 %d 的区块是 %s，运行中记下的是 %s：各节点不在同一条链上，这次运行作废",
+				n, h, b.ID.Short(), want.Short())
+		}
+	}
+	return nil
+}
+
+// preflight 确认各节点跑的是负载对应的那条链、是同一条链上的不同节点，
+// 而且链还没执行过这份负载。
 func (r *runner) preflight(firstSender types.Address) (types.Params, int, error) {
 	spec := &r.w.Manifest.Spec
+	// 同一个节点列了两次的话，它的资源用量会算两遍，“全部节点确认”也少了一个节点。
+	urls, nodeIDs := map[string]int{}, map[string]int{}
+	for n, url := range r.cfg.RPC {
+		key := strings.TrimRight(url, "/")
+		if m, dup := urls[key]; dup {
+			return types.Params{}, 0, fmt.Errorf("节点 %d 和节点 %d 的地址相同（%s）", m, n, url)
+		}
+		urls[key] = n
+		var ni rpc.NetInfo
+		if err := r.clients[n].Call(rpc.MethodNetInfo, nil, &ni); err != nil || ni.NodeID == "" {
+			continue // 没有接入网络的单节点不报告节点 ID
+		}
+		if m, dup := nodeIDs[ni.NodeID]; dup {
+			return types.Params{}, 0, fmt.Errorf("节点 %d 和节点 %d 是同一个节点（节点 ID %s）", m, n, ni.NodeID)
+		}
+		nodeIDs[ni.NodeID] = n
+	}
 	var cp rpc.ChainParams
 	if err := r.clients[0].Call(rpc.MethodParams, nil, &cp); err != nil {
 		return types.Params{}, 0, err
@@ -266,6 +313,7 @@ func (r *runner) preflight(firstSender types.Address) (types.Params, int, error)
 			cp.Params.DualSigMinDays, cp.Params.BaseFee, spec.DualSigMinDays, spec.BaseFee)
 	}
 	r.base = ^uint64(0)
+	var genesis codec.Hash
 	for n, c := range r.clients {
 		var st rpc.Status
 		if err := c.Call(rpc.MethodStatus, nil, &st); err != nil {
@@ -273,6 +321,12 @@ func (r *runner) preflight(firstSender types.Address) (types.Params, int, error)
 		}
 		if st.ChainID != spec.ChainID {
 			return types.Params{}, 0, fmt.Errorf("节点 %d 的链 ID 是 %s，负载是给 %s 生成的", n, st.ChainID, spec.ChainID)
+		}
+		// 链 ID 只是个名字。创世哈希相同才是同一条链。
+		if n == 0 {
+			genesis = st.GenesisHash
+		} else if st.GenesisHash != genesis {
+			return types.Params{}, 0, fmt.Errorf("节点 %d 的创世哈希与节点 0 不同：它们的链 ID 相同，却不是同一条链", n)
 		}
 		r.base = min(r.base, st.Height)
 	}
@@ -394,6 +448,7 @@ type observation struct {
 	node    int
 	at      time.Duration
 	height  uint64
+	blockID codec.Hash // 这个节点链头的区块 ID
 	mempool int
 }
 
@@ -412,7 +467,7 @@ func (r *runner) poll(ctx context.Context, n int, out chan<- observation) {
 		} else {
 			failures = 0
 			select {
-			case out <- observation{node: n, at: at, height: st.Height, mempool: st.MempoolTxs}:
+			case out <- observation{node: n, at: at, height: st.Height, blockID: st.BlockID, mempool: st.MempoolTxs}:
 			case <-ctx.Done():
 				return
 			}
@@ -445,6 +500,12 @@ func (r *runner) observe(o observation) {
 			r.mu.Unlock()
 			return
 		}
+		if prev := r.blocks[h-1]; prev != nil && b.Header.PrevHash != prev.info.ID {
+			r.mu.Lock()
+			r.fatal = fmt.Errorf("节点 %d 高度 %d 的区块接不上已记下的高度 %d 的区块：各节点不在同一条链上，这次运行作废", o.node, h, h-1)
+			r.mu.Unlock()
+			return
+		}
 		bs := &blockState{info: *b, seen: make([]time.Duration, len(r.clients))}
 		for n := range bs.seen {
 			bs.seen[n] = -1
@@ -459,6 +520,15 @@ func (r *runner) observe(o observation) {
 		r.mu.Unlock()
 		r.blocks[h] = bs
 		r.fetched = h
+	}
+	// 这个节点的链头要与记下的同一高度的区块是同一个。不是的话，按高度算出的
+	// “在各节点上确认的时刻”就没有意义。
+	if want := r.blocks[o.height].info.ID; o.blockID != want {
+		r.mu.Lock()
+		r.fatal = fmt.Errorf("节点 %d 在高度 %d 的区块是 %s，别的节点是 %s：各节点不在同一条链上，这次运行作废",
+			o.node, o.height, o.blockID.Short(), want.Short())
+		r.mu.Unlock()
+		return
 	}
 	for h := r.nodeHeight[o.node] + 1; h <= o.height; h++ {
 		r.blocks[h].seen[o.node] = o.at

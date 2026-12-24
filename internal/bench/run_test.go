@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -22,6 +23,13 @@ import (
 // startNode 在进程里起一个只有一个验证者的节点，返回它的 RPC 地址。
 func startNode(t *testing.T, w *Workload, interval time.Duration) string {
 	t.Helper()
+	gen, cons := testGenesis(t, w, interval)
+	return startNodeWith(t, gen, cons, interval)
+}
+
+// testGenesis 为负载生成一份只有一个验证者的创世配置。
+func testGenesis(t *testing.T, w *Workload, interval time.Duration) (*types.Genesis, *crypto.Signer) {
+	t.Helper()
 	cons, err := crypto.GenerateSigner(crypto.AlgMLDSA65)
 	if err != nil {
 		t.Fatal(err)
@@ -32,6 +40,12 @@ func startNode(t *testing.T, w *Workload, interval time.Duration) string {
 		t.Fatal(err)
 	}
 	gen.Params.BlockIntervalMs = uint64(interval.Milliseconds())
+	return gen, cons
+}
+
+// startNodeWith 用给定的创世配置和验证者密钥起一个节点。
+func startNodeWith(t *testing.T, gen *types.Genesis, cons *crypto.Signer, interval time.Duration) string {
+	t.Helper()
 	st, err := store.OpenMem()
 	if err != nil {
 		t.Fatal(err)
@@ -230,5 +244,91 @@ func TestRunPreflight(t *testing.T) {
 	otherSeed.Seed = 99
 	if _, err := Run(context.Background(), mustGenerate(t, otherSeed), RunConfig{RPC: []string{url}, Duration: time.Second}); err == nil {
 		t.Fatal("负载的账户不在创世分配里，应当报错")
+	}
+}
+
+// 链 ID 相同、创世不同的两个节点不是同一条链，发出任何交易之前就报错。
+func TestRunRejectsDifferentChains(t *testing.T) {
+	w := mustGenerate(t, smallSpec(0, 0))
+	urls := []string{startNode(t, w, 80*time.Millisecond), startNode(t, w, 150*time.Millisecond)}
+	_, err := Run(context.Background(), w, RunConfig{RPC: urls, Rate: 1, Duration: time.Second, Drain: time.Second, Poll: 10 * time.Millisecond})
+	if err == nil || !strings.Contains(err.Error(), "创世哈希") {
+		t.Fatalf("两个节点的创世不同，应当在开始前报错，实际 %v", err)
+	}
+	var acc rpc.Account
+	if err := rpc.NewClient(urls[0]).Call(rpc.MethodAccount, rpc.AddressParam{Address: w.Accounts[0].Address}, &acc); err != nil {
+		t.Fatal(err)
+	}
+	if acc.PendingNonce != 0 {
+		t.Fatal("报错之前已经发出了交易")
+	}
+}
+
+// 同一个节点列两次，也在开始前报错。
+func TestRunRejectsDuplicateEndpoint(t *testing.T) {
+	w := mustGenerate(t, smallSpec(0, 0))
+	url := startNode(t, w, 100*time.Millisecond)
+	_, err := Run(context.Background(), w, RunConfig{RPC: []string{url, url + "/"}, Rate: 1, Duration: time.Second})
+	if err == nil || !strings.Contains(err.Error(), "地址相同") {
+		t.Fatalf("同一个地址列了两次，应当报错，实际 %v", err)
+	}
+}
+
+// 创世相同、但各出各的块的两个节点：运行中发现同一高度上区块不同，这次运行作废。
+func TestRunDetectsDivergedNodes(t *testing.T) {
+	spec := smallSpec(0, 0)
+	w := mustGenerate(t, spec)
+	const interval = 100 * time.Millisecond
+	gen, cons := testGenesis(t, w, interval)
+	// 两个节点用同一把验证者密钥、互不相连，各自出块：创世哈希相同，区块不同。
+	urls := []string{startNodeWith(t, gen, cons, interval), startNodeWith(t, gen, cons, interval)}
+	var st [2]rpc.Status
+	for i, url := range urls {
+		if err := rpc.NewClient(url).Call(rpc.MethodStatus, nil, &st[i]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if st[0].GenesisHash != st[1].GenesisHash {
+		t.Fatal("场景没有搭起来：两个节点的创世应当相同")
+	}
+	_, err := Run(context.Background(), w, RunConfig{RPC: urls, Rate: 5, Duration: time.Second, Drain: time.Second, Poll: 10 * time.Millisecond})
+	if err == nil || !strings.Contains(err.Error(), "不在同一条链上") {
+		t.Fatalf("两个节点各出各的块，这次运行应当作废，实际 %v", err)
+	}
+}
+
+// 汇总文件最后写。明细没写成时不留下汇总，也不留下上一次的汇总。
+func TestSaveWritesSummaryLast(t *testing.T) {
+	w := mustGenerate(t, smallSpec(0, 0))
+	url := startNode(t, w, 100*time.Millisecond)
+	res, err := Run(context.Background(), w, RunConfig{RPC: []string{url}, Rate: 5, Duration: time.Second, Drain: 2 * time.Second, Poll: 10 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	if err := res.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{SummaryFile, TxCSV, BlocksCSV, NodesCSV} {
+		if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
+			t.Fatalf("保存之后缺少 %s", name)
+		}
+	}
+	left, _ := filepath.Glob(filepath.Join(dir, "*.tmp"))
+	if len(left) != 0 {
+		t.Fatalf("留下了临时文件 %v", left)
+	}
+	// 让节点明细写不进去：同名的位置上放一个目录。
+	if err := os.Remove(filepath.Join(dir, NodesCSV)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, NodesCSV), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := res.Save(dir); err == nil {
+		t.Fatal("明细写不进去，保存应当失败")
+	}
+	if _, err := os.Stat(filepath.Join(dir, SummaryFile)); !os.IsNotExist(err) {
+		t.Fatal("明细没有写全，却留下了汇总文件：续跑时会把这次运行当成已完成")
 	}
 }
