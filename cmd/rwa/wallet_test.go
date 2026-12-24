@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"eondeed/internal/chain"
+	"eondeed/internal/codec"
 	"eondeed/internal/crypto"
 	"eondeed/internal/material"
 	"eondeed/internal/rpc"
@@ -542,5 +543,31 @@ func TestResubmitIsIdempotent(t *testing.T) {
 	}
 	if err := c.Call(rpc.MethodSubmit, rpc.SubmitParam{Tx: other.Raw()}, &res); err == nil {
 		t.Fatal("序号已被别的交易用掉，节点却接受了")
+	}
+}
+
+// 进了交易池又没上链的交易：查询时说明原因，等待确认时不用空等到超时。
+func TestDroppedTxReportedToWallet(t *testing.T) {
+	e := newWalletEnv(t)
+	n := e.node()
+	e.ap.rpcURL = n.url
+	dest := types.Address{9}
+	// 两笔单独看都付得起，合起来超过余额：第二笔在打包时失败。
+	e.mustRun("pay", "--from", "alice", "--to", dest.String(), "--amount", "6000000000000000")
+	second := e.mustRun("pay", "--from", "alice", "--to", dest.String(), "--amount", "6000000000000001")
+	n.mine()
+	txid, _ := second["txid"].(string)
+	_, err := e.run("tx", txid)
+	if err == nil || !strings.Contains(err.Error(), "移出") || !strings.Contains(err.Error(), "余额") {
+		t.Fatalf("查询应当说明交易被移出的原因，实际 %v", err)
+	}
+	id, _ := codec.ParseHash(txid)
+	start := time.Now()
+	_, err = e.ap.waitConfirmed(id, 30*time.Second)
+	if err == nil || !strings.Contains(err.Error(), "余额") {
+		t.Fatalf("等待确认应当报告交易没有上链的原因，实际 %v", err)
+	}
+	if time.Since(start) > 5*time.Second {
+		t.Fatal("交易已经确定不会上链，等待却没有立即结束")
 	}
 }

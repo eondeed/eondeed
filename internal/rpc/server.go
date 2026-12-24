@@ -69,23 +69,23 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			host = r.RemoteAddr
 		}
 		if !s.lim.allow(host) {
-			writeJSON(w, http.StatusTooManyRequests, response{JSONRPC: "2.0", Error: &Error{CodeRateLimited, "请求过于频繁"}})
+			writeJSON(w, http.StatusTooManyRequests, response{JSONRPC: "2.0", Error: &Error{Code: CodeRateLimited, Message: "请求过于频繁"}})
 			return
 		}
 	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBodyBytes))
 	if err != nil {
-		writeJSON(w, http.StatusRequestEntityTooLarge, response{JSONRPC: "2.0", Error: &Error{CodeInvalidRequest, "请求体过大或读取失败"}})
+		writeJSON(w, http.StatusRequestEntityTooLarge, response{JSONRPC: "2.0", Error: &Error{Code: CodeInvalidRequest, Message: "请求体过大或读取失败"}})
 		return
 	}
 	var req request
 	if err := json.Unmarshal(body, &req); err != nil {
-		writeJSON(w, http.StatusOK, response{JSONRPC: "2.0", Error: &Error{CodeParse, "JSON 无法解析"}})
+		writeJSON(w, http.StatusOK, response{JSONRPC: "2.0", Error: &Error{Code: CodeParse, Message: "JSON 无法解析"}})
 		return
 	}
 	resp := response{JSONRPC: "2.0", ID: req.ID}
 	if req.JSONRPC != "2.0" || req.Method == "" {
-		resp.Error = &Error{CodeInvalidRequest, "不是有效的 JSON-RPC 2.0 请求"}
+		resp.Error = &Error{Code: CodeInvalidRequest, Message: "不是有效的 JSON-RPC 2.0 请求"}
 		writeJSON(w, http.StatusOK, resp)
 		return
 	}
@@ -107,24 +107,28 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 // decodeParams 严格解析参数：未知字段会被拒绝。
 func decodeParams(raw json.RawMessage, v any) *Error {
 	if len(bytes.TrimSpace(raw)) == 0 {
-		return &Error{CodeInvalidParams, "缺少参数"}
+		return &Error{Code: CodeInvalidParams, Message: "缺少参数"}
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(v); err != nil {
-		return &Error{CodeInvalidParams, "参数无效: " + err.Error()}
+		return &Error{Code: CodeInvalidParams, Message: "参数无效: " + err.Error()}
 	}
 	return nil
 }
 
 func (s *Server) internal(err error) *Error {
+	var dropped *chain.DroppedError
+	if errors.As(err, &dropped) {
+		return &Error{Code: CodeNotFound, Message: dropped.Error(), Data: &ErrorData{Dropped: dropped.Reason, Final: dropped.Final}}
+	}
 	if errors.Is(err, chain.ErrNotFound) {
-		return &Error{CodeNotFound, "未找到"}
+		return &Error{Code: CodeNotFound, Message: "未找到"}
 	}
 	if s.log != nil {
 		s.log.Error("RPC 内部错误", "err", err)
 	}
-	return &Error{CodeInternal, "内部错误"}
+	return &Error{Code: CodeInternal, Message: "内部错误"}
 }
 
 func (s *Server) dispatch(method string, params json.RawMessage) (any, *Error) {
@@ -150,7 +154,7 @@ func (s *Server) dispatch(method string, params json.RawMessage) (any, *Error) {
 			return nil, s.internal(err)
 		}
 		if keys == nil {
-			return nil, &Error{CodeNotFound, "该地址尚未登记公钥"}
+			return nil, &Error{Code: CodeNotFound, Message: "该地址尚未登记公钥"}
 		}
 		return keys, nil
 	case MethodSubmit:
@@ -172,10 +176,10 @@ func (s *Server) dispatch(method string, params json.RawMessage) (any, *Error) {
 			if info, terr := s.c.Tx(id); terr == nil && info.Confirmed {
 				return SubmitResult{TxID: id, Status: TxConfirmed}, nil
 			}
-			return nil, &Error{CodeTxRejected, err.Error()}
+			return nil, &Error{Code: CodeTxRejected, Message: err.Error()}
 		default:
 			// 交易被拒绝的原因直接告诉提交者。
-			return nil, &Error{CodeTxRejected, err.Error()}
+			return nil, &Error{Code: CodeTxRejected, Message: err.Error()}
 		}
 		if s.backend != nil {
 			s.backend.BroadcastTx(p.Tx)
@@ -225,10 +229,10 @@ func (s *Server) dispatch(method string, params json.RawMessage) (any, *Error) {
 				return st, nil
 			}
 		}
-		return nil, &Error{CodeNotFound, "共识尚未启动"}
+		return nil, &Error{Code: CodeNotFound, Message: "共识尚未启动"}
 	case MethodMetrics:
 		if s.backend == nil {
-			return nil, &Error{CodeNotFound, "这个节点不提供运行指标"}
+			return nil, &Error{Code: CodeNotFound, Message: "这个节点不提供运行指标"}
 		}
 		return s.backend.Metrics(), nil
 	case MethodNetInfo:
@@ -244,7 +248,7 @@ func (s *Server) dispatch(method string, params json.RawMessage) (any, *Error) {
 		}
 		return info, nil
 	default:
-		return nil, &Error{CodeMethodNotFound, "未知方法 " + method}
+		return nil, &Error{Code: CodeMethodNotFound, Message: "未知方法 " + method}
 	}
 }
 
@@ -274,8 +278,9 @@ func (s *Server) status() Status {
 }
 
 func (s *Server) account(addr types.Address) (any, *Error) {
-	head := s.c.Head()
-	acc, err := s.c.View().Account(addr)
+	// 高度和账户取自同一个链头。
+	head, view := s.c.Snapshot()
+	acc, err := view.Account(addr)
 	if err != nil {
 		return nil, s.internal(err)
 	}
@@ -329,7 +334,7 @@ func (s *Server) block(p BlockParam) (any, *Error) {
 	var err error
 	switch {
 	case p.Height != nil && p.ID != nil:
-		return nil, &Error{CodeInvalidParams, "height 和 id 只能给一个"}
+		return nil, &Error{Code: CodeInvalidParams, Message: "height 和 id 只能给一个"}
 	case p.ID != nil:
 		b, err = s.c.BlockByID(*p.ID)
 	case p.Height != nil:
@@ -385,7 +390,7 @@ func (s *Server) stateProof(p StateProofParam) (any, *Error) {
 	case p.AssetID != nil && p.Address == nil:
 		sp, err = s.c.ProveAsset(*p.AssetID, height)
 	default:
-		return nil, &Error{CodeInvalidParams, "address 和 asset_id 必须给且只给一个"}
+		return nil, &Error{Code: CodeInvalidParams, Message: "address 和 asset_id 必须给且只给一个"}
 	}
 	if err != nil {
 		return nil, s.internal(err)
@@ -439,7 +444,7 @@ func (s *Server) asset(p AssetParam) (any, *Error) {
 func listLimit(n int) (int, *Error) {
 	switch {
 	case n < 0:
-		return 0, &Error{CodeInvalidParams, "limit 不能为负"}
+		return 0, &Error{Code: CodeInvalidParams, Message: "limit 不能为负"}
 	case n == 0 || n > MaxListLimit:
 		return MaxListLimit, nil
 	default:

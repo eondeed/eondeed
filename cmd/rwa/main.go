@@ -435,6 +435,7 @@ func algNames(tx *types.Tx) []string {
 func (a *app) waitConfirmed(id codec.Hash, timeout time.Duration) (*rpc.Tx, error) {
 	c := a.client()
 	deadline := time.Now().Add(timeout)
+	evicted := ""
 	for {
 		var info rpc.Tx
 		err := c.Call(rpc.MethodTx, rpc.TxParam{TxID: id}, &info)
@@ -442,10 +443,23 @@ func (a *app) waitConfirmed(id codec.Hash, timeout time.Duration) (*rpc.Tx, erro
 			return &info, nil
 		}
 		var rpcErr *rpc.Error
-		if err != nil && !(errors.As(err, &rpcErr) && rpcErr.Code == rpc.CodeNotFound) {
-			return nil, err
+		if err != nil {
+			if !(errors.As(err, &rpcErr) && rpcErr.Code == rpc.CodeNotFound) {
+				return nil, err
+			}
+			// 节点说它把这笔交易移出了交易池。原因是执行失败或序号被占用时，
+			// 再等也不会确认，直接报告；只是池满被挤掉的话，别的节点可能还留着它。
+			if d := rpcErr.Data; d != nil && d.Dropped != "" {
+				if d.Final {
+					return nil, fmt.Errorf("交易没有上链，节点把它移出了交易池：%s", d.Dropped)
+				}
+				evicted = d.Dropped
+			}
 		}
 		if time.Now().After(deadline) {
+			if evicted != "" {
+				return nil, fmt.Errorf("等待 %s 后交易仍未确认。节点报告它被移出了交易池：%s", timeout, evicted)
+			}
 			return nil, fmt.Errorf("等待 %s 后交易仍未确认", timeout)
 		}
 		time.Sleep(200 * time.Millisecond)

@@ -1,7 +1,14 @@
 // Package mempool 是有界的交易池。
 //
 // 每个发送者的交易按 Nonce 排队，只有从账户当前 Nonce 起连续的那一段才
-// 可以被打包。打包顺序的规则见 Select。
+// 可以被打包，这一段之后隔着空缺的交易称为悬空的。打包顺序的规则见 Select。
+//
+// 交易池满了以后，悬空的交易要给马上能打包的交易让位：否则有人可以用一批
+// 永远补不上空缺的交易把池子占满，别人正常的交易就进不来了。
+//
+// 交易进了池子之后也可能被移出而没有上链：打包时执行失败、序号被别的交易
+// 用掉、池满时被挤掉。最近被移出的交易和原因记在 Dropped 里，查询交易时
+// 可以告诉提交者，不让它无声无息地消失。
 package mempool
 
 import (
@@ -21,7 +28,35 @@ var (
 	ErrPoolFull     = errors.New("交易池已满")
 	ErrNonceTooHigh = errors.New("Nonce 超出可排队的范围")
 	ErrNonceTaken   = errors.New("该 Nonce 已有一笔交易在排队")
+	// ErrRegisterNonce：没登记的账户发不出别的交易，所以登记只能是它当前 Nonce 上
+	// 的那一笔。排在后面的第二笔登记必然执行失败，还会连累它后面的交易。
+	ErrRegisterNonce = errors.New("登记交易必须使用账户当前的 Nonce")
 )
+
+// DropKind 说明一笔交易为什么被移出交易池。
+type DropKind int
+
+const (
+	// DropFailed：打包时执行失败，或者同一账户排在它前面的交易执行失败。
+	DropFailed DropKind = iota + 1
+	// DropReplaced：它的 Nonce 已经被另一笔上链的交易用掉。
+	DropReplaced
+	// DropEvicted：池满时给能立即打包的交易让位。别的节点可能还留着它。
+	DropEvicted
+)
+
+// Dropped 是一笔被移出交易池的交易的记录。
+type Dropped struct {
+	Kind   DropKind
+	Reason string
+	seq    uint64
+}
+
+// Final 报告这笔交易是否不会再上链了（除非重新提交）。
+func (d Dropped) Final() bool { return d.Kind != DropEvicted }
+
+// droppedKept 是保留多少条被移出的记录。
+const droppedKept = 4096
 
 // Config 是交易池的容量限制。
 type Config struct {
@@ -53,8 +88,14 @@ type entry struct {
 }
 
 type queue struct {
+	sender  types.Address
 	next    uint64 // 账户已确认的 Nonce，即下一笔可打包交易的 Nonce
 	byNonce map[uint64]*entry
+	// run 是从 next 起连续排着的笔数。其余的是悬空的，gapped 和 gappedBytes
+	// 是它们的笔数和字节数。三者由 refresh 维护。
+	run         int
+	gapped      int
+	gappedBytes int
 }
 
 // Pool 是交易池。
@@ -67,17 +108,124 @@ type Pool struct {
 	senders map[types.Address]*queue
 	seq     uint64
 	bytes   int
+
+	// 悬空交易的总笔数、总字节数，和有悬空交易的队列。
+	gapped      int
+	gappedBytes int
+	gappedQs    map[*queue]struct{}
+
+	// 最近被移出的交易。dropRing 按先后循环覆盖。
+	dropped  map[codec.Hash]Dropped
+	dropRing []codec.Hash
+	dropSeq  uint64
 }
 
 // New 创建交易池。reader 每次调用返回链头的状态。
 func New(cfg Config, exec *state.Executor, reader func() StateReader) *Pool {
 	return &Pool{
-		cfg:     cfg,
-		exec:    exec,
-		reader:  reader,
-		byID:    map[codec.Hash]*entry{},
-		senders: map[types.Address]*queue{},
+		cfg:      cfg,
+		exec:     exec,
+		reader:   reader,
+		byID:     map[codec.Hash]*entry{},
+		senders:  map[types.Address]*queue{},
+		gappedQs: map[*queue]struct{}{},
+		dropped:  map[codec.Hash]Dropped{},
 	}
+}
+
+// refresh 在队列变动后重新统计它连续的一段和悬空的部分。
+// 每个队列最多 MaxPerSender 笔，这里的开销是有界的。
+func (p *Pool) refresh(q *queue) {
+	run := 0
+	for q.byNonce[q.next+uint64(run)] != nil {
+		run++
+	}
+	gapped, gappedBytes := 0, 0
+	if len(q.byNonce) > run {
+		end := q.next + uint64(run)
+		for n, e := range q.byNonce {
+			if n >= end {
+				gapped++
+				gappedBytes += int(e.size)
+			}
+		}
+	}
+	p.gapped += gapped - q.gapped
+	p.gappedBytes += gappedBytes - q.gappedBytes
+	q.run, q.gapped, q.gappedBytes = run, gapped, gappedBytes
+	if gapped > 0 {
+		p.gappedQs[q] = struct{}{}
+	} else {
+		delete(p.gappedQs, q)
+	}
+	if len(q.byNonce) == 0 {
+		delete(p.senders, q.sender)
+	}
+}
+
+// full 报告再放进 size 字节的一笔交易是否超出容量。
+func (p *Pool) full(size int) bool {
+	return len(p.byID)+1 > p.cfg.MaxTxs || p.bytes+size > p.cfg.MaxBytes
+}
+
+// roomByEviction 报告把悬空的交易都挤掉之后是否放得下 size 字节的一笔交易。
+func (p *Pool) roomByEviction(size int) bool {
+	return len(p.byID)-p.gapped+1 <= p.cfg.MaxTxs && p.bytes-p.gappedBytes+size <= p.cfg.MaxBytes
+}
+
+// evictGapped 挤掉一笔悬空的交易，没有可挤的时返回 false。
+// 优先挤别的发送者的；keep 自己的悬空交易在新交易进来后可能就接上了，留到最后。
+// 在选中的队列里挤 Nonce 最大的那一笔，它离能打包最远。
+func (p *Pool) evictGapped(keep *queue) bool {
+	var victim *queue
+	for q := range p.gappedQs {
+		if q != keep {
+			victim = q
+			break
+		}
+	}
+	if victim == nil {
+		if keep == nil || keep.gapped == 0 {
+			return false
+		}
+		victim = keep
+	}
+	end := victim.next + uint64(victim.run)
+	var worst *entry
+	for n, e := range victim.byNonce {
+		if n >= end && (worst == nil || n > worst.tx.Body.Nonce) {
+			worst = e
+		}
+	}
+	p.remove(victim, worst)
+	p.noteDropped(worst.tx.ID(), DropEvicted, "交易池已满，它前面的 Nonce 还空着，被能立即打包的交易挤出")
+	p.refresh(victim)
+	return true
+}
+
+// noteDropped 记下一笔被移出的交易。
+func (p *Pool) noteDropped(id codec.Hash, kind DropKind, reason string) {
+	p.dropSeq++
+	if len(p.dropRing) < droppedKept {
+		p.dropRing = append(p.dropRing, id)
+	} else {
+		slot := int(p.dropSeq % droppedKept)
+		old := p.dropRing[slot]
+		// 只删这个位置自己写下的那条；同一笔交易后来又被移出过的话，记录是新的。
+		if d, ok := p.dropped[old]; ok && d.seq+droppedKept == p.dropSeq {
+			delete(p.dropped, old)
+		}
+		p.dropRing[slot] = id
+	}
+	p.dropped[id] = Dropped{Kind: kind, Reason: reason, seq: p.dropSeq}
+}
+
+// Dropped 返回一笔交易被移出交易池的记录。只保留最近的一批，节点重启后清空。
+func (p *Pool) Dropped(id codec.Hash) (Dropped, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	d, ok := p.dropped[id]
+	return d, ok
 }
 
 // Add 检查一笔交易并放入交易池。
@@ -114,8 +262,7 @@ func (p *Pool) Add(tx *types.Tx) error {
 		if err != nil {
 			return err
 		}
-		q = &queue{next: acc.Nonce, byNonce: map[uint64]*entry{}}
-		p.senders[sender] = q
+		q = &queue{sender: sender, next: acc.Nonce, byNonce: map[uint64]*entry{}}
 	}
 	if tx.Body.Nonce < q.next {
 		return &state.NonceError{Expected: q.next, Got: tx.Body.Nonce}
@@ -123,9 +270,19 @@ func (p *Pool) Add(tx *types.Tx) error {
 	if _, taken := q.byNonce[tx.Body.Nonce]; taken {
 		return ErrNonceTaken
 	}
-	if len(p.byID)+1 > p.cfg.MaxTxs || p.bytes+tx.Size() > p.cfg.MaxBytes {
-		return ErrPoolFull
+	if p.full(tx.Size()) {
+		// 满了。马上能打包的交易可以挤掉悬空的，别的一律不收。
+		// 挤占发生在验签之后，伪造的交易挤不掉任何东西。
+		if tx.Body.Nonce != q.next+uint64(q.run) || !p.roomByEviction(tx.Size()) {
+			return ErrPoolFull
+		}
+		for p.full(tx.Size()) {
+			if !p.evictGapped(q) {
+				return ErrPoolFull
+			}
+		}
 	}
+	p.senders[sender] = q
 	p.seq++
 	e := &entry{
 		tx:   tx,
@@ -136,6 +293,8 @@ func (p *Pool) Add(tx *types.Tx) error {
 	q.byNonce[tx.Body.Nonce] = e
 	p.byID[tx.ID()] = e
 	p.bytes += tx.Size()
+	p.refresh(q)
+	delete(p.dropped, tx.ID()) // 被移出过的交易重新提交进来了
 	return nil
 }
 
@@ -158,6 +317,11 @@ func (p *Pool) precheck(tx *types.Tx) (*types.AccountKeys, error) {
 		return nil, ErrNonceTooHigh
 	}
 	q := p.senders[sender]
+	if q != nil && acc.Nonce > q.next {
+		// 链头已经走到前面，先把队列里过期的清掉。
+		p.advance(q, acc.Nonce, nil)
+		q = p.senders[sender]
+	}
 	if q != nil {
 		if _, taken := q.byNonce[nonce]; taken {
 			return nil, ErrNonceTaken
@@ -169,6 +333,9 @@ func (p *Pool) precheck(tx *types.Tx) (*types.AccountKeys, error) {
 	case tx.Body.Type == types.TxRegister:
 		if acc.Registered {
 			return nil, state.ErrAlreadyRegistered
+		}
+		if nonce != acc.Nonce {
+			return nil, ErrRegisterNonce
 		}
 		keys = tx.Register()
 	case acc.Registered:
@@ -203,13 +370,18 @@ func (p *Pool) precheck(tx *types.Tx) (*types.AccountKeys, error) {
 		return nil, err
 	}
 
-	if len(p.byID)+1 > p.cfg.MaxTxs || p.bytes+tx.Size() > p.cfg.MaxBytes {
-		return nil, ErrPoolFull
+	if p.full(tx.Size()) {
+		// 满了。只有马上能打包的交易值得去验签：它通过之后可以挤掉悬空的交易。
+		// 别的在这里就拒绝，不花验签的开销。
+		ready := acc.Nonce
+		if q != nil {
+			ready = q.next + uint64(q.run)
+		}
+		if nonce != ready || !p.roomByEviction(tx.Size()) {
+			return nil, ErrPoolFull
+		}
 	}
 	// 队列在验签通过后才创建，验签失败的交易不会在池里留下任何东西。
-	if q != nil && acc.Nonce > q.next {
-		p.advance(sender, q, acc.Nonce)
-	}
 	return keys, nil
 }
 
@@ -272,7 +444,7 @@ func (p *Pool) Select(maxBytes uint64, accept func(*types.Tx) error) []*types.Tx
 		sender := e.tx.Body.Sender
 		q := p.senders[sender]
 		if err := accept(e.tx); err != nil {
-			p.dropFrom(sender, q, e.tx.Body.Nonce)
+			p.dropFrom(q, e.tx, err)
 			continue
 		}
 		used += e.size
@@ -289,44 +461,56 @@ func (p *Pool) Committed(txs []*types.Tx) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	next := map[types.Address]uint64{}
+	onChain := make(map[codec.Hash]struct{}, len(txs))
 	for _, tx := range txs {
 		if n := tx.Body.Nonce + 1; n > next[tx.Body.Sender] {
 			next[tx.Body.Sender] = n
 		}
+		onChain[tx.ID()] = struct{}{}
 	}
 	for sender, n := range next {
 		if q := p.senders[sender]; q != nil {
-			p.advance(sender, q, n)
+			p.advance(q, n, onChain)
 		}
 	}
 }
 
 // advance 把发送者的已确认 Nonce 推进到 n，并移除更早的排队交易。
-func (p *Pool) advance(sender types.Address, q *queue, n uint64) {
+// onChain 是刚上链的交易；移除的交易不在其中的，说明它的 Nonce 被别的交易用掉了。
+// onChain 为 nil 表示不清楚哪些上了链（查询时索引优先，多记一条没有影响）。
+func (p *Pool) advance(q *queue, n uint64, onChain map[codec.Hash]struct{}) {
 	if n <= q.next {
 		return
 	}
 	for nonce, e := range q.byNonce {
-		if nonce < n {
-			p.remove(q, e)
+		if nonce >= n {
+			continue
+		}
+		p.remove(q, e)
+		if _, ok := onChain[e.tx.ID()]; !ok {
+			p.noteDropped(e.tx.ID(), DropReplaced, "它的 Nonce 已被另一笔上链的交易使用")
 		}
 	}
 	q.next = n
-	if len(q.byNonce) == 0 {
-		delete(p.senders, sender)
-	}
+	p.refresh(q)
 }
 
-// dropFrom 移除发送者从 nonce 起的全部排队交易。
-func (p *Pool) dropFrom(sender types.Address, q *queue, nonce uint64) {
+// dropFrom 移除执行失败的交易 failed，以及同一发送者排在它后面的全部交易。
+func (p *Pool) dropFrom(q *queue, failed *types.Tx, cause error) {
+	nonce := failed.Body.Nonce
 	for n, e := range q.byNonce {
-		if n >= nonce {
-			p.remove(q, e)
+		switch {
+		case n == nonce:
+			p.noteDropped(e.tx.ID(), DropFailed, "打包时执行失败："+cause.Error())
+		case n > nonce:
+			p.noteDropped(e.tx.ID(), DropFailed,
+				"同一账户排在它前面的交易 "+failed.ID().Short()+" 执行失败（"+cause.Error()+"），后面的交易一并移出")
+		default:
+			continue
 		}
+		p.remove(q, e)
 	}
-	if len(q.byNonce) == 0 {
-		delete(p.senders, sender)
-	}
+	p.refresh(q)
 }
 
 func (p *Pool) remove(q *queue, e *entry) {
@@ -347,18 +531,35 @@ func (p *Pool) Get(id codec.Hash) *types.Tx {
 
 // PendingNonce 返回发送者下一笔新交易应使用的 Nonce：
 // 已确认的 Nonce 加上池中连续排队的笔数。
+//
+// committed 是调用方读到的已确认 Nonce。它可能比交易池知道的旧一个区块：
+// 调用方读完状态之后又提交了一块。所以这里取三者中最大的作为起点：
+// 调用方读到的、此刻链头上的、队列记着的。
 func (p *Pool) PendingNonce(sender types.Address, committed uint64) uint64 {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	n := committed
+	if acc, err := p.reader().Account(sender); err == nil && acc.Nonce > n {
+		n = acc.Nonce
+	}
 	q := p.senders[sender]
 	if q == nil {
-		return committed
+		return n
 	}
-	n := committed
+	if q.next > n {
+		n = q.next
+	}
 	for q.byNonce[n] != nil {
 		n++
 	}
 	return n
+}
+
+// GappedStats 返回悬空交易的笔数和字节数。
+func (p *Pool) GappedStats() (count, bytes int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.gapped, p.gappedBytes
 }
 
 // Stats 返回池中的交易笔数和总字节数。

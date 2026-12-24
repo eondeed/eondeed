@@ -50,6 +50,17 @@ const (
 type Error struct {
 	Code    int    `json:"code"`
 	Message string `json:"message"`
+	// Data 是附加信息，大多数错误没有。
+	Data *ErrorData `json:"data,omitempty"`
+}
+
+// ErrorData 是错误的附加信息。
+type ErrorData struct {
+	// Dropped 在查询交易得到“未找到”时出现：这笔交易曾在节点的交易池里，
+	// 后来被移出，没有上链。内容是原因。
+	Dropped string `json:"dropped,omitempty"`
+	// Final 为 true 表示这笔交易不重新提交就不会再上链。
+	Final bool `json:"final,omitempty"`
 }
 
 func (e *Error) Error() string { return e.Message }
