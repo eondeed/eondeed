@@ -571,3 +571,31 @@ func TestDroppedTxReportedToWallet(t *testing.T) {
 		t.Fatal("交易已经确定不会上链，等待却没有立即结束")
 	}
 }
+
+// 结果未知的交易是发给另一条链的：换到别的链上操作时不去动它。
+func TestUnknownResultOnAnotherChain(t *testing.T) {
+	e := newWalletEnv(t)
+	_, l := e.lossyNode()
+	dest := types.Address{9}
+	cmd := []string{"--from", "alice", "--to", dest.String(), "--amount", "1000"}
+	l.submitArrives.Store(false)
+	l.cutAtSubmit.Store(true)
+	if _, err := e.run("pay", cmd...); err == nil {
+		t.Fatal("应当报告结果未知")
+	}
+
+	// 另一条链：同样的账户，不同的链 ID。
+	gen := *e.gen
+	gen.ChainID = "another-chain"
+	e.gen = &gen
+	other := e.node()
+	e.ap.rpcURL = other.url
+	e.mustRun("pay", cmd...)
+	other.mine()
+	if got := other.balance(dest); got != 1000 {
+		t.Fatalf("另一条链上的付款应当照常执行，收款方有 %d", got)
+	}
+	if e.pendingCount() != 1 {
+		t.Fatal("发给原来那条链的交易不该被当成已经解决")
+	}
+}

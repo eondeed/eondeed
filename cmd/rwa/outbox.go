@@ -209,8 +209,26 @@ func (a *app) resumePending(sender types.Address, intent string, wait, forceNew 
 	if err != nil {
 		return true, err
 	}
+	chainID := ""
 	for _, p := range all {
 		if p.Sender != sender {
+			continue
+		}
+		tx, err := types.DecodeTx(p.Raw)
+		if err != nil {
+			return true, err
+		}
+		// 那笔交易是发给另一条链的：这个节点答不了它的状态，留着不动。
+		if chainID == "" {
+			var params rpc.ChainParams
+			if err := a.client().Call(rpc.MethodParams, nil, &params); err != nil {
+				return true, fmt.Errorf("钱包里有一笔结果未知的交易 %s（%s），现在连不上节点，无法问清楚: %w", p.TxID, p.Type, err)
+			}
+			chainID = params.ChainID
+		}
+		if tx.Body.ChainID != chainID {
+			fmt.Fprintf(os.Stderr, "提示：钱包里还有一笔发给链 %s 的交易 %s 结果未知，当前节点是链 %s，没有处理它。\n",
+				tx.Body.ChainID, p.TxID, chainID)
 			continue
 		}
 		info, found, err := a.lookupTx(p.TxID)
@@ -218,10 +236,6 @@ func (a *app) resumePending(sender types.Address, intent string, wait, forceNew 
 			return true, fmt.Errorf("钱包里有一笔结果未知的交易 %s（%s），现在仍无法向节点问清楚: %w", p.TxID, p.Type, err)
 		}
 		same := p.Intent == intent && !forceNew
-		tx, err := types.DecodeTx(p.Raw)
-		if err != nil {
-			return true, err
-		}
 		if found {
 			a.dropPending(p.TxID)
 			if same {
