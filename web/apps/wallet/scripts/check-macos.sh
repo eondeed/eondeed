@@ -7,7 +7,8 @@
 set -euo pipefail
 dmg="$1" arch="$2" shot="$3"
 here="$(cd "$(dirname "$0")" && pwd)"
-work="$(mktemp -d)"
+# 要用真实路径：临时目录在 /var 下，那是个链接，Tauri 不肯从带链接的路径启动后台。
+work="$(cd "$(mktemp -d)" && pwd -P)"
 pid=""
 cleanup() {
   [[ -z "$pid" ]] || kill "$pid" 2>/dev/null || true
@@ -40,8 +41,8 @@ RWA_HOME="$work/home" "$main" &
 pid=$!
 sleep 12
 kill -0 "$pid" 2>/dev/null || die "应用启动后退出了"
-child="$(pgrep -P "$pid" -x rwa)" || die "应用没有启动钱包后台"
 screencapture -x "$shot" || echo "截不了图"
+child="$(pgrep -P "$pid" -x rwa)" || die "应用没有启动钱包后台"
 kill "$pid"
 wait "$pid" 2>/dev/null || true
 pid=""

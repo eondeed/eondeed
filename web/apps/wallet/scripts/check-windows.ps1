@@ -18,18 +18,18 @@ if ($LASTEXITCODE -ne 0) { throw "钱包后台不正常" }
 $env:RWA_HOME = Join-Path $env:RUNNER_TEMP "wallet-home"
 $app = Start-Process $main -PassThru
 Start-Sleep 15
+Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+$area = [Windows.Forms.Screen]::PrimaryScreen.Bounds
+$image = New-Object Drawing.Bitmap $area.Width, $area.Height
+[Drawing.Graphics]::FromImage($image).CopyFromScreen($area.Location, [Drawing.Point]::Empty, $area.Size)
+$image.Save($Shot)
+
 $app.Refresh()
 if ($app.HasExited) { throw "应用启动后退出了" }
 if ($app.MainWindowTitle -ne "EonDeed") { throw "窗口标题不对：$($app.MainWindowTitle)" }
 $backend = @(Get-CimInstance Win32_Process -Filter "Name='rwa.exe'")
 if ($backend.Count -ne 1 -or $backend[0].ParentProcessId -ne $app.Id) { throw "应用没有启动钱包后台" }
 if ((Get-Process -Id $backend[0].ProcessId).MainWindowHandle -ne 0) { throw "钱包后台弹出了命令行窗口" }
-
-Add-Type -AssemblyName System.Windows.Forms, System.Drawing
-$area = [Windows.Forms.Screen]::PrimaryScreen.Bounds
-$image = New-Object Drawing.Bitmap $area.Width, $area.Height
-[Drawing.Graphics]::FromImage($image).CopyFromScreen($area.Location, [Drawing.Point]::Empty, $area.Size)
-$image.Save($Shot)
 
 [void]$app.CloseMainWindow()
 if (-not $app.WaitForExit(10000)) { throw "关掉窗口后应用没有退出" }
