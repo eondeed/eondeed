@@ -145,6 +145,7 @@ def load_runs(root):
             "rate": float(labels.get("rate", s["rate_target_tps"])),
             "netem": labels.get("netem", "none"),
             "round": int(labels.get("round", 1)),
+            "commit": labels.get("commit", ""),
             "nodes": s["nodes"],
             "duration_s": s["duration_s"],
             "sigcache_size": s["sigcache_size"],
@@ -406,6 +407,15 @@ def make_tables(runs, agg):
     out = ["# 实验结果汇总", ""]
     out.append(f"共 {len(runs)} 次运行，{runs['nodes'].iloc[0]} 个节点，测量窗口 {fmt(runs['duration_s'].iloc[0])} 秒。"
                "表里的数是同一配置各轮的均值，± 后面是标准差。")
+    commits = sorted(c for c in runs["commit"].unique() if c)
+    if commits:
+        out.append("")
+        out.append("节点代码版本：" + "、".join(commits) + "。"
+                   + ("其中带 dirty 的运行用了没提交的代码。" if any("dirty" in c for c in commits) else ""))
+    changed = runs[runs["blocks_after_round_0"] > 0]
+    if len(changed):
+        out.append("")
+        out.append(f"有 {len(changed)} 次运行里出现过换轮：" + "、".join(changed["run"]) + "。")
     bad = runs[(runs["reject_rate"] > 0) | (runs["timeout_rate"] > 0) | runs["workload_exhausted"] | (runs["dead_lanes"] > 0)]
     if len(bad):
         out.append("")

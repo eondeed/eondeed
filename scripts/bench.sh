@@ -122,7 +122,11 @@ for g in $GROUPS_LIST; do
   case "$g" in A|B|C) ;; *) die "组别只能是 A、B、C，给的是 $g" ;; esac
 done
 
-say "编译并构建节点镜像"
+# 结果里记下节点代码的版本。有没提交的改动时加上 dirty，这样的结果不能用于论文。
+COMMIT="$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+if [[ -n "$(git -C "$ROOT" status --porcelain -- . ':(exclude)bench/results' 2>/dev/null)" ]]; then COMMIT="$COMMIT-dirty"; fi
+
+say "编译并构建节点镜像（代码版本 $COMMIT）"
 go build -o bin/ ./cmd/...
 ARCH="$(docker version --format '{{.Server.Arch}}')"
 mkdir -p "$WORK/image" "$OUT" "$WORKLOADS"
@@ -201,7 +205,7 @@ print(max(int(math.ceil(need)), $LANES * 3))")"
           sleep 3
           if bin/rwabench run --workload "$wl" --rpc "$RPCS" --rate "$rate" \
               --warmup "${WARMUP}s" --duration "${DURATION}s" --drain "${DRAIN}s" --out "$OUT/$run" \
-              --label "group=$g,share=$share,rate=$rate,netem=$netem_label,round=$round,propose_ms=$propose" \
+              --label "group=$g,share=$share,rate=$rate,netem=$netem_label,round=$round,propose_ms=$propose,commit=$COMMIT" \
               > "$WORK/run.log" 2>&1; then
             sed -n 's/^吞吐 */    吞吐 /p; s/^  全部 /    确认时间 /p' "$WORK/run.log"
             if [[ "${BENCH_LOGS:-0}" == "1" ]]; then save_logs "$OUT/$run"; fi
