@@ -98,13 +98,13 @@ pnpm dev:wallet:mock
 pnpm dev:wallet
 ```
 
-打成 macOS 的 `.app`，结果在 `apps/wallet/src-tauri/target/release/bundle/macos/`：
+打成 macOS 的 `.app`，结果在 `apps/wallet/src-tauri/target/release/bundle/macos/`。这样打的包默认连本机的节点：
 
 ```bash
 pnpm build:wallet
 ```
 
-钱包的数据目录默认是 `~/.rwa`，和命令行钱包共用；想用别的目录，启动前设环境变量 `RWA_HOME`。节点地址和区块浏览器地址在钱包的“设置”里改。
+钱包的数据目录默认是 `~/.rwa`，和命令行钱包共用；想用别的目录，启动前设环境变量 `RWA_HOME`。节点地址和区块浏览器地址在钱包的“设置”里改；装过旧版、保存过设置的，换成新安装包后仍用原来的地址。
 
 ## 检查
 
