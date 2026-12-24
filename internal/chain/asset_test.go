@@ -121,7 +121,7 @@ func (e *env) mustRejectBlock(name string, tx *types.Tx, want error) {
 // holdings 返回账户在链头持有的仓单。
 func (e *env) holdings(a *actor) []codec.Hash {
 	e.t.Helper()
-	ids, head, err := e.c.Holdings(a.addr, 100)
+	ids, head, err := e.c.Holdings(a.addr, nil, 100)
 	if err != nil {
 		e.t.Fatal(err)
 	}
@@ -598,7 +598,7 @@ func TestReplayWithAssets(t *testing.T) {
 	}
 	for _, who := range []*actor{alice, bob, carol} {
 		a := e.holdings(who)
-		b, _, _ := dst.Holdings(who.addr, 100)
+		b, _, _ := dst.Holdings(who.addr, nil, 100)
 		if len(a) != len(b) {
 			t.Fatal("重放后持有索引不同")
 		}
@@ -608,7 +608,7 @@ func TestReplayWithAssets(t *testing.T) {
 			}
 		}
 	}
-	if h, _, _ := dst.Holdings(carol.addr, 100); len(h) != 2 {
+	if h, _, _ := dst.Holdings(carol.addr, nil, 100); len(h) != 2 {
 		t.Fatalf("carol 名下应有 2 张仓单，实际 %d", len(h))
 	}
 }

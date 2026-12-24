@@ -31,6 +31,8 @@ const (
 // 规范化之后，键的顺序、缩进和换行都不再影响结果；任何一个值的改动都会
 // 改变结果。规则：
 //   - 最外层必须是 JSON 对象。
+//   - 同一个对象里键不能重复。重复的键在不同的程序里读出来的值可能不同，
+//     这样的资料没有唯一的含义。
 //   - 数字必须是 64 位整数。金额请用最小单位，或写成字符串。
 //   - 嵌套不超过 12 层，规范化后不超过 64 KiB。
 //
@@ -38,8 +40,11 @@ const (
 func Canonicalize(jsonDoc []byte) ([]byte, error) {
 	dec := json.NewDecoder(bytes.NewReader(jsonDoc))
 	dec.UseNumber()
-	var v any
-	if err := dec.Decode(&v); err != nil {
+	v, err := parseValue(dec, "", 0)
+	if err != nil {
+		if errors.Is(err, errDocRule) {
+			return nil, err
+		}
 		return nil, fmt.Errorf("资料不是合法的 JSON: %w", err)
 	}
 	if _, err := dec.Token(); err != io.EOF {
@@ -61,6 +66,69 @@ func Canonicalize(jsonDoc []byte) ([]byte, error) {
 		return nil, fmt.Errorf("资料规范化后为 %d 字节，超过上限 %d", len(out), MaxDocBytes)
 	}
 	return out, nil
+}
+
+// errDocRule 标记资料违反了规范化规则（而不是 JSON 语法错误）。
+var errDocRule = errors.New("资料不符合规则")
+
+// parseValue 逐个记号读出一个 JSON 值。标准库把对象解到映射里时，重复的键
+// 后一个悄悄盖掉前一个，所以这里自己读，遇到重复的键就报出它的位置。
+// path 是这个值在资料里的位置，用于报错。
+func parseValue(dec *json.Decoder, path string, depth int) (any, error) {
+	if depth > maxDepth {
+		return nil, fmt.Errorf("%w：嵌套超过 %d 层", errDocRule, maxDepth)
+	}
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, err
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok {
+		return tok, nil // 字符串、数字、布尔值或 null
+	}
+	switch delim {
+	case '{':
+		out := map[string]any{}
+		for dec.More() {
+			keyTok, err := dec.Token()
+			if err != nil {
+				return nil, err
+			}
+			key, ok := keyTok.(string)
+			if !ok {
+				return nil, errors.New("对象的键不是字符串")
+			}
+			at := path + "." + key
+			if path == "" {
+				at = key
+			}
+			if _, dup := out[key]; dup {
+				return nil, fmt.Errorf("%w：键 %q 出现了不止一次", errDocRule, at)
+			}
+			if out[key], err = parseValue(dec, at, depth+1); err != nil {
+				return nil, err
+			}
+		}
+		if _, err := dec.Token(); err != nil { // 读掉 }
+			return nil, err
+		}
+		return out, nil
+	case '[':
+		out := []any{}
+		for i := 0; dec.More(); i++ {
+			item, err := parseValue(dec, fmt.Sprintf("%s[%d]", path, i), depth+1)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, item)
+		}
+		if _, err := dec.Token(); err != nil { // 读掉 ]
+			return nil, err
+		}
+		return out, nil
+	default:
+		return nil, fmt.Errorf("多余的 %q", delim)
+	}
 }
 
 func normalize(v any, depth int) (any, error) {

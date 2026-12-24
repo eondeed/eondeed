@@ -308,6 +308,8 @@ func (e *Engine) execute(outs []consensus.Output) {
 				"signers", len(o.Commit.Sigs))
 			e.heightStart = time.Now()
 			e.net.Committed(h.Height)
+		case consensus.HaveBlock:
+			e.remember(o.Block)
 		case consensus.WantBlock:
 			e.net.FetchBlock(o.Height, o.BlockID, o.Holders)
 		case consensus.Misbehavior:

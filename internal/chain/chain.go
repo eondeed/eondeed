@@ -201,6 +201,29 @@ func (c *Chain) View() *state.View {
 	return state.NewView(c.st, c.Head().StateRoot)
 }
 
+// Snapshot 返回链头和它的状态。两者取自同一时刻：分别调用 Head 和 View
+// 的话，中间可能提交了一个区块，高度和状态就对不上了。
+func (c *Chain) Snapshot() (store.Head, *state.View) {
+	head := c.Head()
+	return head, state.NewView(c.st, head.StateRoot)
+}
+
+// DroppedError 表示一笔交易曾在这个节点的交易池里，后来被移出，没有上链。
+// 它满足 errors.Is(err, ErrNotFound)。
+type DroppedError struct {
+	Kind   mempool.DropKind
+	Reason string
+	// Final 为 true 表示这笔交易的序号已被别的交易用掉，在哪个节点上都不会再上链。
+	Final bool
+}
+
+func (e *DroppedError) Error() string {
+	return "交易曾进入交易池，后来被移出，没有上链：" + e.Reason
+}
+
+// Is 让 errors.Is(err, ErrNotFound) 成立。
+func (e *DroppedError) Is(target error) bool { return target == ErrNotFound }
+
 // StateRootAt 返回指定高度提交后的状态根。高度 0 是创世状态。
 func (c *Chain) StateRootAt(height uint64) (codec.Hash, error) {
 	if height == 0 {
@@ -214,6 +237,7 @@ func (c *Chain) StateRootAt(height uint64) (codec.Hash, error) {
 }
 
 // SubmitTx 解码一笔交易并放入交易池，返回交易 ID。
+// 交易能解码但没有进入交易池时，交易 ID 仍然返回，调用方可以据此查它的状态。
 func (c *Chain) SubmitTx(raw []byte) (codec.Hash, error) {
 	if uint64(len(raw)) > c.gen.Params.MaxTxBytes {
 		return codec.Hash{}, state.ErrTxTooLarge
@@ -223,7 +247,7 @@ func (c *Chain) SubmitTx(raw []byte) (codec.Hash, error) {
 		return codec.Hash{}, err
 	}
 	if err := c.pool.Add(tx); err != nil {
-		return codec.Hash{}, err
+		return tx.ID(), err
 	}
 	return tx.ID(), nil
 }
@@ -521,6 +545,16 @@ func (c *Chain) Tx(id codec.Hash) (*TxInfo, error) {
 		if tx := c.pool.Get(id); tx != nil {
 			return &TxInfo{Tx: tx}, nil
 		}
+		// 查索引和查交易池之间，这笔交易可能正好上了链、从池里移走了。
+		// 提交区块时先写索引、后清交易池，所以再查一次索引就不会漏。
+		if loc, ok, err = c.st.TxLocation(id); err != nil {
+			return nil, err
+		}
+	}
+	if !ok {
+		if d, was := c.pool.Dropped(id); was {
+			return nil, &DroppedError{Kind: d.Kind, Reason: d.Reason, Final: d.Final()}
+		}
 		return nil, ErrNotFound
 	}
 	b, err := c.BlockAt(loc.Height)
@@ -611,10 +645,10 @@ func (c *Chain) AssetHistory(id codec.Hash, from uint64, limit int) ([]store.Ass
 
 // Holdings 返回账户在链头持有的仓单（含已核销的），最多 limit 个，
 // 以及这份结果对应的链头。
-func (c *Chain) Holdings(holder types.Address, limit int) ([]codec.Hash, store.Head, error) {
+func (c *Chain) Holdings(holder types.Address, after *codec.Hash, limit int) ([]codec.Hash, store.Head, error) {
 	c.indexMu.RLock()
 	defer c.indexMu.RUnlock()
-	ids, err := c.st.Holdings(holder, limit)
+	ids, err := c.st.Holdings(holder, after, limit)
 	return ids, c.Head(), err
 }
 

@@ -65,6 +65,12 @@ func usage() {
   register --from <名字> [--tip N] [--wait]
   pay --from <名字> --to <名字或地址> --amount <金额> [--tip N] [--wait]
       金额可写最小单位（如 1500000）或带 rwc 后缀（如 1.5rwc）
+  tx pending                 提交后结果未知、还保存在钱包里的交易
+  tx resend <交易 ID>        把其中一笔原样重发
+
+  提交时连接中断的话，节点可能已经收到交易。这样的交易会留在钱包里：重新执行
+  同样的命令时，钱包先向节点查它，已收到就不再发新的，没收到就原样重发，
+  同一个请求不会变成两笔。各交易命令加 --new 可以不管上一笔，另发一笔新的。
 
 仓单:
   asset issue --from <发行人> --holder <名字或地址> --days <存证天数>
@@ -332,18 +338,65 @@ type field struct {
 	value any
 }
 
-// submit 提交交易并按需等待确认。extra 在交易被节点接受之后才显示。
-func (a *app) submit(tx *types.Tx, wait bool, extra ...field) error {
-	c := a.client()
-	var res rpc.SubmitResult
-	if err := c.Call(rpc.MethodSubmit, rpc.SubmitParam{Tx: tx.Raw()}, &res); err != nil {
-		if isRejected(err) {
-			return fmt.Errorf("节点拒绝了交易: %w", err)
-		}
-		return fmt.Errorf("提交交易时出错，无法确定节点是否已收到: %w", err)
+// 提交后没有得到答复时，向节点查几次这笔交易到了没有。
+const probeTries = 3
+
+// probeGap 是两次查询的间隔。测试里会调小。
+var probeGap = 500 * time.Millisecond
+
+// submit 提交一笔新交易并按需等待确认。extra 在交易被节点接受之后才显示。
+// intent 标识用户的这个请求，见 outbox.go。
+func (a *app) submit(tx *types.Tx, intent string, wait bool, extra ...field) error {
+	// 先存下来再发：答复丢了的话，这是之后查询和重发的依据。
+	if _, err := a.savePending(tx, intent, extra); err != nil {
+		return fmt.Errorf("提交之前没能把交易存进钱包目录: %w", err)
 	}
+	return a.send(tx, wait, extra, false)
+}
+
+// send 把交易发给节点。交易这时已经在 outbox 里，节点明确答复之后才从那里删掉。
+// resend 表示这笔交易以前发出过、结果未知，现在是原样重发。
+func (a *app) send(tx *types.Tx, wait bool, extra []field, resend bool) error {
+	id := tx.ID()
+	var res rpc.SubmitResult
+	var info *rpc.Tx
+	err := a.client().Call(rpc.MethodSubmit, rpc.SubmitParam{Tx: tx.Raw()}, &res)
+	switch {
+	case err == nil:
+	case isRejected(err) && resend:
+		// 上一次它可能已经进了别的节点的交易池。这个节点现在不收（池满、限流、
+		// 余额不够），不说明它在别处也没了，所以记录留着。
+		return fmt.Errorf("节点没有接受重发的交易: %w\n"+
+			"交易 ID   %s\n"+
+			"这笔交易仍留在钱包里。它上一次发出后可能已经到了别的节点，在它的序号被别的交易用掉之前仍有可能生效。\n"+
+			"稍后重新执行同样的命令会再试一次；确实要放弃它另发一笔，加 --new。", err, id)
+	case isRejected(err):
+		// 第一次提交就被拒绝：这笔交易没有进过任何节点的交易池。
+		a.dropPending(id)
+		return fmt.Errorf("节点拒绝了交易: %w", err)
+	default:
+		// 没有得到答复：节点可能已经收到，也可能没有。问一下。
+		found := false
+		for i := 0; i < probeTries && !found; i++ {
+			if i > 0 {
+				time.Sleep(probeGap)
+			}
+			info, found, _ = a.lookupTx(id)
+		}
+		if !found {
+			return &unknownResult{id, err}
+		}
+		fmt.Fprintln(os.Stderr, "提交时没有收到节点的答复，查询后确认节点已经收到这笔交易。")
+	}
+	a.dropPending(id)
+	return a.report(tx, wait, extra, info)
+}
+
+// report 显示一笔已被节点接受的交易，并按需等待确认。info 是已经查到的状态，可以为空。
+func (a *app) report(tx *types.Tx, wait bool, extra []field, info *rpc.Tx) error {
+	id := tx.ID()
 	out := map[string]any{
-		"txid":     res.TxID,
+		"txid":     id,
 		"type":     tx.Body.Type.String(),
 		"size":     tx.Size(),
 		"fee":      tx.Body.Fee,
@@ -357,17 +410,21 @@ func (a *app) submit(tx *types.Tx, wait bool, extra ...field) error {
 		}
 	}
 	if !a.jsonOut {
-		fmt.Printf("交易 ID   %s\n", res.TxID)
+		fmt.Printf("交易 ID   %s\n", id)
 		fmt.Printf("类型      %s\n", tx.Body.Type)
 		fmt.Printf("签名      %v\n", algNames(tx))
 		fmt.Printf("长度      %d 字节\n", tx.Size())
 		fmt.Printf("手续费    %d（%s）\n", tx.Body.Fee, types.FormatAmount(tx.Body.Fee))
 	}
-	if wait {
-		info, err := a.waitConfirmed(res.TxID, 60*time.Second)
+	confirmed := info != nil && info.Status == rpc.TxConfirmed
+	if wait && !confirmed {
+		got, err := a.waitConfirmed(id, 60*time.Second)
 		if err != nil {
 			return &submitted{err}
 		}
+		info, confirmed = got, true
+	}
+	if confirmed {
 		out["status"] = info.Status
 		out["height"] = info.Height
 		if !a.jsonOut {
@@ -393,6 +450,7 @@ func algNames(tx *types.Tx) []string {
 func (a *app) waitConfirmed(id codec.Hash, timeout time.Duration) (*rpc.Tx, error) {
 	c := a.client()
 	deadline := time.Now().Add(timeout)
+	evicted := ""
 	for {
 		var info rpc.Tx
 		err := c.Call(rpc.MethodTx, rpc.TxParam{TxID: id}, &info)
@@ -400,10 +458,29 @@ func (a *app) waitConfirmed(id codec.Hash, timeout time.Duration) (*rpc.Tx, erro
 			return &info, nil
 		}
 		var rpcErr *rpc.Error
-		if err != nil && !(errors.As(err, &rpcErr) && rpcErr.Code == rpc.CodeNotFound) {
-			return nil, err
+		if err != nil {
+			if !(errors.As(err, &rpcErr) && rpcErr.Code == rpc.CodeNotFound) {
+				return nil, err
+			}
+			// 节点说它把这笔交易移出了交易池。序号被别的交易用掉的，不会再上链；
+			// 试执行失败的，这个节点不会再打包它，不必再等，但别的节点可能还留着；
+			// 只是池满被挤掉的，接着等。
+			if d := rpcErr.Data; d != nil && d.Dropped != "" {
+				switch {
+				case d.Final:
+					return nil, fmt.Errorf("交易没有上链，也不会再上链：%s", d.Dropped)
+				case d.Kind == rpc.DroppedFailed:
+					return nil, fmt.Errorf("节点试执行这笔交易没有通过，把它移出了交易池：%s\n"+
+						"别的节点上可能还留着它：在它的序号被别的交易用掉之前，不能排除它以后上链。"+
+						"再提交之前先用 rwa tx %s 查询", d.Dropped, id)
+				}
+				evicted = d.Dropped
+			}
 		}
 		if time.Now().After(deadline) {
+			if evicted != "" {
+				return nil, fmt.Errorf("等待 %s 后交易仍未确认。节点报告它被移出了交易池：%s", timeout, evicted)
+			}
 			return nil, fmt.Errorf("等待 %s 后交易仍未确认", timeout)
 		}
 		time.Sleep(200 * time.Millisecond)
@@ -415,9 +492,14 @@ func (a *app) register(args []string) error {
 	from := fs.String("from", "", "账户名")
 	tip := fs.Uint64("tip", 0, "在最低手续费之上多付的数额（最小单位）")
 	wait := fs.Bool("wait", false, "等待交易确认")
+	fresh := fs.Bool("new", false, newFlagUsage)
 	_ = fs.Parse(args)
 	acc, err := a.loadAccount(*from)
 	if err != nil {
+		return err
+	}
+	intent := intentOf("register")
+	if done, err := a.resumePending(acc.Address, intent, *wait, *fresh); done {
 		return err
 	}
 	ctx, err := a.txContext(acc.Address, *tip)
@@ -431,8 +513,10 @@ func (a *app) register(args []string) error {
 	if err != nil {
 		return err
 	}
-	return a.submit(tx, *wait)
+	return a.submit(tx, intent, *wait)
 }
+
+const newFlagUsage = "不管上一次结果未知的同一请求，另发一笔新交易"
 
 func (a *app) pay(args []string) error {
 	fs := flag.NewFlagSet("pay", flag.ExitOnError)
@@ -441,6 +525,7 @@ func (a *app) pay(args []string) error {
 	amountStr := fs.String("amount", "", "金额")
 	tip := fs.Uint64("tip", 0, "在最低手续费之上多付的数额（最小单位）")
 	wait := fs.Bool("wait", false, "等待交易确认")
+	fresh := fs.Bool("new", false, newFlagUsage)
 	_ = fs.Parse(args)
 	if *to == "" || *amountStr == "" {
 		return errors.New("--to 和 --amount 必填")
@@ -461,6 +546,10 @@ func (a *app) pay(args []string) error {
 	if err != nil {
 		return err
 	}
+	intent := intentOf("pay", toAddr, amount)
+	if done, err := a.resumePending(acc.Address, intent, *wait, *fresh); done {
+		return err
+	}
 	ctx, err := a.txContext(acc.Address, *tip)
 	if err != nil {
 		return err
@@ -469,7 +558,7 @@ func (a *app) pay(args []string) error {
 	if err != nil {
 		return err
 	}
-	return a.submit(tx, *wait)
+	return a.submit(tx, intent, *wait)
 }
 
 func (a *app) status() error {
@@ -581,8 +670,21 @@ func (a *app) account(args []string) error {
 }
 
 func (a *app) tx(args []string) error {
+	const usageLine = "用法: rwa tx <交易 ID> | pending | resend <交易 ID>"
+	if len(args) == 0 {
+		return errors.New(usageLine)
+	}
+	switch args[0] {
+	case "pending":
+		if len(args) != 1 {
+			return errors.New(usageLine)
+		}
+		return a.txPending()
+	case "resend":
+		return a.txResend(args[1:])
+	}
 	if len(args) != 1 {
-		return errors.New("用法: rwa tx <交易 ID>")
+		return errors.New(usageLine)
 	}
 	id, err := codec.ParseHash(args[0])
 	if err != nil {
@@ -590,6 +692,11 @@ func (a *app) tx(args []string) error {
 	}
 	var info rpc.Tx
 	if err := a.client().Call(rpc.MethodTx, rpc.TxParam{TxID: id}, &info); err != nil {
+		if isNotFound(err) {
+			if _, perr := a.loadPending(id); perr == nil {
+				return fmt.Errorf("节点没有这笔交易。它提交后结果未知，还保存在钱包里，可以用 rwa tx resend %s 原样重发", id)
+			}
+		}
 		return err
 	}
 	if a.jsonOut {
@@ -706,9 +813,13 @@ func (a *app) proofGet(args []string) error {
 	if err := a.client().Call(rpc.MethodStateProof, p, &proof); err != nil {
 		return err
 	}
-	// 拿到证明先自己验一遍，再交给用户。节点返回的证明必须正是所问的那条记录。
+	// 拿到证明先自己验一遍，再交给用户。节点返回的证明必须正是所问的那条记录、
+	// 所问的那个高度。
 	if !sameTarget(&proof, &p) {
 		return errors.New("节点返回的证明不是所问的那条记录")
+	}
+	if p.Height != nil && proof.Height != *p.Height {
+		return fmt.Errorf("节点返回的证明是高度 %d 的，不是所问的高度 %d", proof.Height, *p.Height)
 	}
 	if err := proof.Verify(); err != nil {
 		return fmt.Errorf("节点返回的证明未通过校验: %w", err)

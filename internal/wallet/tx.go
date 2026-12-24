@@ -2,6 +2,7 @@ package wallet
 
 import (
 	"errors"
+	"math/bits"
 
 	"eondeed/internal/codec"
 	"eondeed/internal/crypto"
@@ -23,9 +24,15 @@ type FeeInputs struct {
 // 总长度：先假设一个手续费，算出长度和应付手续费，再代回去，直到两者一致。
 // 手续费只增不减，至多几轮就稳定。
 func EstimateFee(body types.TxBody, in FeeInputs, algs ...crypto.AlgID) (uint64, error) {
-	fixed := in.BaseFee + in.Tip
+	tooBig := errors.New("手续费超出 64 位，无法表示")
+	fixed, carry := bits.Add64(in.BaseFee, in.Tip, 0)
+	if carry != 0 {
+		return 0, tooBig
+	}
 	if body.Type == types.TxRegister {
-		fixed += in.RegisterFee
+		if fixed, carry = bits.Add64(fixed, in.RegisterFee, 0); carry != 0 {
+			return 0, tooBig
+		}
 	}
 	fee := body.Fee
 	for i := 0; i < 8; i++ {
@@ -34,7 +41,10 @@ func EstimateFee(body types.TxBody, in FeeInputs, algs ...crypto.AlgID) (uint64,
 		if err != nil {
 			return 0, err
 		}
-		need := fixed + uint64(size)
+		need, carry := bits.Add64(fixed, uint64(size), 0)
+		if carry != 0 {
+			return 0, tooBig
+		}
 		if need == fee {
 			return fee, nil
 		}

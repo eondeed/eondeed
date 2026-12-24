@@ -61,6 +61,13 @@ func (p *Params) Validate() error {
 	if p.BlockIntervalMs == 0 {
 		return errors.New("block_interval_ms 必须为正")
 	}
+	// 一笔交易的最低手续费最多是这三项之和，它必须能用 64 位表示。
+	// 否则加法回绕，最低手续费会变成一个很小的数。
+	sum, c1 := bits.Add64(p.BaseFee, p.RegisterFee, 0)
+	_, c2 := bits.Add64(sum, p.MaxTxBytes, 0)
+	if c1|c2 != 0 {
+		return errors.New("base_fee、register_fee 与 max_tx_bytes 之和超出 64 位")
+	}
 	return nil
 }
 
@@ -121,6 +128,13 @@ func (g *Genesis) Validate() error {
 	}
 	if len(g.Validators) == 0 {
 		return errors.New("至少需要一个验证者")
+	}
+	// 创世配置要存进数据库再读回来，列表长度不能超过解码器接受的上限。
+	if len(g.Validators) > codec.MaxArrayElements {
+		return fmt.Errorf("验证者不能超过 %d 个", codec.MaxArrayElements)
+	}
+	if len(g.Alloc) > codec.MaxArrayElements {
+		return fmt.Errorf("创世分配不能超过 %d 条", codec.MaxArrayElements)
 	}
 	seenOp := map[Address]bool{}
 	seenKey := map[string]bool{}

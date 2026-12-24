@@ -135,6 +135,12 @@ var messagesEN = [][2]string{
 	{"交易池已满", "The mempool is full"},
 	{"Nonce 超出可排队的范围", "The nonce is too far ahead to queue"},
 	{"该 Nonce 已有一笔交易在排队", "Another transaction with this nonce is already queued"},
+	{"登记交易必须使用账户当前的 Nonce", "A registration must use the account's current nonce"},
+	{"交易池已满，它前面的 Nonce 还空着，被能立即打包的交易挤出", "The mempool was full and an earlier nonce was still missing, so a transaction that was ready to include took its place"},
+	{"它的 Nonce 已被另一笔上链的交易使用", "Another transaction on chain used its nonce"},
+	{"交易曾进入交易池，后来被移出，没有上链：%v", "The transaction was in the mempool but was removed and isn't on chain: {1}"},
+	{"打包时执行失败：%v", "It failed when a block was being built: {1}"},
+	{"同一账户排在它前面的交易 %s 执行失败（%v），后面的交易一并移出", "An earlier transaction from the same account, {1}, failed ({2}), so the ones after it were removed too"},
 
 	// 节点的 JSON-RPC
 	{"无法连接节点 %s: %w", "Can't reach node {1}: {2}"},
@@ -165,11 +171,17 @@ var messagesEN = [][2]string{
 	{"密钥文件里的地址与私钥不符", "The address in the key file doesn't match its private key"},
 	{"%q 既不是地址也不是有效的账户名", "{1} is neither an address nor a valid account name"},
 	{"手续费估算没有收敛", "The fee estimate didn't converge"},
+	{"手续费超出 64 位，无法表示", "The fee is too large"},
 
 	// 资料包（material）
 	{"资料不是合法的 JSON: %w", "The documents aren't valid JSON: {1}"},
 	{"资料的 JSON 对象之后还有多余内容", "There is extra content after the JSON object"},
 	{"资料的最外层必须是一个 JSON 对象", "The documents must be a JSON object"},
+	{"资料不符合规则", "The documents don't follow the rules"},
+	{"%w：嵌套超过 %d 层", "{1}: they are nested more than {2} levels deep"},
+	{"%w：键 %q 出现了不止一次", "{1}: the key {2} appears more than once"},
+	{"对象的键不是字符串", "an object key isn't text"},
+	{"多余的 %q", "unexpected {1}"},
 	{"资料规范化后为 %d 字节，超过上限 %d", "The documents take {1} bytes, over the limit of {2}"},
 	{"资料嵌套超过 %d 层", "The documents are nested more than {1} levels deep"},
 	{"资料里的数字必须是整数：%s 请改用最小单位或写成字符串", "Numbers must be whole: write {1} in a smaller unit or as text"},
@@ -194,6 +206,7 @@ var messagesEN = [][2]string{
 	{"资料包里的盐长度不对", "The salt in the document package has the wrong length"},
 	{"资料包的内容与它声明的承诺不符", "The contents of the document package don't match its stated commitment"},
 	{"资料包文件格式错误: %w", "The document package file isn't valid: {1}"},
+	{"%s 已存在: %w", "{1} already exists: {2}"},
 
 	// 审计（audit）
 	{"不支持的证据包版本 %d", "Unsupported evidence version {1}"},

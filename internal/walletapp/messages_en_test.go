@@ -58,23 +58,57 @@ func TestEveryMessageHasEnglish(t *testing.T) {
 						return false
 					}
 				}
-				lit, ok := n.(*ast.BasicLit)
-				if !ok || lit.Kind != token.STRING {
+				// 用加号拼起来的说明按拼好的整句查，中间的变量当作一个参数。
+				e, ok := n.(ast.Expr)
+				if !ok {
 					return true
 				}
-				s, err := strconv.Unquote(lit.Value)
-				if err != nil || !han.MatchString(s) || strings.HasPrefix(s, "state: ") {
+				s, ok := message(e)
+				if !ok {
 					return true
+				}
+				if !han.MatchString(s) || strings.HasPrefix(s, "state: ") {
+					return false
 				}
 				sample := strings.ReplaceAll(s, "%d", "7")
 				sample = verb.ReplaceAllString(sample, "x")
 				if en := english(sample); han.MatchString(en) {
-					t.Errorf("%s: 没有英文: %s", fset.Position(lit.Pos()), s)
+					t.Errorf("%s: 没有英文: %s", fset.Position(e.Pos()), s)
 				}
-				return true
+				return false
 			})
 		}
 	}
+}
+
+// message 取出一个字符串字面量，或者几段用加号拼成的字符串；拼进去的变量写成 %v。
+// 不是这两种，或者里面没有字面量，返回 false。
+func message(e ast.Expr) (string, bool) {
+	switch x := e.(type) {
+	case *ast.BasicLit:
+		if x.Kind != token.STRING {
+			return "", false
+		}
+		s, err := strconv.Unquote(x.Value)
+		return s, err == nil
+	case *ast.BinaryExpr:
+		if x.Op != token.ADD {
+			return "", false
+		}
+		a, okA := message(x.X)
+		b, okB := message(x.Y)
+		if !okA && !okB {
+			return "", false
+		}
+		if !okA {
+			a = "%v"
+		}
+		if !okB {
+			b = "%v"
+		}
+		return a + b, true
+	}
+	return "", false
 }
 
 func TestEnglish(t *testing.T) {
@@ -87,6 +121,10 @@ func TestEnglish(t *testing.T) {
 		{"连不上节点：节点返回了无法解析的响应（HTTP 502）",
 			"Can't reach the node: The node sent a response that couldn't be parsed (HTTP 502)"},
 		{"无法连接节点 http://127.0.0.1:1: connection refused", "Can't reach node http://127.0.0.1:1: connection refused"},
+		{`仓单资料不合规范：资料不符合规则：键 "货物.数量" 出现了不止一次`,
+			`The receipt's documents aren't valid: The documents don't follow the rules: the key "货物.数量" appears more than once`},
+		{"同一账户排在它前面的交易 1a2b 执行失败（余额不足），后面的交易一并移出",
+			"An earlier transaction from the same account, 1a2b, failed (Not enough balance), so the ones after it were removed too"},
 		// 参数换了顺序
 		{"节点 http://a 上高度 12 的区块头", "Block header at height 12 on node http://a"},
 		{"节点 http://a 上高度 12 的区块头。各步所在的区块头没有另外核对",

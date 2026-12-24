@@ -50,7 +50,31 @@ const (
 type Error struct {
 	Code    int    `json:"code"`
 	Message string `json:"message"`
+	// Data 是附加信息，大多数错误没有。
+	Data *ErrorData `json:"data,omitempty"`
 }
+
+// ErrorData 是错误的附加信息。
+type ErrorData struct {
+	// Dropped 在查询交易得到“未找到”时出现：这笔交易曾在节点的交易池里，
+	// 后来被移出，没有上链。内容是原因。
+	Dropped string `json:"dropped,omitempty"`
+	// Kind 是移出的种类，见下面的常量。
+	Kind string `json:"kind,omitempty"`
+	// Final 为 true 表示这笔交易的序号已经被别的交易用掉，它在哪个节点上都不会再上链。
+	// 为 false 时只是本节点不再保留它，别的节点可能还留着。
+	Final bool `json:"final,omitempty"`
+}
+
+// 交易被移出交易池的种类。
+const (
+	// DroppedFailed：本节点打包时试执行没有通过。
+	DroppedFailed = "failed"
+	// DroppedReplaced：它的序号已被另一笔上链的交易使用。
+	DroppedReplaced = "replaced"
+	// DroppedEvicted：池满时被挤出。
+	DroppedEvicted = "evicted"
+)
 
 func (e *Error) Error() string { return e.Message }
 
@@ -174,8 +198,14 @@ type SubmitParam struct {
 }
 
 // SubmitResult 是 tx_submit 的结果。
+//
+// 同一笔交易可以重复提交：提交者没收到上一次的答复时只能这样做。
+// 节点已经有它时不报错，Status 说明它在哪里。
 type SubmitResult struct {
 	TxID codec.Hash `json:"txid"`
+	// Status 在交易是新收下的时为空；交易早已在交易池里时是 pending，
+	// 早已确认时是 confirmed。
+	Status string `json:"status,omitempty"`
 }
 
 // TxParam 是 tx_get 的参数。
@@ -305,9 +335,15 @@ type AssetStep struct {
 }
 
 // AssetListParam 是 asset_list 的参数。
+//
+// 结果按资产 ID 升序，一次最多 MaxListLimit 张。返回的张数等于 Limit 时可能
+// 还有更多：把最后一张的资产 ID 作为 After 再取下一页。每一页都是取它时
+// 链头上的情况，页与页之间链头可能已经前进，各张仓单的 height 字段如实反映。
 type AssetListParam struct {
 	Holder types.Address `json:"holder"`
 	Limit  int           `json:"limit,omitempty"`
+	// After 不为空时，从这个资产 ID 之后开始。
+	After *codec.Hash `json:"after,omitempty"`
 }
 
 // BlockParam 是 block_get 的参数。Height 和 ID 二选一，都不给时返回链头区块。

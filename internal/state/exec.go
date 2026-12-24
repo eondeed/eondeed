@@ -101,17 +101,29 @@ func hasExactly(tx *types.Tx, required []crypto.AlgID) bool {
 	return true
 }
 
+// satAdd 返回 a+b，超出 64 位时返回最大值。
+func satAdd(a, b uint64) uint64 {
+	sum, carry := bits.Add64(a, b, 0)
+	if carry != 0 {
+		return ^uint64(0)
+	}
+	return sum
+}
+
 // FixedFee 返回手续费里与交易长度无关的部分。
+//
+// 创世参数校验保证了这里和 MinFee 的加法不会溢出。仍然用饱和加法：
+// 万一参数没有经过校验，结果是谁也付不起的最大值，而不是回绕成一个小数。
 func (e *Executor) FixedFee(tx *types.Tx) uint64 {
 	if tx.Body.Type == types.TxRegister {
-		return e.Params.BaseFee + e.Params.RegisterFee
+		return satAdd(e.Params.BaseFee, e.Params.RegisterFee)
 	}
 	return e.Params.BaseFee
 }
 
 // MinFee 返回这笔交易的最低手续费：固定部分加完整编码的字节数。
 func (e *Executor) MinFee(tx *types.Tx) uint64 {
-	return e.FixedFee(tx) + uint64(tx.Size())
+	return satAdd(e.FixedFee(tx), uint64(tx.Size()))
 }
 
 // CheckBasic 做不依赖账户状态的检查：链 ID、长度、最低手续费、签名算法

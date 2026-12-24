@@ -208,6 +208,8 @@ type ValidatorSet struct {
 	index map[Address]int
 	total uint64
 	hash  codec.Hash
+	// unit 是各验证者投票权的最大公约数，排提议者时先把投票权除以它。
+	unit uint64
 }
 
 // NewValidatorSet 由验证者列表建立集合。列表必须已经过创世配置的检查：
@@ -221,8 +223,19 @@ func NewValidatorSet(vals []Validator) *ValidatorSet {
 	for i, v := range sorted {
 		s.index[v.Operator] = i
 		s.total += v.Power
+		s.unit = gcd(s.unit, v.Power)
+	}
+	if s.unit == 0 {
+		s.unit = 1 // 空集合或投票权为 0，创世检查不会放过；这里只是不让除法出错
 	}
 	return s
+}
+
+func gcd(a, b uint64) uint64 {
+	for b != 0 {
+		a, b = b, a%b
+	}
+	return a
 }
 
 // Len 返回验证者个数。
@@ -279,18 +292,29 @@ func (s *ValidatorSet) HasOneThird(power uint64) bool { return moreThan(power, s
 
 // Proposer 返回某个高度、某一轮的提议者。
 //
-// 加权轮询：把总投票权看作同样多个槽位，按地址顺序分给各验证者，
-// 第 (高度 + 轮次) mod 总投票权 个槽位属于谁，谁就是提议者。
-// 它只取决于集合、高度和轮次，任何节点都能独立算出，不需要保存轮转状态。
+// 第 0 轮按投票权加权：各人的投票权先除以它们的最大公约数，得到各自的份数；
+// 把份数总和看作同样多个槽位，按地址顺序分给各验证者，第
+// (高度 mod 份数总和) 个槽位属于谁，谁就是这个高度第 0 轮的提议者。
+// 之后每换一轮，按地址顺序换成下一个验证者。
+//
+// 这样一个高度里连续的各轮总是不同的人：某个验证者掉线时，只耽误一轮。
+// 如果轮次也去占槽位，投票权是 100 的验证者掉线，要连着空等 100 轮。
+// 投票权都相等时（不论数值），结果就是按 (高度 + 轮次) 逐个轮流。
+//
+// 结果只取决于集合、高度和轮次，任何节点都能独立算出，不需要保存轮转状态。
 func (s *ValidatorSet) Proposer(height uint64, round uint32) Address {
-	slot := (height + uint64(round)) % s.total
-	for _, v := range s.vals {
-		if slot < v.Power {
-			return v.Operator
+	slot := height % (s.total / s.unit)
+	first := len(s.vals) - 1
+	for i, v := range s.vals {
+		share := v.Power / s.unit
+		if slot < share {
+			first = i
+			break
 		}
-		slot -= v.Power
+		slot -= share
 	}
-	return s.vals[len(s.vals)-1].Operator // 不会到达
+	n := uint64(len(s.vals))
+	return s.vals[(uint64(first)+uint64(round)%n)%n].Operator
 }
 
 // VerifyVote 检查投票来自集合里的验证者且签名有效。

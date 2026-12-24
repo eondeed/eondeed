@@ -714,3 +714,124 @@ func TestNetworkRestarts(t *testing.T) {
 	c.noEquivocation()
 	t.Logf("8 次重启后全部节点确认到高度 %d；观察节点共收到 %d 条共识消息，没有矛盾", target, c.obs.count())
 }
+
+// 节点断开期间收下的交易，重新连上之后会补发出去。
+//
+// 用只跟随的节点来测：它从不提议，收下的交易只有传给验证者才可能上链。
+// 交易只在进入交易池时广播一次的话，这笔交易会永远留在它自己的池里。
+func TestNetworkResendAfterReconnect(t *testing.T) {
+	c := newCluster(t, 4)
+	c.startObserver()
+	c.startAll()
+	c.waitHeight(2, 30*time.Second, c.all()...)
+	alice, bob := c.users[0], c.users[1]
+
+	// 把只跟随的节点单独隔开，再把交易交给它。
+	c.partition(nil, c.all())
+	time.Sleep(2 * time.Second)
+	tx := c.pay(alice, 0, bob.Address, types.UnitsPerRWC)
+	id, err := c.obsChain.SubmitTx(tx.Raw())
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.obsNet.BroadcastTx(tx.Raw())
+	// 隔得够久，广播层自己留着的最近消息也过期了。
+	time.Sleep(8 * time.Second)
+	for i := range c.m {
+		if c.m[i].node.Chain.Pool().Get(id) != nil {
+			t.Fatalf("场景没有搭起来：隔开期间节点 %d 收到了这笔交易", i)
+		}
+	}
+
+	c.heal()
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		if info, err := c.m[0].node.Chain.Tx(id); err == nil && info.Confirmed {
+			t.Logf("重新连上之后，交易在高度 %d 确认", info.Height)
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("重新连上 30 秒后，断开期间收下的交易仍然没有传到验证者")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	c.stopAll()
+}
+
+// 四个节点一起停下，只回来三个：不论缺的是哪一个，剩下的三个都能继续出块；
+// 第四个回来之后追上，全程没有节点对同一位置签出不同内容。
+//
+// 停下的时刻各不相同，有的落在提议之后、确认之前，那时节点各自带着锁。
+// 锁定区块的提议者没回来时，其余节点要靠自己记下的区块正文把它重新提出来。
+// 各种锁的状态由共识仿真测试逐一构造，这里是在真实的网络和存储上走一遍。
+//
+// 每一轮停下之前提交一笔交易，让正在进行的区块不是空的。这笔交易不一定能确认：
+// 交易池只在内存里，四个节点一起停下时它如果还没进一个被锁定的区块，就丢了。
+// 所以这里不要求它们都确认，只要求各节点对确认了几笔的结论一致。
+func TestNetworkAllRestartOneMissing(t *testing.T) {
+	c := newCluster(t, 4)
+	c.startAll()
+	c.startObserver()
+	c.waitHeight(3, 30*time.Second, c.all()...)
+	alice, bob := c.users[0], c.users[1]
+	nonceAt := func(i int) uint64 {
+		acc, err := c.m[i].node.Chain.View().Account(alice.Address)
+		if err != nil {
+			t.Fatalf("读节点 %d 上的账户: %v", i, err)
+		}
+		return acc.Nonce
+	}
+
+	for cycle := 0; cycle < 4; cycle++ {
+		missing := cycle
+		// 上一轮的交易可能没确认，序号以链上的为准。
+		tx := c.pay(alice, nonceAt((cycle+1)%4), bob.Address, types.UnitsPerRWC)
+		if _, err := c.m[(cycle+1)%4].node.SubmitTx(tx.Raw()); err != nil {
+			t.Fatalf("第 %d 轮提交交易: %v", cycle, err)
+		}
+		// 等到有节点锁定了区块再一起停：这时区块得到了足够的预投票，还没有确认。
+		// 锁定到确认只隔几毫秒，不一定每次都赶得上，赶不上时停在两个区块之间。
+		locked := false
+		for deadline := time.Now().Add(2 * time.Second); !locked && time.Now().Before(deadline); {
+			for _, m := range c.m {
+				if st := m.node.ConsensusState(); st != nil && st.LockedRound >= 0 {
+					locked = true
+				}
+			}
+			if !locked {
+				time.Sleep(time.Millisecond)
+			}
+		}
+		var wg sync.WaitGroup
+		for i := range c.m {
+			wg.Add(1)
+			go func() { defer wg.Done(); c.stop(i) }()
+		}
+		wg.Wait()
+		before := c.maxHeight()
+		var back []int
+		for i := range c.m {
+			if i != missing {
+				c.start(i)
+				back = append(back, i)
+			}
+		}
+		c.waitHeight(before+2, 120*time.Second, back...)
+		c.start(missing)
+		c.waitHeight(c.maxHeight()+1, 60*time.Second, c.all()...)
+		t.Logf("第 %d 轮：停在高度 %d（停机前有节点锁定了区块：%v），节点 %d 缺席时其余三个继续出块，它回来后追上",
+			cycle, before, locked, missing)
+	}
+	target := c.maxHeight() + 2
+	c.waitHeight(target, 60*time.Second, c.all()...)
+	c.checkChains(target)
+	c.noEquivocation()
+	confirmed := nonceAt(0)
+	for i := range c.m {
+		if got := nonceAt(i); got != confirmed {
+			t.Fatalf("节点 0 上确认了 %d 笔交易，节点 %d 上是 %d 笔", confirmed, i, got)
+		}
+	}
+	t.Logf("四笔交易里确认了 %d 笔", confirmed)
+	c.stopAll()
+}

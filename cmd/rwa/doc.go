@@ -94,6 +94,17 @@ func (a *app) docVerify(args []string) error {
 		if *height >= 0 && proof.Height != uint64(*height) {
 			return fmt.Errorf("证明文件的高度是 %d，不是 --height 给出的 %d", proof.Height, *height)
 		}
+		if *rootHex == "" {
+			// 状态根要向节点核对：先确认节点跑的就是资料所属的那条链。
+			// 给了 --root 时不联网，链是否相符由状态根的来源保证。
+			var params rpc.ChainParams
+			if err := a.client().Call(rpc.MethodParams, nil, &params); err != nil {
+				return err
+			}
+			if params.ChainID != chainID {
+				return fmt.Errorf("资料属于链 %s，节点是 %s", chainID, params.ChainID)
+			}
+		}
 	} else {
 		var params rpc.ChainParams
 		if err := a.client().Call(rpc.MethodParams, nil, &params); err != nil {
@@ -110,6 +121,9 @@ func (a *app) docVerify(args []string) error {
 		proof = &rpc.StateProof{}
 		if err := a.client().Call(rpc.MethodStateProof, p, proof); err != nil {
 			return err
+		}
+		if p.Height != nil && proof.Height != *p.Height {
+			return fmt.Errorf("校验失败：节点返回的证明是高度 %d 的，不是所问的高度 %d", proof.Height, *p.Height)
 		}
 	}
 	if proof.AssetID == nil || proof.Address != nil || *proof.AssetID != assetID {
@@ -155,7 +169,12 @@ func (a *app) docVerify(args []string) error {
 		}
 	}
 	if a.jsonOut {
-		out := map[string]any{"valid": true, "asset": view, "commitment": commitment, "state_root": proof.StateRoot, "anchor": anchor}
+		out := map[string]any{
+			"valid": true, "asset": view, "commitment": commitment, "state_root": proof.StateRoot, "anchor": anchor,
+			"chain_id": chainID, "height": proof.Height,
+			// 给了 --root 又用了证明文件时全程不联网，链 ID 只是资料自己声明的。
+			"chain_id_checked_with_node": *proofPath == "" || *rootHex == "",
+		}
 		if *show {
 			out["document"] = json.RawMessage(docJSON)
 		}

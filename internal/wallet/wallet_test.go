@@ -206,3 +206,17 @@ func TestAssetTxFeesAreExact(t *testing.T) {
 		t.Fatal("转给自己应被钱包拒绝")
 	}
 }
+
+// 小费大到让手续费超出 64 位时，估算报错，而不是回绕成一个小数。
+func TestFeeEstimateOverflow(t *testing.T) {
+	body := types.TxBody{Version: types.TxVersion, ChainID: "c", Type: types.TxRegister}
+	for name, in := range map[string]FeeInputs{
+		"小费取最大值":   {BaseFee: 1000, Tip: ^uint64(0)},
+		"加上登记费溢出":  {BaseFee: 1, RegisterFee: ^uint64(0)},
+		"加上交易长度溢出": {BaseFee: 1000, Tip: ^uint64(0) - 1000},
+	} {
+		if fee, err := EstimateFee(body, in, crypto.AlgMLDSA44, crypto.AlgSLHDSA128s); err == nil {
+			t.Errorf("%s：应当报错，实际算出 %d", name, fee)
+		}
+	}
+}

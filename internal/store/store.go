@@ -275,6 +275,26 @@ func (s *Store) PutJournal(height uint64, name string, value []byte) error {
 	return nil
 }
 
+// PutJournalBatch 在一次同步写入里写下同一高度的几条共识签名记录。
+// 它们要么都在磁盘上，要么都不在。
+func (s *Store) PutJournalBatch(height uint64, names []string, values [][]byte) error {
+	if len(names) != len(values) {
+		return errors.New("store: 签名记录的名称和内容个数不同")
+	}
+	defer s.synced("签名记录", time.Now())
+	b := s.db.NewBatch()
+	defer b.Close()
+	for i, name := range names {
+		if err := b.Set(journalKey(height, name), values[i], nil); err != nil {
+			return fmt.Errorf("store: 写入签名记录失败: %w", err)
+		}
+	}
+	if err := b.Commit(pebble.Sync); err != nil {
+		return fmt.Errorf("store: 写入签名记录失败: %w", err)
+	}
+	return nil
+}
+
 // Journal 返回本节点在指定高度的全部签名记录，按名称排序。
 func (s *Store) Journal(height uint64) (names []string, values [][]byte, err error) {
 	lower := heightKey(prefixJournal, height)
@@ -406,12 +426,18 @@ func (s *Store) AssetHistory(id codec.Hash, from uint64, limit int) ([]AssetStep
 	return out, nil
 }
 
-// Holdings 返回账户当前持有的仓单的资产 ID（含已核销的），最多 limit 个。
-func (s *Store) Holdings(holder types.Address, limit int) ([]codec.Hash, error) {
+// Holdings 返回账户当前持有的仓单的资产 ID（含已核销的），按资产 ID 升序，
+// 最多 limit 个。after 不为 nil 时从它之后开始，用于翻页。
+func (s *Store) Holdings(holder types.Address, after *codec.Hash, limit int) ([]codec.Hash, error) {
 	prefix := hashKey(prefixHolding, holder[:])
+	lower := prefix
+	if after != nil {
+		// 紧跟在 after 这一条之后的键。
+		lower = append(append(append([]byte(nil), prefix...), after[:]...), 0)
+	}
 	var out []codec.Hash
 	var bad bool
-	err := s.scan(prefix, prefixEnd(prefix), func(key, _ []byte) bool {
+	err := s.scan(lower, prefixEnd(prefix), func(key, _ []byte) bool {
 		if len(key) != 1+2*codec.HashSize {
 			bad = true
 			return false
