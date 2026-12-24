@@ -59,9 +59,22 @@ type ErrorData struct {
 	// Dropped 在查询交易得到“未找到”时出现：这笔交易曾在节点的交易池里，
 	// 后来被移出，没有上链。内容是原因。
 	Dropped string `json:"dropped,omitempty"`
-	// Final 为 true 表示这笔交易不重新提交就不会再上链。
+	// Kind 是移出的种类，见下面的常量。
+	Kind string `json:"kind,omitempty"`
+	// Final 为 true 表示这笔交易的序号已经被别的交易用掉，它在哪个节点上都不会再上链。
+	// 为 false 时只是本节点不再保留它，别的节点可能还留着。
 	Final bool `json:"final,omitempty"`
 }
+
+// 交易被移出交易池的种类。
+const (
+	// DroppedFailed：本节点打包时试执行没有通过。
+	DroppedFailed = "failed"
+	// DroppedReplaced：它的序号已被另一笔上链的交易使用。
+	DroppedReplaced = "replaced"
+	// DroppedEvicted：池满时被挤出。
+	DroppedEvicted = "evicted"
+)
 
 func (e *Error) Error() string { return e.Message }
 

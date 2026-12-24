@@ -345,18 +345,27 @@ func (a *app) submit(tx *types.Tx, intent string, wait bool, extra ...field) err
 	if _, err := a.savePending(tx, intent, extra); err != nil {
 		return fmt.Errorf("提交之前没能把交易存进钱包目录: %w", err)
 	}
-	return a.send(tx, wait, extra)
+	return a.send(tx, wait, extra, false)
 }
 
 // send 把交易发给节点。交易这时已经在 outbox 里，节点明确答复之后才从那里删掉。
-func (a *app) send(tx *types.Tx, wait bool, extra []field) error {
+// resend 表示这笔交易以前发出过、结果未知，现在是原样重发。
+func (a *app) send(tx *types.Tx, wait bool, extra []field, resend bool) error {
 	id := tx.ID()
 	var res rpc.SubmitResult
 	var info *rpc.Tx
 	err := a.client().Call(rpc.MethodSubmit, rpc.SubmitParam{Tx: tx.Raw()}, &res)
 	switch {
 	case err == nil:
+	case isRejected(err) && resend:
+		// 上一次它可能已经进了别的节点的交易池。这个节点现在不收（池满、限流、
+		// 余额不够），不说明它在别处也没了，所以记录留着。
+		return fmt.Errorf("节点没有接受重发的交易: %w\n"+
+			"交易 ID   %s\n"+
+			"这笔交易仍留在钱包里。它上一次发出后可能已经到了别的节点，在它的序号被别的交易用掉之前仍有可能生效。\n"+
+			"稍后重新执行同样的命令会再试一次；确实要放弃它另发一笔，加 --new。", err, id)
 	case isRejected(err):
+		// 第一次提交就被拒绝：这笔交易没有进过任何节点的交易池。
 		a.dropPending(id)
 		return fmt.Errorf("节点拒绝了交易: %w", err)
 	default:
@@ -447,11 +456,17 @@ func (a *app) waitConfirmed(id codec.Hash, timeout time.Duration) (*rpc.Tx, erro
 			if !(errors.As(err, &rpcErr) && rpcErr.Code == rpc.CodeNotFound) {
 				return nil, err
 			}
-			// 节点说它把这笔交易移出了交易池。原因是执行失败或序号被占用时，
-			// 再等也不会确认，直接报告；只是池满被挤掉的话，别的节点可能还留着它。
+			// 节点说它把这笔交易移出了交易池。序号被别的交易用掉的，不会再上链；
+			// 试执行失败的，这个节点不会再打包它，不必再等，但别的节点可能还留着；
+			// 只是池满被挤掉的，接着等。
 			if d := rpcErr.Data; d != nil && d.Dropped != "" {
-				if d.Final {
-					return nil, fmt.Errorf("交易没有上链，节点把它移出了交易池：%s", d.Dropped)
+				switch {
+				case d.Final:
+					return nil, fmt.Errorf("交易没有上链，也不会再上链：%s", d.Dropped)
+				case d.Kind == rpc.DroppedFailed:
+					return nil, fmt.Errorf("节点试执行这笔交易没有通过，把它移出了交易池：%s\n"+
+						"别的节点上可能还留着它：在它的序号被别的交易用掉之前，不能排除它以后上链。"+
+						"再提交之前先用 rwa tx %s 查询", d.Dropped, id)
 				}
 				evicted = d.Dropped
 			}

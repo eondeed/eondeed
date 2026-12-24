@@ -120,7 +120,15 @@ func decodeParams(raw json.RawMessage, v any) *Error {
 func (s *Server) internal(err error) *Error {
 	var dropped *chain.DroppedError
 	if errors.As(err, &dropped) {
-		return &Error{Code: CodeNotFound, Message: dropped.Error(), Data: &ErrorData{Dropped: dropped.Reason, Final: dropped.Final}}
+		kind := DroppedEvicted
+		switch dropped.Kind {
+		case mempool.DropFailed:
+			kind = DroppedFailed
+		case mempool.DropReplaced:
+			kind = DroppedReplaced
+		}
+		return &Error{Code: CodeNotFound, Message: dropped.Error(),
+			Data: &ErrorData{Dropped: dropped.Reason, Kind: kind, Final: dropped.Final}}
 	}
 	if errors.Is(err, chain.ErrNotFound) {
 		return &Error{Code: CodeNotFound, Message: "未找到"}
@@ -164,13 +172,25 @@ func (s *Server) dispatch(method string, params json.RawMessage) (any, *Error) {
 		}
 		id, err := s.c.SubmitTx(p.Tx)
 		res := SubmitResult{TxID: id}
+		raw := p.Tx
 		var stale *state.NonceError
 		switch {
 		case err == nil:
 		case errors.Is(err, mempool.ErrKnown):
 			// 重复提交同一笔交易不算错，并且再广播一次：上一次广播时这个节点
 			// 可能正好没有连着别的节点。
-			res.Status = TxPending
+			//
+			// 交易 ID 只覆盖正文，这次送来的字节没有验过签名：正文相同、签名是
+			// 乱写的也会走到这里。所以广播的是池里验过的那一份，不是送来的这一份。
+			info, terr := s.c.Tx(id)
+			if terr != nil {
+				// 刚才还在池里，现在查不到：它这一瞬间被移出了。
+				return nil, s.internal(terr)
+			}
+			if info.Confirmed {
+				return SubmitResult{TxID: id, Status: TxConfirmed}, nil
+			}
+			res.Status, raw = TxPending, info.Tx.Raw()
 		case errors.As(err, &stale):
 			// 序号已经用过。如果用掉它的正是这笔交易，说明它早已确认。
 			if info, terr := s.c.Tx(id); terr == nil && info.Confirmed {
@@ -182,7 +202,7 @@ func (s *Server) dispatch(method string, params json.RawMessage) (any, *Error) {
 			return nil, &Error{Code: CodeTxRejected, Message: err.Error()}
 		}
 		if s.backend != nil {
-			s.backend.BroadcastTx(p.Tx)
+			s.backend.BroadcastTx(raw)
 		}
 		return res, nil
 	case MethodTx:

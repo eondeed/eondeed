@@ -47,6 +47,8 @@ type PV struct {
 	votes     map[string]*types.Vote
 	proposals map[uint32]*savedProposal
 	locks     map[uint32]*savedLock
+	// top 是当前高度签过消息的最靠后一轮，没签过时是 -1。
+	top int64
 }
 
 // savedLock 是签名记录里一张预提交的依据。
@@ -124,8 +126,25 @@ func (pv *PV) load(height uint64) error {
 		}
 	}
 	pv.height, pv.loaded, pv.votes, pv.proposals, pv.locks = height, true, votes, proposals, locks
+	pv.top = -1
+	for _, v := range votes {
+		pv.signedAt(v.Round)
+	}
+	for round := range proposals {
+		pv.signedAt(round)
+	}
 	return nil
 }
+
+// signedAt 记下在某一轮签过消息。
+func (pv *PV) signedAt(round uint32) {
+	if int64(round) > pv.top {
+		pv.top = int64(round)
+	}
+}
+
+// regress 报告在这一轮签新内容是不是回到了已签消息之前的轮次。
+func (pv *PV) regress(round uint32) bool { return int64(round) < pv.top }
 
 // proposedBlock 返回本节点在当前高度提议过的某个区块的编码，没有时返回 nil。
 func (pv *PV) proposedBlock(id codec.Hash) []byte {
@@ -172,6 +191,9 @@ func (pv *PV) signVote(v *types.Vote, lock *consensus.Lock) error {
 		v.Signature = append(codec.HexBytes(nil), old.Signature...)
 		return nil
 	}
+	if pv.regress(v.Round) {
+		return consensus.ErrRegress
+	}
 	if err := v.Sign(pv.chainID, pv.key); err != nil {
 		return err
 	}
@@ -202,6 +224,7 @@ func (pv *PV) signVote(v *types.Vote, lock *consensus.Lock) error {
 	}
 	saved := *v
 	pv.votes[name] = &saved
+	pv.signedAt(v.Round)
 	if sl != nil {
 		pv.locks[sl.Round] = sl
 	}
@@ -226,6 +249,9 @@ func (pv *PV) SignProposal(p *types.Proposal, b *types.Block) error {
 		p.Signature = append(codec.HexBytes(nil), old.Proposal.Signature...)
 		return nil
 	}
+	if pv.regress(p.Round) {
+		return consensus.ErrRegress
+	}
 	if err := p.Sign(pv.chainID, pv.key); err != nil {
 		return err
 	}
@@ -235,6 +261,7 @@ func (pv *PV) SignProposal(p *types.Proposal, b *types.Block) error {
 		return err
 	}
 	pv.proposals[p.Round] = sp
+	pv.signedAt(p.Round)
 	return nil
 }
 

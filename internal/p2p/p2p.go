@@ -235,6 +235,8 @@ type Node struct {
 	dropped atomic.Uint64
 	// resendAt 是下一次补发交易的时刻（纳秒），0 表示没有安排。
 	resendAt atomic.Int64
+	// connAt 是最近一次有节点连上的时刻（纳秒）。
+	connAt atomic.Int64
 
 	mu       sync.Mutex
 	heights  map[peer.ID]uint64
@@ -300,7 +302,9 @@ func New(cfg Config, c *chain.Chain, cons Consensus) (*Node, error) {
 	// 每次有节点连上，过一会儿把交易池里还没上链的交易补发一次，见 resendPending。
 	h.Network().Notify(&network.NotifyBundle{
 		ConnectedF: func(network.Network, network.Conn) {
-			n.resendAt.CompareAndSwap(0, time.Now().Add(txResendDelay).UnixNano())
+			now := time.Now()
+			n.connAt.Store(now.UnixNano())
+			n.resendAt.CompareAndSwap(0, now.Add(txResendDelay).UnixNano())
 		},
 	})
 
@@ -537,12 +541,21 @@ const (
 // 交易只在进入交易池的那一刻广播一次。那一刻本节点如果正好没连着别的节点
 // （断网，或者刚启动），交易就只留在自己的池里：是验证者的话要等自己轮到提议，
 // 只跟随的节点则永远传不出去。对方已经有的交易会被当作重复的忽略，不再转发。
+//
+// 已经安排了一次补发、还没到时间时又连上一个节点，这一次补发对它来说可能太早。
+// 所以补发之后看一眼最近一次连上是什么时候：不足 txResendDelay 的，为它再安排一次。
 func (n *Node) resendPending() {
+	now := time.Now().UnixNano()
 	at := n.resendAt.Load()
-	if at == 0 || time.Now().UnixNano() < at {
+	if at == 0 || now < at {
 		return
 	}
+	// 先清掉安排，再读最近一次连上的时刻。此后才连上的节点会自己安排下一次；
+	// 此前连上的，下面读得到。
 	n.resendAt.Store(0)
+	if late := n.connAt.Load() + int64(txResendDelay); late > now {
+		n.resendAt.CompareAndSwap(0, late)
+	}
 	for _, raw := range n.chain.Pool().Pending(txResendMax) {
 		n.enqueue(n.txTopic, raw)
 	}

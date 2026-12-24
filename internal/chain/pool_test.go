@@ -129,7 +129,8 @@ func TestDroppedTxIsReported(t *testing.T) {
 	}
 	var dropped *DroppedError
 	_, err := e.c.Tx(second.ID())
-	if !errors.As(err, &dropped) || !dropped.Final || !strings.Contains(dropped.Reason, "余额") {
+	// 试执行失败只是这个节点不再打包它，不能说它在哪里都不会上链。
+	if !errors.As(err, &dropped) || dropped.Kind != mempool.DropFailed || dropped.Final || !strings.Contains(dropped.Reason, "余额") {
 		t.Fatalf("执行失败的交易应当报告原因，实际 %v", err)
 	}
 	_, err = e.c.Tx(third.ID())

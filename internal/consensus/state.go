@@ -361,6 +361,11 @@ func (s *State) recover() *resumePoint {
 	}
 	hold := func(b *types.Block) {
 		id := b.Header.ID()
+		// 区块 ID 只覆盖区块头。磁盘上的正文和区块头对不上的不要：留着它会占住
+		// 这个位置，正确的正文就再也收不进来了。
+		if types.TxRoot(b.Txs) != b.Header.TxRoot || types.CommitHash(b.LastCommit) != b.Header.LastCommitHash {
+			return
+		}
 		if e := s.blocks[id]; e == nil || e.block == nil {
 			// 正文重新校验一遍，不沿用重启前的结论。
 			s.blocks[id] = &blockEntry{block: b}
@@ -495,7 +500,7 @@ func (s *State) propose(now time.Time) {
 	}
 	if err := s.sign(func() error { return s.signer.SignProposal(p, block) }); err != nil {
 		if !errors.Is(err, ErrConflict) {
-			s.fail(fmt.Errorf("高度 %d 第 %d 轮的提议没能写进签名记录: %w", s.height, s.round, err))
+			s.fail(signFailure(fmt.Sprintf("高度 %d 第 %d 轮的提议", s.height, s.round), err))
 		}
 		return
 	}
@@ -524,10 +529,18 @@ func sortVotes(vs []*types.Vote) {
 
 // sign 调用签名器。签名记录写不进磁盘时再试几次：每次的内容相同，
 // 重复写没有害处。返回 ErrConflict 时不重试。
+// signFailure 说明一条消息为什么没能签出来。
+func signFailure(what string, err error) error {
+	if errors.Is(err, ErrRegress) {
+		return fmt.Errorf("%s被签名器拒绝，状态机与签名记录对不上: %w", what, err)
+	}
+	return fmt.Errorf("%s没能写进签名记录: %w", what, err)
+}
+
 func (s *State) sign(fn func() error) error {
 	var err error
 	for i := 0; i < signAttempts; i++ {
-		if err = fn(); err == nil || errors.Is(err, ErrConflict) {
+		if err = fn(); err == nil || errors.Is(err, ErrConflict) || errors.Is(err, ErrRegress) {
 			return err
 		}
 	}
@@ -561,7 +574,7 @@ func (s *State) vote(t types.VoteType, id codec.Hash, lock *Lock) bool {
 	})
 	if err != nil {
 		if !errors.Is(err, ErrConflict) {
-			s.fail(fmt.Errorf("高度 %d 第 %d 轮的%s没能写进签名记录: %w", s.height, s.round, voteLabel(t), err))
+			s.fail(signFailure(fmt.Sprintf("高度 %d 第 %d 轮的%s", s.height, s.round, voteLabel(t)), err))
 		}
 		return false
 	}

@@ -211,8 +211,9 @@ func (c *Chain) Snapshot() (store.Head, *state.View) {
 // DroppedError 表示一笔交易曾在这个节点的交易池里，后来被移出，没有上链。
 // 它满足 errors.Is(err, ErrNotFound)。
 type DroppedError struct {
+	Kind   mempool.DropKind
 	Reason string
-	// Final 为 true 表示这笔交易不重新提交就不会再上链。
+	// Final 为 true 表示这笔交易的序号已被别的交易用掉，在哪个节点上都不会再上链。
 	Final bool
 }
 
@@ -552,7 +553,7 @@ func (c *Chain) Tx(id codec.Hash) (*TxInfo, error) {
 	}
 	if !ok {
 		if d, was := c.pool.Dropped(id); was {
-			return nil, &DroppedError{Reason: d.Reason, Final: d.Final()}
+			return nil, &DroppedError{Kind: d.Kind, Reason: d.Reason, Final: d.Final()}
 		}
 		return nil, ErrNotFound
 	}

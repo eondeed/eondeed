@@ -231,12 +231,29 @@ func (a *app) resumePending(sender types.Address, intent string, wait, forceNew 
 				tx.Body.ChainID, p.TxID, chainID)
 			continue
 		}
+		unreachable := func(err error) error {
+			return fmt.Errorf("钱包里有一笔结果未知的交易 %s（%s），现在仍无法向节点问清楚: %w", p.TxID, p.Type, err)
+		}
 		info, found, err := a.lookupTx(p.TxID)
 		if err != nil {
-			return true, fmt.Errorf("钱包里有一笔结果未知的交易 %s（%s），现在仍无法向节点问清楚: %w", p.TxID, p.Type, err)
+			return true, unreachable(err)
+		}
+		var acc rpc.Account
+		if !found {
+			if err := a.client().Call(rpc.MethodAccount, rpc.AddressParam{Address: sender}, &acc); err != nil {
+				return true, unreachable(err)
+			}
+			if acc.Nonce > p.Nonce {
+				// 序号已经用掉了。用掉它的可能正是这一笔：上面查的时候它还没确认，
+				// 查账户之前随区块上了链。再查一次才能下结论。
+				if info, found, err = a.lookupTx(p.TxID); err != nil {
+					return true, unreachable(err)
+				}
+			}
 		}
 		same := p.Intent == intent && !forceNew
-		if found {
+		switch {
+		case found:
 			a.dropPending(p.TxID)
 			if same {
 				fmt.Fprintf(os.Stderr, "这个请求上一次已经发出，节点收到了。下面是那一笔交易，这次没有另发新的。\n"+
@@ -244,23 +261,23 @@ func (a *app) resumePending(sender types.Address, intent string, wait, forceNew 
 				return true, a.report(tx, wait, p.fields(), info)
 			}
 			fmt.Fprintf(os.Stderr, "提示：之前结果未知的交易 %s（%s）节点已经收到，%s。\n", p.TxID, p.Type, txStatusText(info))
-			continue
-		}
-		var acc rpc.Account
-		if err := a.client().Call(rpc.MethodAccount, rpc.AddressParam{Address: sender}, &acc); err != nil {
-			return true, err
-		}
-		switch {
 		case acc.Nonce > p.Nonce:
-			// 它的序号已经被别的交易用掉，这一笔不可能再生效。
+			// 它的序号已经被别的交易用掉，这一笔不可能再生效。只有这时才能把它忘掉。
 			a.dropPending(p.TxID)
 			fmt.Fprintf(os.Stderr, "提示：之前结果未知的交易 %s（%s）没有生效，它的序号已被别的交易使用。\n", p.TxID, p.Type)
 		case same:
-			fmt.Fprintf(os.Stderr, "这个请求上一次发出后结果未知，节点没有收到。现在把那一笔交易原样重发，不另造新的。\n")
-			return true, a.send(tx, wait, p.fields())
+			fmt.Fprintf(os.Stderr, "这个请求上一次发出后结果未知，这个节点没有它。现在把那一笔交易原样重发，不另造新的。\n")
+			return true, a.send(tx, wait, p.fields(), true)
 		default:
-			a.dropPending(p.TxID)
-			fmt.Fprintf(os.Stderr, "提示：之前结果未知的交易 %s（%s）节点没有收到。本次交易会使用同一个序号，两笔之中至多一笔生效。\n", p.TxID, p.Type)
+			// 这个节点没有它，不等于别的节点也没有：记录留着，直到它的序号被用掉。
+			if acc.PendingNonce == p.Nonce {
+				fmt.Fprintf(os.Stderr, "提示：之前结果未知的交易 %s（%s）这个节点没有收到。本次交易使用同一个序号 %d，两笔之中至多一笔生效。\n",
+					p.TxID, p.Type, p.Nonce)
+			} else {
+				fmt.Fprintf(os.Stderr, "注意：之前结果未知的交易 %s（%s）这个节点没有收到，它的序号是 %d，本次交易的序号是 %d。\n"+
+					"在序号 %d 被别的交易用掉之前，那一笔仍有可能生效；它留在钱包里，用 rwa tx pending 查看。\n",
+					p.TxID, p.Type, p.Nonce, acc.PendingNonce, p.Nonce)
+			}
 		}
 	}
 	return false, nil
@@ -323,5 +340,5 @@ func (a *app) txResend(args []string) error {
 		fmt.Fprintln(os.Stderr, "节点已经有这笔交易，不需要重发。")
 		return a.report(tx, false, p.fields(), info)
 	}
-	return a.send(tx, false, p.fields())
+	return a.send(tx, false, p.fields(), true)
 }

@@ -53,8 +53,10 @@ type Dropped struct {
 	seq    uint64
 }
 
-// Final 报告这笔交易是否不会再上链了（除非重新提交）。
-func (d Dropped) Final() bool { return d.Kind != DropEvicted }
+// Final 报告这笔交易是否在哪个节点上都不会再上链。只有序号已被别的交易用掉时
+// 才能这样说：试执行失败和池满挤出都只是本节点的事，别的节点可能还留着它，
+// 条件变了（账户收到了钱，排在前面的序号被另一笔补上）它仍能上链。
+func (d Dropped) Final() bool { return d.Kind == DropReplaced }
 
 // droppedKept 是保留多少条被移出的记录。
 const droppedKept = 4096
@@ -207,10 +209,11 @@ func (p *Pool) evictGapped(keep *queue) bool {
 // noteDropped 记下一笔被移出的交易。
 func (p *Pool) noteDropped(id codec.Hash, kind DropKind, reason string) {
 	p.dropSeq++
-	if len(p.dropRing) < droppedKept {
+	// 第 n 条记录放在第 (n-1) mod droppedKept 个位置，它顶替的是第 n-droppedKept 条。
+	slot := int((p.dropSeq - 1) % droppedKept)
+	if slot == len(p.dropRing) {
 		p.dropRing = append(p.dropRing, id)
 	} else {
-		slot := int(p.dropSeq % droppedKept)
 		old := p.dropRing[slot]
 		// 只删这个位置自己写下的那条；同一笔交易后来又被移出过的话，记录是新的。
 		if d, ok := p.dropped[old]; ok && d.seq+droppedKept == p.dropSeq {

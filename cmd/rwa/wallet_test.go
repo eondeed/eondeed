@@ -313,6 +313,22 @@ type lossy struct {
 	// 之后的任何请求也得不到答复，直到 restore。
 	cutAtSubmit atomic.Bool
 	cut         atomic.Bool
+	// hideTx 是接下来多少次查询交易要答“未找到”：模拟查的那一刻交易还没到这个节点。
+	hideTx atomic.Int32
+	// rejectSubmit 为 true 时，提交请求被节点拒绝（比如交易池满了），交易没有进池。
+	rejectSubmit atomic.Bool
+}
+
+// refuse 直接答一个错误，请求不交给节点。
+func (l *lossy) refuse(w http.ResponseWriter, data []byte, code int, msg string) {
+	var req struct {
+		ID json.RawMessage `json:"id"`
+	}
+	_ = json.Unmarshal(data, &req)
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"code": code, "message": msg},
+	})
 }
 
 func (l *lossy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -321,6 +337,15 @@ func (l *lossy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var msg struct{ Method string }
 	_ = json.Unmarshal(data, &msg)
 	isSubmit := msg.Method == rpc.MethodSubmit
+	if msg.Method == rpc.MethodTx && l.hideTx.Load() > 0 {
+		l.hideTx.Add(-1)
+		l.refuse(w, data, rpc.CodeNotFound, "未找到")
+		return
+	}
+	if isSubmit && l.rejectSubmit.Load() {
+		l.refuse(w, data, rpc.CodeTxRejected, "交易池已满")
+		return
+	}
 	if isSubmit && l.cutAtSubmit.Load() {
 		l.cut.Store(true)
 	}
@@ -340,6 +365,8 @@ func (l *lossy) restore() {
 	l.submitAnswers.Store(true)
 	l.cutAtSubmit.Store(false)
 	l.cut.Store(false)
+	l.hideTx.Store(0)
+	l.rejectSubmit.Store(false)
 }
 
 func (e *walletEnv) lossyNode() (*testNode, *lossy) {
@@ -597,5 +624,197 @@ func TestUnknownResultOnAnotherChain(t *testing.T) {
 	}
 	if e.pendingCount() != 1 {
 		t.Fatal("发给原来那条链的交易不该被当成已经解决")
+	}
+}
+
+// 结果未知的交易正好在两次查询之间确认：先问交易，节点还没有；再问账户，序号已经
+// 用掉。用掉序号的就是这一笔，不能当成“被别的交易占了序号”而另发一笔。
+func TestUnknownResultConfirmedBetweenQueries(t *testing.T) {
+	e := newWalletEnv(t)
+	n, l := e.lossyNode()
+	dest := types.Address{9}
+	cmd := []string{"--from", "alice", "--to", dest.String(), "--amount", "1000"}
+	l.cutAtSubmit.Store(true)
+	if _, err := e.run("pay", cmd...); err == nil {
+		t.Fatal("应当报告结果未知")
+	}
+	l.restore()
+	n.mine()
+
+	l.hideTx.Store(1)
+	out := e.mustRun("pay", cmd...)
+	if out["status"] != rpc.TxConfirmed {
+		t.Fatalf("应当认出那一笔已经确认，实际 %v", out)
+	}
+	n.mine()
+	if got := n.balance(dest); got != 1000 {
+		t.Fatalf("同一个请求只应生效一次，收款方应有 1000，实际 %d", got)
+	}
+	if e.pendingCount() != 0 {
+		t.Fatal("已经问清楚的交易不该还留在钱包里")
+	}
+}
+
+// 重发时这个节点不收（池满、限流）：那笔交易上一次可能已经到了别的节点，
+// 记录要留着，之后还是重发它，不另造新的。
+func TestResendRejectedKeepsRecord(t *testing.T) {
+	e := newWalletEnv(t)
+	n, l := e.lossyNode()
+	dest := types.Address{9}
+	cmd := []string{"--from", "alice", "--to", dest.String(), "--amount", "1000"}
+	l.submitArrives.Store(false)
+	l.cutAtSubmit.Store(true)
+	if _, err := e.run("pay", cmd...); err == nil {
+		t.Fatal("应当报告结果未知")
+	}
+	l.restore()
+
+	l.rejectSubmit.Store(true)
+	_, err := e.run("pay", cmd...)
+	if err == nil || !strings.Contains(err.Error(), "仍留在钱包里") {
+		t.Fatalf("重发被拒绝时应当说明交易还留着，实际 %v", err)
+	}
+	if e.pendingCount() != 1 {
+		t.Fatal("重发被这个节点拒绝，不说明交易在别处也没了，记录不该删")
+	}
+	if _, err := e.run("tx", "resend", mustPendingID(t, e)); err == nil || e.pendingCount() != 1 {
+		t.Fatalf("tx resend 被拒绝时记录也要留着，实际 %v", err)
+	}
+
+	l.rejectSubmit.Store(false)
+	e.mustRun("pay", cmd...)
+	n.mine()
+	if got := n.balance(dest); got != 1000 {
+		t.Fatalf("收款方应有 1000，实际 %d", got)
+	}
+	if e.pendingCount() != 0 {
+		t.Fatal("节点收下之后记录应当删掉")
+	}
+}
+
+func mustPendingID(t *testing.T, e *walletEnv) string {
+	t.Helper()
+	all, err := e.ap.listPending()
+	if err != nil || len(all) != 1 {
+		t.Fatalf("钱包里应当正好有一笔结果未知的交易: %v, %d 笔", err, len(all))
+	}
+	return all[0].TxID.String()
+}
+
+// 结果未知之后先做了别的请求：这个节点没有那一笔，不等于别的节点也没有，
+// 记录要留到它的序号被用掉为止。
+func TestOtherRequestKeepsUnknownRecord(t *testing.T) {
+	dest := types.Address{9}
+	a := []string{"--from", "alice", "--to", dest.String(), "--amount", "1000"}
+	b := []string{"--from", "alice", "--to", dest.String(), "--amount", "5"}
+	setup := func(t *testing.T) (*walletEnv, *testNode, []byte) {
+		e := newWalletEnv(t)
+		x, l := e.lossyNode()
+		l.submitArrives.Store(false)
+		l.cutAtSubmit.Store(true)
+		if _, err := e.run("pay", a...); err == nil {
+			t.Fatal("应当报告结果未知")
+		}
+		l.restore()
+		all, err := e.ap.listPending()
+		if err != nil || len(all) != 1 {
+			t.Fatalf("钱包里应当有那一笔: %v", err)
+		}
+		// 另一个请求照常执行，那一笔的记录留着。
+		e.mustRun("pay", b...)
+		if e.pendingCount() != 1 {
+			t.Fatal("这个节点没有那一笔，不说明它在别处也没了，记录不该删")
+		}
+		return e, x, all[0].Raw
+	}
+
+	t.Run("那一笔其实到了别的节点并上了链", func(t *testing.T) {
+		e, _, raw := setup(t)
+		y := e.node()
+		if _, err := y.chain.SubmitTx(raw); err != nil {
+			t.Fatal(err)
+		}
+		y.mine()
+		// 再执行原来的请求：钱包还记得那一笔，查到它已经确认，不再另发。
+		e.ap.rpcURL = y.url
+		out := e.mustRun("pay", a...)
+		if out["status"] != rpc.TxConfirmed {
+			t.Fatalf("应当认出那一笔已经确认，实际 %v", out)
+		}
+		y.mine()
+		if got := y.balance(dest); got != 1000 {
+			t.Fatalf("同一个请求只应生效一次，收款方应有 1000，实际 %d", got)
+		}
+	})
+
+	t.Run("上链的是后来的请求", func(t *testing.T) {
+		e, x, _ := setup(t)
+		x.mine()
+		// 那一笔的序号已经被用掉，这时才能忘掉它，原来的请求重新发一笔。
+		e.mustRun("pay", a...)
+		if e.pendingCount() != 0 {
+			t.Fatal("序号已被用掉的交易不该还留在钱包里")
+		}
+		x.mine()
+		if got := x.balance(dest); got != 1005 {
+			t.Fatalf("两个请求各生效一次，收款方应有 1005，实际 %d", got)
+		}
+	})
+}
+
+// recorder 记下节点要广播的交易。
+type recorder struct {
+	rpc.Backend
+	sent [][]byte
+}
+
+func (r *recorder) BroadcastTx(raw []byte) { r.sent = append(r.sent, raw) }
+
+// 重复提交时再广播的是交易池里验过签名的那一份。交易 ID 只覆盖正文，
+// 正文相同、签名被改坏的字节也会被认作“已经有了”，不能把它广播出去。
+func TestResubmitBroadcastsVerifiedCopy(t *testing.T) {
+	e := newWalletEnv(t)
+	n := e.node()
+	rec := &recorder{}
+	srv := rpc.NewServer(n.chain, 0, nil)
+	srv.SetBackend(rec)
+	web := httptest.NewServer(srv)
+	defer web.Close()
+	e.ap.rpcURL = web.URL
+
+	out := e.mustRun("pay", "--from", "alice", "--to", types.Address{9}.String(), "--amount", "1000")
+	id, err := codec.ParseHash(out["txid"].(string))
+	if err != nil {
+		t.Fatal(err)
+	}
+	good := n.chain.Pool().Get(id).Raw()
+	if len(rec.sent) != 1 || !bytes.Equal(rec.sent[0], good) {
+		t.Fatalf("第一次提交应当广播一次，实际 %d 次", len(rec.sent))
+	}
+
+	tx, err := types.DecodeTx(good)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := tx.SignedTx
+	st.Sigs = append([]types.Signature(nil), st.Sigs...)
+	st.Sigs[0].Sig = append([]byte(nil), st.Sigs[0].Sig...)
+	st.Sigs[0].Sig[0] ^= 0xff
+	forged := codec.MustMarshal(st)
+	if bytes.Equal(forged, good) {
+		t.Fatal("没有造出签名不同的字节")
+	}
+	if got, _ := types.DecodeTx(forged); got == nil || got.ID() != id {
+		t.Fatal("改了签名的交易应当还是同一个交易 ID")
+	}
+	var res rpc.SubmitResult
+	if err := rpc.NewClient(web.URL).Call(rpc.MethodSubmit, rpc.SubmitParam{Tx: forged}, &res); err != nil {
+		t.Fatal(err)
+	}
+	if res.Status != rpc.TxPending {
+		t.Fatalf("重复提交应当答“在交易池里”，实际 %q", res.Status)
+	}
+	if len(rec.sent) != 2 || !bytes.Equal(rec.sent[1], good) {
+		t.Fatal("再广播的应当是池里验过签名的那一份，不是这次送来的字节")
 	}
 }

@@ -352,3 +352,59 @@ func TestRejectsWrongKeyType(t *testing.T) {
 		t.Fatal("用 ML-DSA-44 密钥建立了共识签名器")
 	}
 }
+
+// 已经在靠后的轮次签过消息，就不再为更早的轮次签新的内容：那样的两张票位置不同，
+// 只比位置发现不了它们相互矛盾。更早轮次里已经签过的内容照旧返回原签名。重启后一样。
+func TestRefusesEarlierRound(t *testing.T) {
+	st, err := store.OpenMem()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	f := newFixture(t)
+	x, y := testBlock(5, "x"), testBlock(5, "y")
+
+	pv := f.pv(t, st)
+	early := f.vote(types.VotePrevote, 5, 0, x.Header.ID())
+	if err := pv.SignVote(early); err != nil {
+		t.Fatal(err)
+	}
+	// 第 2 轮锁定并预提交 Y。
+	lock := &consensus.Lock{Round: 2, Block: y}
+	if err := pv.SignPrecommit(f.vote(types.VotePrecommit, 5, 2, y.Header.ID()), lock); err != nil {
+		t.Fatal(err)
+	}
+
+	for name, signer := range map[string]*privval.PV{"同一个进程": pv, "重启之后": f.pv(t, st)} {
+		// 回到第 0 轮预提交 X、在第 1 轮投票或提议，都不行。
+		back := f.vote(types.VotePrecommit, 5, 0, x.Header.ID())
+		if err := signer.SignPrecommit(back, &consensus.Lock{Round: 0, Block: x}); !errors.Is(err, consensus.ErrRegress) {
+			t.Fatalf("%s：回到更早的轮次预提交另一个区块应被拒绝，实际 %v", name, err)
+		}
+		if len(back.Signature) != 0 {
+			t.Fatalf("%s：被拒绝的投票不应带上签名", name)
+		}
+		if err := signer.SignVote(f.vote(types.VotePrevote, 5, 1, codec.Hash{})); !errors.Is(err, consensus.ErrRegress) {
+			t.Fatalf("%s：更早轮次的新投票应被拒绝，实际 %v", name, err)
+		}
+		p := &types.Proposal{Height: 5, Round: 1, ValidRound: -1, BlockID: x.Header.ID(), Proposer: f.addr}
+		if err := signer.SignProposal(p, x); !errors.Is(err, consensus.ErrRegress) {
+			t.Fatalf("%s：更早轮次的新提议应被拒绝，实际 %v", name, err)
+		}
+		// 以前签过的内容照旧给出原签名。
+		again := f.vote(types.VotePrevote, 5, 0, x.Header.ID())
+		if err := signer.SignVote(again); err != nil || string(again.Signature) != string(early.Signature) {
+			t.Fatalf("%s：更早轮次里签过的内容应返回原签名: %v", name, err)
+		}
+		// 同一轮和更靠后的轮次、下一个高度照常签。
+		for _, v := range []*types.Vote{
+			f.vote(types.VotePrevote, 5, 2, y.Header.ID()),
+			f.vote(types.VotePrevote, 5, 3, codec.Hash{}),
+			f.vote(types.VotePrevote, 6, 0, codec.Hash{}),
+		} {
+			if err := signer.SignVote(v); err != nil {
+				t.Fatalf("%s：不早于已签轮次的投票应当能签: %v", name, err)
+			}
+		}
+	}
+}

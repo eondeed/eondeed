@@ -356,3 +356,74 @@ func TestJournalPersistentError(t *testing.T) {
 		})
 	}
 }
+
+// 签名记录里预提交时存下的区块正文坏了（和区块头对不上）：不拿它当正文用，
+// 向别的节点要一份。留着它会占住这个区块的位置，正确的正文就收不进来，
+// 这个节点会把一个有效的区块判成无效。
+func TestRestartDiscardsCorruptSavedBody(t *testing.T) {
+	s := newSim(t, 4, 251)
+	leader := s.proposer(1, 0).idx
+	s.filter = func(from, to int, msg any) bool {
+		m, ok := msg.(voteMsg)
+		return !ok || m.v.Type != types.VotePrecommit
+	}
+	s.startAll()
+	s.runFor(500 * time.Millisecond)
+	victim := (leader + 1) % 4
+	snap := s.nodes[victim].core.Snapshot()
+	if snap.LockedRound != 0 || s.height(victim) != 0 {
+		t.Fatal("节点没有锁在第 0 轮的区块上，场景没有搭起来")
+	}
+	locked := snap.LockedBlock
+	for i := range s.nodes {
+		s.crash(i)
+	}
+
+	// 把这个节点存下的正文换成多了一笔交易的：区块头没变，区块 ID 还是原来的。
+	type lockRecord struct {
+		_        struct{} `cbor:",toarray"`
+		Round    uint32
+		BlockID  codec.Hash
+		Block    []byte
+		Prevotes []types.Vote
+	}
+	j := s.nodes[victim].journal
+	names, values, err := j.Journal(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spoiled := false
+	for i, name := range names {
+		if !strings.HasPrefix(name, "l/") {
+			continue
+		}
+		var rec lockRecord
+		if err := codec.Unmarshal(values[i], &rec); err != nil {
+			t.Fatal(err)
+		}
+		b, err := types.DecodeBlock(rec.Block)
+		if err != nil {
+			t.Fatalf("不是提议者的节点应当存有正文: %v", err)
+		}
+		b.Txs = append(b.Txs, []byte("多出来的一笔"))
+		rec.Block = b.Encode()
+		if b.Header.ID() != locked {
+			t.Fatal("改正文不应改变区块 ID")
+		}
+		if err := j.PutJournal(1, name, codec.MustMarshal(&rec)); err != nil {
+			t.Fatal(err)
+		}
+		spoiled = true
+	}
+	if !spoiled {
+		t.Fatal("没有找到预提交时存下的正文，场景没有搭起来")
+	}
+
+	s.filter = nil
+	s.startAll()
+	s.mustReach(3, 60*time.Second, 0, 1, 2, 3)
+	s.checkChains()
+	if got := s.nodes[victim].app.blocks[0]; got.Header.ID() != locked || types.TxRoot(got.Txs) != got.Header.TxRoot {
+		t.Fatal("正文坏掉的那个节点在高度 1 确认的不是原来的区块")
+	}
+}
