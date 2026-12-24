@@ -119,7 +119,7 @@ METRICS = {
     "cpu_cores_mean": "每个节点占用的 CPU 核数",
     "cpu_ms_per_tx": "每笔交易的 CPU 时间（毫秒，全部节点）",
     "tx_verify_ms_per_tx": "每笔交易的验签时间（毫秒，全部节点）",
-    "tx_verify_cpu_share": "交易验签占 CPU 时间的比例",
+    "tx_verify_cpu_share": "交易验签耗时与节点 CPU 时间之比",
     "disk_growth_bytes_mean": "每个节点的磁盘增长（字节）",
     "sync_write_ms_mean": "每次同步写入的耗时（毫秒）",
     "sync_write_ms_max": "节点启动以来最久的一次同步写入（毫秒）",
@@ -431,6 +431,56 @@ def pm(row, metric, scale=1.0, digits=None):
     return f"{fmt(mean, digits)} ± {fmt(std, digits)}"
 
 
+def config_name(netem, rate, group, share):
+    rate_text = "不限速" if rate == 0 else f"每秒 {fmt(rate)} 笔"
+    net_text = "不限速网络" if netem == "none" else netem
+    return f"{group} 组 {fmt(share)}%，{rate_text}，{net_text}"
+
+
+def comparability(runs):
+    """同一配置的各轮是否可以放在一起求均值：代码版本和运行参数是否相同。"""
+    out = []
+    keys = ["netem", "rate", "group", "share"]
+    mixed, differing = [], []
+    params = ["nodes", "duration_s", "warmup_s", "lanes", "sigcache_size"]
+    for key, g in runs.groupby(keys):
+        commits = sorted(c for c in g["commit"].unique() if c)
+        if len(commits) > 1:
+            mixed.append((key, commits))
+        for col in params:
+            vals = sorted(set(v for v in g[col] if not (isinstance(v, float) and math.isnan(v))))
+            if len(vals) > 1:
+                differing.append(f"{config_name(*key)} 的 {col} 有 {'、'.join(fmt(v) for v in vals)}")
+    total = runs.groupby(keys).ngroups
+    if mixed:
+        by_set = {}
+        for key, commits in mixed:
+            by_set.setdefault(" + ".join(commits), []).append(config_name(*key))
+        out.append("")
+        out.append(f"{total} 种配置里有 {len(mixed)} 种的各轮不是同一个代码版本跑的，求均值时混在了一起：")
+        for commits, names in sorted(by_set.items()):
+            out.append(f"- {commits}：{len(names)} 种配置")
+    elif any(runs["commit"] != ""):
+        out.append("")
+        out.append(f"{total} 种配置各自的各轮都是同一个代码版本跑的。")
+    if differing:
+        out.append("")
+        out.append("下面这些配置的各轮运行参数不同，不该放在一起求均值：" + "；".join(differing) + "。")
+    else:
+        out.append("")
+        out.append("同一配置各轮的节点数、窗口长度、预热时间、序列条数和验签缓存容量相同。")
+    return out
+
+
+def overloaded(cond, rate):
+    """固定到达率下没有达到目标的配置。"""
+    if rate <= 0:
+        return []
+    rows = cond[cond["sent_tps_mean"] < 0.95 * rate]
+    return [f"{r['group']} 组 {fmt(r['share'])}%（实际每秒 {fmt(r['sent_tps_mean'], 1)} 笔）"
+            for _, r in rows.sort_values(["group", "share"]).iterrows()]
+
+
 def make_tables(runs, agg, probe_max, set_aside):
     out = ["# 实验结果汇总", ""]
     out.append(f"共 {len(runs)} 次运行，{runs['nodes'].iloc[0]} 个节点，测量窗口 {fmt(runs['duration_s'].iloc[0])} 秒。"
@@ -440,6 +490,7 @@ def make_tables(runs, agg, probe_max, set_aside):
         out.append("")
         out.append("节点代码版本：" + "、".join(commits) + "。"
                    + ("其中带 dirty 的运行用了没提交的代码。" if any("dirty" in c for c in commits) else ""))
+    out += comparability(runs)
     load = runs["host_load"].dropna()
     if len(load):
         out.append("")
@@ -473,12 +524,18 @@ def make_tables(runs, agg, probe_max, set_aside):
         for _, r in cond.sort_values(["group", "share"]).iterrows():
             rows.append([
                 f"{r['group']} 组，{fmt(r['share'])}%", str(int(r["rounds"])),
+                pm(r, "sent_tps", digits=1),
                 pm(r, "confirmed_tps", digits=1), pm(r, "latency_p50", digits=0), pm(r, "latency_p95", digits=0),
                 pm(r, "avg_sig_bytes", digits=0), pm(r, "avg_tx_bytes", digits=0), pm(r, "ledger_bytes_per_tx", digits=0),
                 pm(r, "commit_share", 100, 2), pm(r, "avg_block_fill", 100, 1),
             ])
-        out.append(md_table(["配置", "轮数", "确认吞吐（笔每秒）", "P50（毫秒）", "P95（毫秒）", "签名（字节每笔）",
-                             "交易（字节每笔）", "账本（字节每笔）", "证书占比（%）", "区块装满（%）"], rows))
+        out.append(md_table(["配置", "轮数", "实际发送（笔每秒）", "确认吞吐（笔每秒）", "P50（毫秒）", "P95（毫秒）",
+                             "签名（字节每笔）", "交易（字节每笔）", "账本（字节每笔）", "证书占比（%）", "区块装满（%）"], rows))
+        over = overloaded(cond, rate)
+        if over:
+            out += ["", f"**没有达到每秒 {fmt(rate)} 笔的配置：" + "、".join(over) + "。** 这些配置处在过载状态："
+                    "发送要等上一笔确认，被迫慢了下来。它们的确认时间反映的是排队，"
+                    "不能和达到了目标到达率的配置当作同一负载下的延迟来比较；能比较的是各组能否维持这个到达率。"]
         out.append("")
         rows = []
         for _, r in cond.sort_values(["group", "share"]).iterrows():
@@ -492,9 +549,12 @@ def make_tables(runs, agg, probe_max, set_aside):
                 pm(r, "blocks_after_round_0", digits=1), pm(r, "starved_sends", digits=0),
                 pm(r, "reject_rate", 100, 2), pm(r, "timeout_rate", 100, 2),
             ])
-        out.append(md_table(["配置", "节点间流量（字节每笔）", "每节点发出（Mbit/s）", "验签（毫秒每笔）", "验签占 CPU（%）",
+        out.append(md_table(["配置", "节点间流量（字节每笔）", "每节点发出（Mbit/s）", "验签（毫秒每笔）", "验签耗时／CPU 时间（%）",
                              "每节点 CPU（核）", "CPU（毫秒每笔）", "同步写入（毫秒每次）", "最久的一次写入（毫秒）",
                              "出块间隔（毫秒）", "换过轮的区块", "推迟的发送", "拒绝率（%）", "超时率（%）"], rows))
+
+        out += ["", "“验签耗时／CPU 时间”的分子是验签调用前后的墙上时间，分母是进程的 CPU 时间，口径不同。"
+                "CPU 不够用时线程等待调度的时间也算进了分子，这个比值会偏高，只用于同一条件下各组之间比较。"]
 
         # C 组的单签与双签交易。
         c = cond[(cond["group"] == "C") & cond["latency_dual_p50_mean"].notna() & cond["latency_single_p50_mean"].notna()]
