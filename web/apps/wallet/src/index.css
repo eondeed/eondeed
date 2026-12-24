@@ -148,3 +148,208 @@ body,
 .animate-modal-in {
   animation: modal-in 160ms cubic-bezier(0.2, 0.8, 0.2, 1);
 }
+
+/*
+ * 欢迎页的仓单动画（src/stack.tsx）。尺寸全用 em，字号跟着右侧区域缩放。
+ * 正投影，不用透视：每张纸平行，叠起来像一摞账。
+ * 新的一张用同一条 5 秒的时间线：落下 0–26%，签字 30–48%，朱印合拢 46–62%，压下 62–70%。
+ * 纸和印泥是实物，深浅两套主题用同样的颜色，只有阴影的深浅不同。
+ */
+.receipt-scene {
+  --gap: 1.75em;
+  --shade: 0.4;
+  display: grid;
+  height: 100%;
+  place-items: center;
+  overflow: hidden;
+  background: var(--sunken);
+  font-size: min(calc((100vw - 386px) / 50), calc(100vh / 46));
+}
+[data-theme="light"] .receipt-scene {
+  --shade: 0.13;
+}
+.receipt-stack {
+  position: relative;
+  width: 19em;
+  height: 25em;
+  margin-top: -4em;
+  transform: rotateX(54deg) rotateZ(-38deg);
+  transform-style: preserve-3d;
+}
+.receipt-layer {
+  position: absolute;
+  inset: 0;
+  transform: translateZ(calc(var(--depth) * -1 * var(--gap)));
+  transform-style: preserve-3d;
+  transition:
+    transform 1300ms cubic-bezier(0.45, 0, 0.15, 1),
+    opacity 1300ms linear;
+}
+.receipt {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 1.7em 1.6em 1.5em;
+  border-radius: 0.7em;
+  background: #faf8f3;
+  /* 纸的厚度：阴影方向换算到屏幕上正好朝下。 */
+  box-shadow: -0.1em 0.13em 0 #cfc9bb;
+  color: #132337;
+  transform-style: preserve-3d;
+}
+.receipt-title {
+  padding-bottom: 0.55em;
+  border-bottom: 0.1em solid currentColor;
+  font-size: 1.7em;
+  font-weight: 600;
+  line-height: 1.1;
+  letter-spacing: -0.01em;
+}
+.receipt dl > div {
+  display: flex;
+  justify-content: space-between;
+  padding: 0.62em 0;
+  border-bottom: 1px solid rgb(19 35 55 / 0.16);
+  line-height: 1.3;
+}
+.receipt dt {
+  color: #5f6b7c;
+}
+.receipt dd {
+  font-weight: 500;
+}
+.receipt-sign {
+  position: absolute;
+  bottom: 2.2em;
+  left: 1.6em;
+  width: 8.2em;
+  overflow: visible;
+  fill: none;
+  stroke: #4a6382;
+  stroke-width: 3.2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.receipt-sign path {
+  stroke-dasharray: 1;
+}
+.receipt-seal {
+  position: absolute;
+  right: 1.6em;
+  bottom: 1.6em;
+  width: 5.4em;
+  height: 4.82em;
+  transform-style: preserve-3d;
+}
+.receipt-seal svg {
+  position: absolute;
+  inset: 0;
+  fill: #e4412a;
+}
+.receipt-veil {
+  position: absolute;
+  inset: -0.2em;
+  border-radius: 0.8em;
+  background: var(--sunken);
+  opacity: var(--veil);
+  transition: opacity 1300ms cubic-bezier(0.45, 0, 0.15, 1);
+}
+.receipt-shadow {
+  position: absolute;
+  inset: 0.4em;
+  background: #0a1320;
+  filter: blur(0.9em);
+  opacity: var(--shade);
+  transform: translateZ(calc(var(--gap) * -0.96));
+}
+
+.receipt-new .receipt {
+  animation: receipt-drop 5s both;
+}
+.receipt-new .receipt-shadow {
+  animation: receipt-shadow 5s both;
+}
+.receipt-new .receipt-sign path {
+  animation: receipt-sign 5s both;
+}
+.receipt-new .receipt-half-e {
+  --from: -2.6em;
+  animation: receipt-half 5s both;
+}
+.receipt-new .receipt-half-d {
+  --from: 2.6em;
+  animation: receipt-half 5s both;
+}
+
+@keyframes receipt-drop {
+  0% {
+    transform: translateZ(15em);
+    opacity: 0;
+    animation-timing-function: cubic-bezier(0.3, 0.6, 0.2, 1);
+  }
+  12% {
+    opacity: 1;
+  }
+  26%,
+  68% {
+    transform: none;
+    opacity: 1;
+    animation-timing-function: ease-out;
+  }
+  71% {
+    transform: translateZ(-0.35em);
+    animation-timing-function: ease-in-out;
+  }
+  80%,
+  100% {
+    transform: none;
+    opacity: 1;
+  }
+}
+@keyframes receipt-shadow {
+  0% {
+    opacity: 0;
+  }
+  26%,
+  100% {
+    opacity: var(--shade);
+  }
+}
+@keyframes receipt-sign {
+  0%,
+  30% {
+    stroke-dashoffset: 1;
+    opacity: 0;
+    animation-timing-function: cubic-bezier(0.5, 0.1, 0.4, 1);
+  }
+  31% {
+    opacity: 1;
+  }
+  48%,
+  100% {
+    stroke-dashoffset: 0;
+    opacity: 1;
+  }
+}
+@keyframes receipt-half {
+  0%,
+  46% {
+    transform: translate3d(var(--from), 0, 5em);
+    opacity: 0;
+    animation-timing-function: cubic-bezier(0.4, 0, 0.1, 1);
+  }
+  53% {
+    opacity: 1;
+  }
+  62% {
+    transform: translate3d(0, 0, 5em);
+    opacity: 1;
+    animation-timing-function: cubic-bezier(0.7, 0, 0.9, 0.6);
+  }
+  69%,
+  100% {
+    transform: translate3d(0, 0, 0.02em);
+    opacity: 1;
+  }
+}

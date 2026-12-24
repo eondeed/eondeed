@@ -61,6 +61,16 @@ export const en: Messages = {
     unlocking: "Unlocking",
     newAccount: "New account",
     mockPassword: (pw) => `Demo password: ${pw}`,
+    scene: {
+      title: "Warehouse receipt",
+      fields: ["Goods", "Quantity", "Retention"],
+      goods: [
+        ["Copper cathode", "25 t", "20 years"],
+        ["Natural rubber", "40 t", "10 years"],
+        ["Aluminium ingot", "60 t", "15 years"],
+        ["White sugar", "30 t", "10 years"],
+      ],
+    },
   },
   nav: {
     main: "Main navigation",

@@ -5,6 +5,7 @@ import { useRef, useState, type FormEvent, type ReactNode } from "react";
 import { useM } from "../i18n";
 import { AddressBlock, DragStrip, errorText, FieldError, FormField, Notice } from "../kit";
 import { MOCK_PASSWORD } from "../mock";
+import { ReceiptStack } from "../stack";
 import { useWallet } from "../store";
 import type { KeyEntry } from "../types";
 
@@ -214,12 +215,12 @@ export function UnlockForm({ name, onDone }: { name: string; onDone?: () => void
   );
 }
 
-/** 右上角的语言切换。放在朱红底上时换一套颜色，保证看得清。 */
-function LangCorner({ onBrand = false }: { onBrand?: boolean }) {
+/** 右上角的语言切换。 */
+function LangCorner() {
   const { changeLang } = useWallet();
   return (
     <div className="absolute top-5 right-5 z-10">
-      <LangSwitch onChange={changeLang} onBrand={onBrand} />
+      <LangSwitch onChange={changeLang} />
     </div>
   );
 }
@@ -297,11 +298,8 @@ export function Onboarding({ onDone }: { onDone: () => void }) {
         </>
       }
     >
-      <LangCorner onBrand />
-      {/* 底色固定用标准朱红，两种主题一样；上面是 kit 的反白版图形。 */}
-      <div className="grid h-full place-items-center bg-[#e4412a]">
-        <Mark tone="white" size={340} />
-      </div>
+      <LangCorner />
+      <ReceiptStack />
     </Split>
   );
 }
