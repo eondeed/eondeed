@@ -9,6 +9,8 @@
 # 结果写在 bench/results/<名字>/ 下，每次运行一个子目录。已经有结果的运行会
 # 跳过，所以中断后用同一个 BENCH_NAME 再执行就能接着跑。
 #
+# 正式的实验矩阵用 scripts/bench_matrix.sh，它按轮次反复调用本脚本。
+#
 # 需要 Docker、Docker Compose 和 python3。测试网占用 10.77.0.0/24 网段和宿主机
 # 127.0.0.1 上的四个连续端口。
 #
@@ -108,6 +110,14 @@ netem() {
   done
 }
 
+# 宿主机最近一分钟的平均负载。记进每次运行的标签，事后可以找出受别的程序
+# 干扰的运行。取不到时记 0。
+host_load() {
+  local v=""
+  if [[ -r /proc/loadavg ]]; then v="$(cut -d' ' -f1 /proc/loadavg)"; else v="$(sysctl -n vm.loadavg 2>/dev/null | awk '{print $2}')"; fi
+  printf '%s' "${v:-0}"
+}
+
 save_logs() {
   local i
   for i in 0 1 2 3; do dc logs --no-log-prefix "node$i" > "$1/node$i.log" 2>&1 || true; done
@@ -205,7 +215,7 @@ print(max(int(math.ceil(need)), $LANES * 3))")"
           sleep 3
           if bin/rwabench run --workload "$wl" --rpc "$RPCS" --rate "$rate" \
               --warmup "${WARMUP}s" --duration "${DURATION}s" --drain "${DRAIN}s" --out "$OUT/$run" \
-              --label "group=$g,share=$share,rate=$rate,netem=$netem_label,round=$round,propose_ms=$propose,commit=$COMMIT" \
+              --label "group=$g,share=$share,rate=$rate,netem=$netem_label,round=$round,propose_ms=$propose,commit=$COMMIT,host_load=$(host_load)" \
               > "$WORK/run.log" 2>&1; then
             sed -n 's/^吞吐 */    吞吐 /p; s/^  全部 /    确认时间 /p' "$WORK/run.log"
             if [[ "${BENCH_LOGS:-0}" == "1" ]]; then save_logs "$OUT/$run"; fi

@@ -132,6 +132,13 @@ METRICS = {
 }
 
 
+def to_float(text):
+    try:
+        return float(text)
+    except (TypeError, ValueError):
+        return float("nan")
+
+
 def load_runs(root):
     rows = []
     for path in sorted(root.glob("*/summary.json")):
@@ -146,6 +153,9 @@ def load_runs(root):
             "netem": labels.get("netem", "none"),
             "round": int(labels.get("round", 1)),
             "commit": labels.get("commit", ""),
+            "host_load": to_float(labels.get("host_load")),
+            "lanes": s.get("lanes", float("nan")),
+            "warmup_s": s.get("warmup_s", float("nan")),
             "nodes": s["nodes"],
             "duration_s": s["duration_s"],
             "sigcache_size": s["sigcache_size"],
@@ -412,6 +422,10 @@ def make_tables(runs, agg):
         out.append("")
         out.append("节点代码版本：" + "、".join(commits) + "。"
                    + ("其中带 dirty 的运行用了没提交的代码。" if any("dirty" in c for c in commits) else ""))
+    load = runs["host_load"].dropna()
+    if len(load):
+        out.append("")
+        out.append(f"每次运行开始前宿主机一分钟平均负载：最小 {load.min():.1f}，中位 {load.median():.1f}，最大 {load.max():.1f}。")
     changed = runs[runs["blocks_after_round_0"] > 0]
     if len(changed):
         out.append("")
