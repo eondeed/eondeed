@@ -28,7 +28,7 @@ logo 用 `@eondeed/ui` 的 `Mark`（只有图形）和 `Logo`（横版，中文�
 
 界面文字都在词典里：两个应用各有 `src/i18n/zh.tsx` 和 `en.tsx`，共用包在 `src/text.ts`。英文的类型取自中文，漏译一条类型检查就过不去；词典以外写了中文，`apps/wallet/src/language.test.ts` 会失败。
 
-默认跟随系统语言。浏览器把选择存在 `localStorage`，钱包存在 `settings.json`。
+默认是英文，不看系统语言；在界面里选过就用选的。浏览器把选择存在 `localStorage`，钱包存在 `settings.json`。
 
 钱包后台和节点的说明是中文的。后台按 `internal/walletapp/messages_en.go` 的对照表给每条说明附上英文，新加说明时要在表里补一条，测试会检查。表里没有的节点内部错误，英文界面会显示中文原文。
 

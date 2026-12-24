@@ -1,8 +1,12 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
 import { nodeErrorText } from "./client";
 import { formatAmount, formatBytes, formatDuration, retentionLabel, shortHash, splitHash, timeAgo } from "./format";
-import { setLang, systemLang } from "./i18n";
+import { getLang, setLang } from "./i18n";
 import { createMockApi } from "./mock";
+
+it("默认语言是英文", () => {
+  expect(getLang()).toBe("en");
+});
 
 describe("formatAmount", () => {
   it("把最小单位换算成 RWC", () => {
@@ -18,6 +22,7 @@ describe("formatAmount", () => {
 });
 
 describe("其他格式化", () => {
+  beforeEach(() => setLang("zh"));
   it("字节数", () => {
     expect(formatBytes(2420)).toBe("2.36 KB");
     expect(formatBytes(812)).toBe("812 B");
@@ -39,9 +44,8 @@ describe("其他格式化", () => {
 });
 
 describe("英文界面", () => {
-  afterEach(() => setLang("zh"));
+  beforeEach(() => setLang("en"));
   it("时间和期限跟着语言走", () => {
-    setLang("en");
     expect(timeAgo(0, 42_000)).toBe("42s ago");
     expect(timeAgo(0, 86_400_000)).toBe("1 day ago");
     expect(formatDuration(2000)).toBe("2.0 s");
@@ -51,16 +55,12 @@ describe("英文界面", () => {
   });
   it("后端转来的节点错误", () => {
     const raw = "无法连接节点 http://127.0.0.1:8545: connection refused";
+    setLang("zh");
     expect(nodeErrorText(raw)).toBe(raw);
     setLang("en");
     expect(nodeErrorText(raw)).toBe("Can't reach node http://127.0.0.1:8545: connection refused");
     expect(nodeErrorText("3s 内没有响应")).toBe("No response within 3s");
     expect(nodeErrorText("别的错误")).toBe("别的错误");
-  });
-  it("系统语言", () => {
-    expect(systemLang(["zh-Hans-CN", "en"])).toBe("zh");
-    expect(systemLang(["en-US"])).toBe("en");
-    expect(systemLang([])).toBe("en");
   });
 });
 

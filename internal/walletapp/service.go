@@ -136,7 +136,7 @@ type Settings struct {
 	AutoLockMinutes int `json:"auto_lock_minutes"`
 	// Theme 是界面主题：dark 或 light。
 	Theme string `json:"theme"`
-	// Lang 是界面语言：zh 或 en，空表示跟随系统。
+	// Lang 是界面语言：zh 或 en，空表示没选过，界面用英文。
 	Lang string `json:"lang"`
 	// OmitSLHDSA 是演示开关：转让、核销时即使仓单要求双签也只带 ML-DSA-44 签名。
 	// 节点应当拒绝这样的交易。

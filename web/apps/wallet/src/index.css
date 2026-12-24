@@ -153,11 +153,13 @@ body,
  * 欢迎页的仓单动画（src/stack.tsx）。尺寸全用 em，字号跟着右侧区域缩放。
  * 正投影，不用透视：每张纸平行，叠起来像一摞账。
  * 新的一张用同一条 5 秒的时间线：落下 0–26%，签字 30–48%，朱印合拢 46–62%，压下 62–70%。
- * 纸和印泥是实物，深浅两套主题用同样的颜色，只有阴影的深浅不同。
+ * 颜色跟主题走：浅色是白纸墨字，深色是墨蓝纸暖白字，签字和朱印用单签、双签的颜色。
  */
 .receipt-scene {
   --gap: 1.75em;
-  --shade: 0.4;
+  --shade: 0.45;
+  --fade: 0.78;
+  --edge: #35506f;
   display: grid;
   height: 100%;
   place-items: center;
@@ -167,6 +169,8 @@ body,
 }
 [data-theme="light"] .receipt-scene {
   --shade: 0.13;
+  --fade: 1;
+  --edge: #cfc9bb;
 }
 .receipt-stack {
   position: relative;
@@ -192,10 +196,10 @@ body,
   flex-direction: column;
   padding: 1.7em 1.6em 1.5em;
   border-radius: 0.7em;
-  background: #faf8f3;
+  background: var(--raised);
   /* 纸的厚度：阴影方向换算到屏幕上正好朝下。 */
-  box-shadow: -0.1em 0.13em 0 #cfc9bb;
-  color: #132337;
+  box-shadow: -0.1em 0.13em 0 var(--edge);
+  color: var(--text);
   transform-style: preserve-3d;
 }
 .receipt-title {
@@ -210,11 +214,11 @@ body,
   display: flex;
   justify-content: space-between;
   padding: 0.62em 0;
-  border-bottom: 1px solid rgb(19 35 55 / 0.16);
+  border-bottom: 1px solid var(--line-strong);
   line-height: 1.3;
 }
 .receipt dt {
-  color: #5f6b7c;
+  color: var(--text-3);
 }
 .receipt dd {
   font-weight: 500;
@@ -226,7 +230,7 @@ body,
   width: 8.2em;
   overflow: visible;
   fill: none;
-  stroke: #4a6382;
+  stroke: var(--mldsa);
   stroke-width: 3.2;
   stroke-linecap: round;
   stroke-linejoin: round;
@@ -245,20 +249,20 @@ body,
 .receipt-seal svg {
   position: absolute;
   inset: 0;
-  fill: #e4412a;
+  fill: var(--brand);
 }
 .receipt-veil {
   position: absolute;
   inset: -0.2em;
   border-radius: 0.8em;
   background: var(--sunken);
-  opacity: var(--veil);
+  opacity: calc(var(--veil) * var(--fade));
   transition: opacity 1300ms cubic-bezier(0.45, 0, 0.15, 1);
 }
 .receipt-shadow {
   position: absolute;
   inset: 0.4em;
-  background: #0a1320;
+  background: #050b14;
   filter: blur(0.9em);
   opacity: var(--shade);
   transform: translateZ(calc(var(--gap) * -0.96));

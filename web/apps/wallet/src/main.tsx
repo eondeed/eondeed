@@ -1,4 +1,4 @@
-import { getLang, setLang, systemLang, type Lang } from "@eondeed/sdk";
+import { DEFAULT_LANG, getLang, setLang, type Lang } from "@eondeed/sdk";
 import "@eondeed/ui/fonts";
 import "./index.css";
 
@@ -27,13 +27,13 @@ const queryClient = new QueryClient({
 const root = createRoot(document.getElementById("root") as HTMLElement);
 
 async function boot() {
-  // 设置还没读到，先跟随系统语言。
-  setLang(systemLang());
+  // 设置还没读到，先用默认语言。
+  setLang(DEFAULT_LANG);
   let t: Transport;
   if (isTauri()) {
     t = await createTauriTransport();
   } else if (import.meta.env.VITE_MOCK === "1") {
-    // 演示时在地址后面加 ?fresh，可以看第一次打开钱包的欢迎页；加 ?lang=en 用英文打开。
+    // 演示时在地址后面加 ?fresh，可以看第一次打开钱包的欢迎页；加 ?lang=zh 用中文打开。
     const q = new URLSearchParams(location.search);
     const lang = q.get("lang");
     if (lang === "zh" || lang === "en") setLang(lang satisfies Lang);
@@ -51,7 +51,7 @@ async function boot() {
     return;
   }
   document.documentElement.dataset.theme = info.settings.theme;
-  setLang(info.settings.lang || systemLang());
+  setLang(info.settings.lang || DEFAULT_LANG);
   root.render(
     <StrictMode>
       <QueryClientProvider client={queryClient}>

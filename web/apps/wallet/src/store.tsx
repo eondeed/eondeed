@@ -1,4 +1,4 @@
-import { setLang, systemLang, type Lang } from "@eondeed/sdk";
+import { DEFAULT_LANG, setLang, type Lang } from "@eondeed/sdk";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { errorText } from "./errors";
@@ -162,7 +162,7 @@ export function WalletProvider({ t, info, children }: { t: Transport; info: AppI
   useEffect(() => {
     document.documentElement.dataset.theme = settings.theme;
   }, [settings.theme]);
-  useEffect(() => setLang(settings.lang || systemLang()), [settings.lang]);
+  useEffect(() => setLang(settings.lang || DEFAULT_LANG), [settings.lang]);
 
   const on = useCallback<Wallet["on"]>((event, handler) => {
     const l = (e: string, data: unknown) => {
