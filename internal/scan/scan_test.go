@@ -421,8 +421,8 @@ func TestAPI(t *testing.T) {
 	syncAll(t, f)
 	api := &API{
 		Index: x, Follower: f, Hub: hub, Src: s.chain.client,
-		Nodes:      []Node{{Name: "node0", URL: s.chain.srv.URL, Src: s.chain.client}},
-		CORSOrigin: "http://localhost:5173",
+		Nodes:       []Node{{Name: "node0", URL: s.chain.srv.URL, Src: s.chain.client}},
+		CORSOrigins: []string{"https://a.example", "http://localhost:5173"},
 	}
 	web := httptest.NewServer(api.Handler())
 	defer web.Close()
@@ -621,8 +621,10 @@ func TestAPI(t *testing.T) {
 		t.Errorf("序列不对: %+v", series.Items)
 	}
 
-	// 跨域头只在配置了来源时才有。
-	resp, err := http.Get(base + "/params")
+	// 跨域头只给名单里的来源。
+	req, _ := http.NewRequest("GET", base+"/params", nil)
+	req.Header.Set("Origin", "http://localhost:5173")
+	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}

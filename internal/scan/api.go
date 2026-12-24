@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"eondeed/internal/codec"
+	"eondeed/internal/cors"
 	"eondeed/internal/rpc"
 	"eondeed/internal/types"
 )
@@ -36,8 +37,8 @@ type API struct {
 	Src Source
 	// Nodes 是“节点”页要查看的全部节点。
 	Nodes []Node
-	// CORSOrigin 不为空时，接口允许这个来源跨域访问。"*" 表示任何来源。
-	CORSOrigin string
+	// CORSOrigins 是允许跨域访问接口的来源，见 cors.Parse。
+	CORSOrigins []string
 	// StaticDir 不为空时，接口之外的路径从这个目录取前端页面。
 	StaticDir string
 }
@@ -67,20 +68,7 @@ func (a *API) Handler() http.Handler {
 	if a.StaticDir != "" {
 		mux.Handle("/", spa(a.StaticDir))
 	}
-	if a.CORSOrigin == "" {
-		return mux
-	}
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", a.CORSOrigin)
-		w.Header().Set("Vary", "Origin")
-		if r.Method == http.MethodOptions {
-			w.Header().Set("Access-Control-Allow-Methods", "GET, OPTIONS")
-			w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-		mux.ServeHTTP(w, r)
-	})
+	return cors.Allow(a.CORSOrigins, "GET", mux)
 }
 
 // spa 提供前端的静态文件。找不到的路径一律返回 index.html，由前端路由处理。

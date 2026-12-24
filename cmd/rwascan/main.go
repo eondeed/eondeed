@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"eondeed/internal/cors"
 	"eondeed/internal/rpc"
 	"eondeed/internal/scan"
 )
@@ -35,7 +36,7 @@ func usage() {
                        每一项可以写成 名字=URL，不写名字时依次叫 node0、node1……
   --listen ADDR        HTTP 监听地址，默认 127.0.0.1:8088
   --static DIR         前端构建产物的目录（web/apps/explorer/dist）。不给时只提供接口
-  --cors-origin ORIGIN 允许跨域访问接口的来源，开发时给前端开发服务器用，* 表示任何来源
+  --cors-origin LIST   允许跨域访问接口的来源，用逗号分隔，* 表示任何来源
   --poll DURATION      追上链头后查询节点的间隔，默认 500ms
   --debug              输出调试日志
 
@@ -78,7 +79,7 @@ func run(args []string) error {
 	rpcSpec := fs.String("rpc", envOr("RWA_RPC", "http://127.0.0.1:8545"), "")
 	listen := fs.String("listen", "127.0.0.1:8088", "")
 	static := fs.String("static", "", "")
-	cors := fs.String("cors-origin", "", "")
+	corsSpec := fs.String("cors-origin", "", "")
 	poll := fs.Duration("poll", 500*time.Millisecond, "")
 	debug := fs.Bool("debug", false, "")
 	_ = fs.Parse(args)
@@ -97,6 +98,10 @@ func run(args []string) error {
 	if err != nil {
 		return err
 	}
+	origins, err := cors.Parse(*corsSpec)
+	if err != nil {
+		return fmt.Errorf("--cors-origin: %w", err)
+	}
 	if *static != "" {
 		if st, err := os.Stat(*static); err != nil || !st.IsDir() {
 			return fmt.Errorf("--static 指向的 %s 不是目录", *static)
@@ -108,7 +113,7 @@ func run(args []string) error {
 	follower := &scan.Follower{Src: nodes[0].Src, Index: index, Hub: hub, Log: log, Poll: *poll}
 	api := &scan.API{
 		Index: index, Follower: follower, Hub: hub, Src: nodes[0].Src, Nodes: nodes,
-		CORSOrigin: *cors, StaticDir: *static,
+		CORSOrigins: origins, StaticDir: *static,
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
