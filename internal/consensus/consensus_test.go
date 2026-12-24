@@ -1,6 +1,7 @@
 package consensus_test
 
 import (
+	"fmt"
 	"os"
 	"strconv"
 	"testing"
@@ -462,5 +463,63 @@ func TestRandomFaults(t *testing.T) {
 			}
 		}
 		t.Logf("种子 %d：%d 个节点，故障期间确认到高度 %d，最多用到第 %d 轮，恢复后又确认 4 个", 1000+seed, n, chaosHeight, maxRound)
+	}
+}
+
+// 同一个种子给出同一次运行：故障的次序、每个高度确认的区块和轮次、
+// 仿真时钟走到哪里，逐项相同。某个种子上出了问题，才能拿它重跑来查。
+func TestSimSameSeedSameRun(t *testing.T) {
+	run := func(seed int64) string {
+		s := newSim(t, 4, seed)
+		s.maxDelay = time.Duration(20+s.rng.Intn(300)) * time.Millisecond
+		s.startAll()
+		end := s.now.Add(20 * time.Second)
+		for s.now.Before(end) {
+			s.runFor(time.Duration(300+s.rng.Intn(2500)) * time.Millisecond)
+			switch s.rng.Intn(4) {
+			case 0:
+				for i := range s.group {
+					s.group[i] = s.rng.Intn(2)
+				}
+			case 1:
+				s.heal()
+			case 2:
+				if i := s.rng.Intn(4); s.nodes[i].alive {
+					s.crash(i)
+				} else {
+					s.start(i)
+				}
+			case 3:
+				s.dropRate = s.rng.Float64() * 0.3
+			}
+		}
+		s.heal()
+		s.dropRate = 0
+		for i, nd := range s.nodes {
+			if !nd.alive {
+				s.start(i)
+			}
+		}
+		s.mustReach(s.maxHeight()+2, 180*time.Second)
+		s.checkChains()
+		trace := fmt.Sprintf("时钟 %d；", s.now.UnixMilli())
+		for h := uint64(1); h <= s.maxHeight(); h++ {
+			var id codec.Hash
+			for i := range s.nodes {
+				if got, ok := s.decided[h][i]; ok {
+					id = got
+					break
+				}
+			}
+			trace += fmt.Sprintf("%d:%s@%d ", h, id.Short(), s.commitRound[h])
+		}
+		return trace
+	}
+	first, again := run(4242), run(4242)
+	if first != again {
+		t.Fatalf("同一个种子两次运行不一样：\n%s\n%s", first, again)
+	}
+	if other := run(4243); other == first {
+		t.Fatal("换了种子，运行却完全一样：种子没有起作用")
 	}
 }

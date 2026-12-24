@@ -250,7 +250,10 @@ func newSim(t *testing.T, n int, seed int64) *sim {
 	}
 	var vals []types.Validator
 	for i := 0; i < n; i++ {
-		key, err := crypto.GenerateSigner(crypto.AlgMLDSA65)
+		// 密钥由种子算出，不用系统随机数：验证者的地址决定了提议的次序，
+		// 密钥每次不同的话，同一个种子就复现不了同一次运行。
+		keySeed := codec.Sum("test/validator-key", fmt.Appendf(nil, "%d/%d", seed, i))
+		key, err := crypto.NewSigner(crypto.AlgMLDSA65, keySeed[:crypto.MLDSASeedSize])
 		if err != nil {
 			t.Fatal(err)
 		}
