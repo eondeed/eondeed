@@ -121,6 +121,7 @@ type HeadEvent struct {
 	Connected bool        `json:"connected"`
 	Status    *rpc.Status `json:"status,omitempty"`
 	Error     string      `json:"error,omitempty"`
+	ErrorEN   string      `json:"error_en,omitempty"`
 }
 
 // watch 每秒看一次节点：链头变了或连接状态变了就通知界面；顺带做闲置上锁。
@@ -136,7 +137,7 @@ func (s *Server) watch() {
 		switch {
 		case err != nil:
 			if !known || connected {
-				s.notify("chain.head", HeadEvent{Connected: false, Error: err.Error()})
+				s.notify("chain.head", HeadEvent{Connected: false, Error: err.Error(), ErrorEN: english(err.Error())})
 			}
 			known, connected = true, false
 		case !known || !connected || st.Height != lastHeight || st.BlockID != lastID:

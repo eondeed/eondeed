@@ -407,7 +407,7 @@ func TestLocalFiles(t *testing.T) {
 
 	// 设置保存后重新打开仍在。
 	set := svc.GetSettings()
-	set.AutoLockMinutes, set.Theme, set.OmitSLHDSA = 3, "light", true
+	set.AutoLockMinutes, set.Theme, set.Lang, set.OmitSLHDSA = 3, "light", "en", true
 	if _, err := svc.SetSettings(set); err != nil {
 		t.Fatal(err)
 	}

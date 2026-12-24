@@ -124,6 +124,8 @@ type Activity struct {
 	Status  string         `json:"status"`
 	Height  uint64         `json:"height,omitempty"`
 	Error   string         `json:"error,omitempty"`
+	// ErrorEN 是 Error 的英文，列出时现算，不存盘。
+	ErrorEN string `json:"error_en,omitempty"`
 }
 
 // maxActivity 是活动记录保留的条数。
@@ -189,6 +191,7 @@ func (s *Service) ActivityList(account string, limit int) ([]Activity, error) {
 		if account != "" && a.Account != account {
 			continue
 		}
+		a.ErrorEN = english(a.Error)
 		if out = append(out, a); len(out) == limit {
 			break
 		}

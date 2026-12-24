@@ -243,7 +243,8 @@ type AuditResult struct {
 	SigBytes  int        `json:"sig_bytes"`
 	StateRoot codec.Hash `json:"state_root"`
 	// Anchor 说明区块头凭什么可信。
-	Anchor string `json:"anchor"`
+	Anchor   string `json:"anchor"`
+	AnchorEN string `json:"anchor_en"`
 	// Headers 是核对过的区块头个数。
 	Headers int    `json:"headers"`
 	Out     string `json:"out,omitempty"`
@@ -309,7 +310,7 @@ func (s *Service) Audit(req AuditRequest) (*AuditResult, error) {
 		if anchor, err = s.trustRoot(rep.FinalHeight, rep.StateRoot, req.Root); err != nil {
 			return nil, err
 		}
-		anchor += "。各步所在的区块头没有另外核对"
+		anchor = fmt.Sprintf("%s。各步所在的区块头没有另外核对", anchor)
 	default:
 		for _, an := range rep.Anchors {
 			var b rpc.Block
@@ -333,7 +334,7 @@ func (s *Service) Audit(req AuditRequest) (*AuditResult, error) {
 	out := &AuditResult{
 		Valid: true, Asset: rpc.NewAsset(bundle.AssetID, rep.FinalHeight, &rep.Asset),
 		TxBytes: rep.TxBytes, SigBytes: rep.SigBytes, StateRoot: rep.StateRoot,
-		Anchor: anchor, Headers: len(rep.Anchors), Out: req.Out,
+		Anchor: anchor, AnchorEN: english(anchor), Headers: len(rep.Anchors), Out: req.Out,
 	}
 	for _, st := range rep.Steps {
 		algs := make([]string, len(st.SigAlgs))

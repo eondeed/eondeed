@@ -3,7 +3,6 @@ package walletapp
 import (
 	"encoding/json"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"time"
@@ -453,11 +452,10 @@ func (s *Service) SendTx(req TxRequest, progress Progress) (*Sent, error) {
 		// 连接中断之类：交易可能已经到了节点。资料包留着，宁可多留一个文件。
 		act.Status, act.Error = ActivityUnknown, err.Error()
 		_ = s.record(act)
-		msg := fmt.Sprintf("提交交易时连接出了问题，无法确定节点是否已经收到：%v", err)
 		if pkgPath != "" {
-			msg += "。资料包保留在 " + pkgPath
+			return nil, errf(CodeUncertain, "提交交易时连接出了问题，无法确定节点是否已经收到：%v。资料包保留在 %s", err, pkgPath)
 		}
-		return nil, errf(CodeUncertain, "%s", msg)
+		return nil, errf(CodeUncertain, "提交交易时连接出了问题，无法确定节点是否已经收到：%v", err)
 	}
 	_ = s.record(act)
 

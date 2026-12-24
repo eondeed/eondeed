@@ -35,6 +35,7 @@ type DocVerifyResult struct {
 	Commitment codec.Hash `json:"commitment"`
 	StateRoot  codec.Hash `json:"state_root"`
 	Anchor     string     `json:"anchor"`
+	AnchorEN   string     `json:"anchor_en"`
 	// Document 是解密出来的资料。
 	Document json.RawMessage `json:"document"`
 	Package  string          `json:"package"`
@@ -133,7 +134,7 @@ func (s *Service) DocVerify(req DocVerifyRequest) (*DocVerifyResult, error) {
 	}
 	return &DocVerifyResult{
 		Valid: true, Asset: rpc.NewAsset(assetID, proof.Height, rec), Commitment: commitment,
-		StateRoot: proof.StateRoot, Anchor: anchor, Document: docJSON, Package: path, Out: req.Out,
+		StateRoot: proof.StateRoot, Anchor: anchor, AnchorEN: english(anchor), Document: docJSON, Package: path, Out: req.Out,
 	}, nil
 }
 
@@ -230,10 +231,11 @@ type ProofInfo struct {
 	// ProofBytes 是证明本身的字节数。
 	ProofBytes int `json:"proof_bytes"`
 	// Anchor 说明状态根凭什么可信。只在 ProofVerify 的结果里有。
-	Anchor  string       `json:"anchor,omitempty"`
-	Account *AccountView `json:"account,omitempty"`
-	Asset   *rpc.Asset   `json:"asset,omitempty"`
-	File    string       `json:"file,omitempty"`
+	Anchor   string       `json:"anchor,omitempty"`
+	AnchorEN string       `json:"anchor_en,omitempty"`
+	Account  *AccountView `json:"account,omitempty"`
+	Asset    *rpc.Asset   `json:"asset,omitempty"`
+	File     string       `json:"file,omitempty"`
 }
 
 func proofInfo(p *rpc.StateProof) (*ProofInfo, error) {
@@ -341,6 +343,6 @@ func (s *Service) ProofVerify(file, root string) (*ProofInfo, error) {
 	if err != nil {
 		return nil, err
 	}
-	out.Anchor, out.File = anchor, file
+	out.Anchor, out.AnchorEN, out.File = anchor, english(anchor), file
 	return out, nil
 }

@@ -52,6 +52,15 @@ type Error struct {
 
 func (e *Error) Error() string { return e.Message }
 
+// MarshalJSON 在输出时带上英文说明 message_en，由界面按当前语言取用。
+func (e *Error) MarshalJSON() ([]byte, error) {
+	return json.Marshal(struct {
+		Code      string `json:"code"`
+		Message   string `json:"message"`
+		MessageEN string `json:"message_en"`
+	}{e.Code, e.Message, english(e.Message)})
+}
+
 func errf(code, format string, args ...any) *Error {
 	return &Error{Code: code, Message: fmt.Sprintf(format, args...)}
 }
@@ -73,7 +82,7 @@ func AsError(err error) *Error {
 		case rpc.CodeTxRejected:
 			return &Error{Code: CodeRejected, Message: rpcErr.Message}
 		}
-		return &Error{Code: CodeNode, Message: "节点返回错误：" + rpcErr.Message}
+		return errf(CodeNode, "节点返回错误：%v", rpcErr)
 	}
 	return &Error{Code: CodeInternal, Message: err.Error()}
 }
@@ -84,7 +93,7 @@ func nodeErr(err error) *Error {
 	if errors.As(err, &rpcErr) {
 		return AsError(err)
 	}
-	return &Error{Code: CodeNode, Message: "连不上节点：" + err.Error()}
+	return errf(CodeNode, "连不上节点：%v", err)
 }
 
 func isNotFound(err error) bool {
@@ -122,6 +131,8 @@ type Settings struct {
 	AutoLockMinutes int `json:"auto_lock_minutes"`
 	// Theme 是界面主题：dark 或 light。
 	Theme string `json:"theme"`
+	// Lang 是界面语言：zh 或 en，空表示跟随系统。
+	Lang string `json:"lang"`
 	// OmitSLHDSA 是演示开关：转让、核销时即使仓单要求双签也只带 ML-DSA-44 签名。
 	// 节点应当拒绝这样的交易。
 	OmitSLHDSA bool `json:"omit_slhdsa"`
@@ -209,6 +220,9 @@ func (s *Service) SetSettings(next Settings) (Settings, error) {
 	}
 	if next.Theme != "light" {
 		next.Theme = "dark"
+	}
+	if next.Lang != "zh" && next.Lang != "en" {
+		next.Lang = ""
 	}
 	if err := writeJSON(s.path("settings.json"), next, 0o600); err != nil {
 		return Settings{}, AsError(err)
