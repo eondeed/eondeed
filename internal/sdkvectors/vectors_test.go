@@ -348,8 +348,12 @@ func docCases() [][2]string {
 		{"key order", `{"b":1,"aa":2,"a":3,"":4,"B":5,"bb":6}`},
 		{"key order by utf-8 bytes", `{"😀":1,"～a":2,"é":3,"zz":4}`},
 		{"escapes", `{"\u0061":"\n\t\"\\\/\u00e9\ud83d\ude00"}`},
+		// 落单的代理项不表示任何字符，这样的资料被拒绝；资料里本来就写着的 U+FFFD 照常接受。
 		{"lone surrogate", `{"a":"x\ud800y"}`},
+		{"lone low surrogate", `{"a":"x\udc01y"}`},
 		{"two lone surrogates", `{"a":"\ud800\ud801\udc00\udc00"}`},
+		{"replacement character", "{\"a\":\"x\ufffdy\"}"},
+		{"replacement character escaped", `{"a":"x\ufffdy"}`},
 		{"spaces", " \t\r\n{ \"a\" : [ 1 , 2 ] } \n"},
 		{"proto key", `{"__proto__":{"x":1},"constructor":2}`},
 		{"numeric keys", `{"10":1,"9":2,"1":3}`},

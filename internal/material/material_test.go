@@ -405,3 +405,60 @@ func TestSealIsFresh(t *testing.T) {
 		t.Fatal("盐长度不对应报错")
 	}
 }
+
+// 不是合法 UTF-8 的资料、字符串里不成对的代理项转义都要拒绝。标准库遇到它们不
+// 报错，而是换成 U+FFFD：一份按 GBK 保存的资料，“甲”和“乙”各两个字节，都会变成
+// 两个替换字符，两份内容不同的资料就有了同一个承诺。
+func TestCanonicalizeRejectsUnrepresentableText(t *testing.T) {
+	gbk := func(two string) string { return `{"品名":"` + two + `"}` }
+	bad := map[string]string{
+		"GBK 的“甲”":    gbk("\xbc\xd7"),
+		"GBK 的“乙”":    gbk("\xd2\xd2"),
+		"键里的非法字节":     "{\"a\xff\":1}",
+		"截断的 UTF-8":   "{\"a\":\"\xe4\xb8\"}",
+		"UTF-8 写的代理项": "{\"a\":\"\xed\xa0\x80\"}",
+		"落单的高位代理项":    `{"a":"x\ud800y"}`,
+		"落单的低位代理项":    `{"a":"x\udc01y"}`,
+		"高位在末尾":       `{"a":"\ud83d"}`,
+		"高位后面不是低位":    `{"a":"\ud83d\u0041"}`,
+		"高位后面是高位":     `{"a":"\ud83d\ud83d\udcc4"}`,
+		"成对之后多一个低位":   `{"a":"\ud83d\udcc4\udcc4"}`,
+		"键里的落单代理项":    `{"\ud800":1}`,
+		"大写的转义":       `{"a":"\uD800"}`,
+	}
+	for name, doc := range bad {
+		_, err := Canonicalize([]byte(doc))
+		if err == nil || !errors.Is(err, errDocRule) {
+			t.Fatalf("%s：应当因为不符合规则被拒绝，实际 %v", name, err)
+		}
+		if _, err := CanonicalizeWithFiles([]byte(doc), nil); err == nil {
+			t.Fatalf("%s：带附件的规范化也应当拒绝", name)
+		}
+	}
+	if a, b := gbk("\xbc\xd7"), gbk("\xd2\xd2"); a == b {
+		t.Fatal("两份 GBK 资料应当不同")
+	}
+
+	// 合法的输入不受影响：资料里本来就写着的 U+FFFD、成对的代理项、反斜杠后面
+	// 恰好跟着 u 的普通文字。
+	same := func(a, b string) {
+		t.Helper()
+		ca, err := Canonicalize([]byte(a))
+		if err != nil {
+			t.Fatalf("%s 应当被接受: %v", a, err)
+		}
+		cb, err := Canonicalize([]byte(b))
+		if err != nil {
+			t.Fatalf("%s 应当被接受: %v", b, err)
+		}
+		if !bytes.Equal(ca, cb) {
+			t.Fatalf("%s 和 %s 是同一份资料，规范编码却不同", a, b)
+		}
+	}
+	same("{\"a\":\"x\ufffdy\"}", `{"a":"x\ufffdy"}`)
+	same("{\"a\":\"📄\"}", `{"a":"\ud83d\udcc4"}`)
+	same("{\"a\":\"📄\"}", `{"a":"\uD83D\uDCC4"}`)
+	same("{\"📄\":\"📄📄\"}", `{"\ud83d\udcc4":"\ud83d\udcc4\ud83d\udcc4"}`)
+	same(`{"a":"\\ud800"}`, `{"a":"\u005cud800"}`)
+	same(`{"a":"\\\\","b":"\"\\udc00"}`, `{"b":"\u0022\u005cudc00","a":"\u005c\u005c"}`)
+}

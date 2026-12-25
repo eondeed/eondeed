@@ -13,6 +13,8 @@ import (
 	"io"
 	"strconv"
 	"strings"
+	"unicode/utf16"
+	"unicode/utf8"
 
 	"eondeed/internal/codec"
 )
@@ -35,6 +37,8 @@ const (
 //     这样的资料没有唯一的含义。
 //   - 数字必须是 64 位整数。金额请用最小单位，或写成字符串。
 //   - 嵌套不超过 12 层，规范化后不超过 64 KiB。
+//   - 必须是合法的 UTF-8 文本，字符串里的 \u 转义不能有不成对的代理项。
+//     见 checkText。
 //
 // 字符串按原样比较，不做 Unicode 归一化。
 func Canonicalize(jsonDoc []byte) ([]byte, error) {
@@ -45,8 +49,77 @@ func Canonicalize(jsonDoc []byte) ([]byte, error) {
 	return encodeDoc(obj)
 }
 
+// checkText 确认资料是合法的 UTF-8 文本，字符串里的 \u 转义没有不成对的代理项。
+//
+// 标准库读 JSON 时遇到这两种输入不报错，而是悄悄换成 U+FFFD（替换字符）。
+// 换过之后不同的原文会变成同一份规范编码：一份按 GBK 保存的中文资料，
+// “甲”和“乙”都成了两个替换字符，承诺也就相同，“任何一个值的改动都会改变
+// 结果”不再成立。所以在交给标准库之前先查，查到就拒绝。
+//
+// 资料里本来就写着 U+FFFD（直接写或者写成 \ufffd）、成对的代理项转义，都是
+// 合法的输入，照常接受。
+func checkText(doc []byte) error {
+	if !utf8.Valid(doc) {
+		at := 0
+		for at < len(doc) {
+			r, n := utf8.DecodeRune(doc[at:])
+			if r == utf8.RuneError && n == 1 {
+				break
+			}
+			at += n
+		}
+		return fmt.Errorf("%w：不是合法的 UTF-8 文本（第 %d 个字节起）。请把文件另存为 UTF-8 编码", errDocRule, at+1)
+	}
+	// 只看字符串里面。语法上的错误留给后面的解析去报。
+	hex4 := func(i int) (rune, bool) {
+		if i+4 > len(doc) {
+			return 0, false
+		}
+		v, err := strconv.ParseUint(string(doc[i:i+4]), 16, 16)
+		return rune(v), err == nil
+	}
+	lone := func(i int) error {
+		return fmt.Errorf("%w：第 %d 个字节处的转义 %s 是不成对的代理项，不表示任何字符", errDocRule, i+1, doc[i:i+6])
+	}
+	inString := false
+	for i := 0; i < len(doc); i++ {
+		switch c := doc[i]; {
+		case !inString:
+			inString = c == '"'
+		case c == '"':
+			inString = false
+		case c == '\\':
+			i++ // 跳过被转义的那个字符
+			if i >= len(doc) || doc[i] != 'u' {
+				continue
+			}
+			r, ok := hex4(i + 1)
+			if !ok {
+				continue
+			}
+			start := i - 1
+			i += 4
+			switch {
+			case utf16.IsSurrogate(r) && r >= 0xDC00:
+				return lone(start)
+			case utf16.IsSurrogate(r):
+				// 高位代理项后面必须紧跟一个低位的。
+				lo, ok := hex4(i + 3)
+				if i+2 >= len(doc) || doc[i+1] != '\\' || doc[i+2] != 'u' || !ok || !utf16.IsSurrogate(lo) || lo < 0xDC00 {
+					return lone(start)
+				}
+				i += 6
+			}
+		}
+	}
+	return nil
+}
+
 // parseDoc 读出资料最外层的对象。
 func parseDoc(jsonDoc []byte) (map[string]any, error) {
+	if err := checkText(jsonDoc); err != nil {
+		return nil, err
+	}
 	dec := json.NewDecoder(bytes.NewReader(jsonDoc))
 	dec.UseNumber()
 	v, err := parseValue(dec, "", 0)
