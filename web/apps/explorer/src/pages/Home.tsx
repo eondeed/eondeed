@@ -11,6 +11,7 @@ import {
   TierBadge,
 } from "@eondeed/ui";
 import { useQuery } from "@tanstack/react-query";
+import { Info } from "lucide-react";
 import { Link } from "react-router";
 import { useApi, useNow } from "../api";
 import { useM } from "../i18n";
@@ -21,7 +22,7 @@ const ML = "ML-DSA-44";
 const SLH = "SLH-DSA-SHA2-128s";
 
 export function HomePage() {
-  const { common, home: m, blocks: mb, txs: mt } = useM();
+  const { common, home: m, blocks: mb, txs: mt, simulation } = useM();
   const api = useApi();
   const now = useNow();
   const summary = useQuery({ queryKey: ["summary"], queryFn: () => api.summary() });
@@ -84,6 +85,10 @@ export function HomePage() {
           note={s && m.redeemed(s.totals.assets_redeemed)}
         />
       </dl>
+      <p role="note" className="-mt-3 flex items-start gap-1.5 text-sm text-fg-2">
+        <Info aria-hidden size={15} className="mt-0.5 shrink-0" />
+        {simulation.totals}
+      </p>
 
       <div className="grid gap-5 lg:grid-cols-[minmax(0,5fr)_minmax(0,7fr)]">
         <Panel title={m.consensus}>

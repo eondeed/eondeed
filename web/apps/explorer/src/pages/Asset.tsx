@@ -28,9 +28,10 @@ import { useApi, useNow } from "../api";
 import { useM } from "../i18n";
 import { to } from "../routes";
 import { PageTitle } from "../shell";
+import { isSimulated, SimulationBadge, SimulationSummary } from "../simulation";
 
 export function AssetPage() {
-  const { common, asset: m } = useM();
+  const { common, asset: m, simulation } = useM();
   const { id = "" } = useParams();
   const [params, setParams] = useSearchParams();
   const at = params.get("height");
@@ -65,6 +66,7 @@ export function AssetPage() {
   }
   const a = q.data;
   if (!a) return <Skeleton className="h-96 w-full rounded-panel" />;
+  const simulatedSteps = a.indexed ? a.steps.filter(isSimulated).length : 0;
 
   return (
     <>
@@ -76,7 +78,8 @@ export function AssetPage() {
             : m.sub(retentionLabel(a.retention_days))
         }
         aside={
-          <div className="flex items-center gap-3">
+          <div className="flex flex-wrap items-center gap-3">
+            <SimulationBadge record={a} />
             <TierBadge tier={a.tier} />
             <StatusPill tone={a.status === "active" ? "ok" : "off"}>{statusLabel(a.status)}</StatusPill>
           </div>
@@ -92,7 +95,15 @@ export function AssetPage() {
           </p>
         )}
 
-        <Panel title={m.route} aside={a.indexed ? m.steps(a.steps.length) : undefined}>
+        <Panel
+          title={m.route}
+          aside={a.indexed && (
+            <span>
+              {m.steps(a.steps.length)}
+              {simulatedSteps > 0 && <span className="text-warn"> · {simulation.steps(simulatedSteps)}</span>}
+            </span>
+          )}
+        >
           {a.indexed ? (
             <RouteLine
               issuer={a.issuer}
@@ -106,6 +117,8 @@ export function AssetPage() {
             <p className="text-sm text-fg-2">{m.notIndexed}</p>
           )}
         </Panel>
+
+        <SimulationSummary asset={a} />
 
         <Panel
           title={m.record}

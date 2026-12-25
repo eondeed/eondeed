@@ -5,6 +5,7 @@ import { useParams, useSearchParams } from "react-router";
 import { useApi } from "../api";
 import { useM } from "../i18n";
 import { assetColumns, PagedTable, txColumns } from "../lists";
+import { SimulationBadge } from "../simulation";
 
 const TABS = ["txs", "held", "issued"] as const;
 
@@ -40,6 +41,7 @@ export function AddressPage() {
           <div className="min-w-0 flex-1">
             <h1 className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[1.35rem] leading-tight font-semibold tracking-tight">
               {m.title}
+              <SimulationBadge record={a} account />
               {a?.validator_power ? (
                 <span className="rounded-chip bg-line px-2 py-0.5 text-sm font-normal text-fg-2">
                   {m.validator(<span className="num text-fg">{a.validator_power}</span>)}

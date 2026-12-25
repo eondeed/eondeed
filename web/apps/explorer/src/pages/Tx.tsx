@@ -34,6 +34,7 @@ import { useApi, useNow } from "../api";
 import { useM } from "../i18n";
 import { to } from "../routes";
 import { PageTitle } from "../shell";
+import { SimulationBadge } from "../simulation";
 
 export function TxPage() {
   const { common, tx: m } = useM();
@@ -73,11 +74,10 @@ export function TxPage() {
         title={m.title(txTypeLabel(t.type))}
         sub={confirmed && t.time_ms > 0 ? common.timeAndAgo(formatTime(t.time_ms), timeAgo(t.time_ms, now)) : undefined}
         aside={
-          confirmed ? (
-            <StatusPill tone="ok">{m.confirmed}</StatusPill>
-          ) : (
-            <StatusPill tone="warn">{m.pending}</StatusPill>
-          )
+          <div className="flex flex-wrap items-center gap-3">
+            <SimulationBadge record={t} />
+            <StatusPill tone={confirmed ? "ok" : "warn"}>{confirmed ? m.confirmed : m.pending}</StatusPill>
+          </div>
         }
       />
       <div className="grid gap-5">

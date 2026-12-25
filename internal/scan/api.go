@@ -41,6 +41,8 @@ type API struct {
 	CORSOrigins []string
 	// StaticDir 不为空时，接口之外的路径从这个目录取前端页面。
 	StaticDir string
+	// SimulationDir 是模拟器导出的公开目录。为空时不读取任何模拟数据。
+	SimulationDir string
 }
 
 // Handler 返回完整的 HTTP 处理器。
@@ -279,6 +281,7 @@ func (a *API) block(w http.ResponseWriter, r *http.Request) {
 		out.Indexed = true
 		out.IntervalMs, out.SingleTxs, out.DualTxs, out.SigBytes = row.IntervalMs, row.SingleTxs, row.DualTxs, row.SigBytes
 		out.Txs = a.Index.BlockTxs(row.Height)
+		a.simulation().markTxs(out.Txs)
 	}
 	if out.Txs == nil {
 		out.Txs = []TxRow{}
@@ -302,6 +305,7 @@ func (a *API) txs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rows, next := a.Index.Txs(f, p)
+	a.simulation().markTxs(rows)
 	out := map[string]any{"items": rows}
 	if next >= 0 {
 		out["next_before"] = next
@@ -313,8 +317,9 @@ func (a *API) txs(w http.ResponseWriter, r *http.Request) {
 // 并补上所在区块的时间。
 type TxDetail struct {
 	rpc.Tx
-	Fee     U64             `json:"fee"`
-	Payload json.RawMessage `json:"payload"`
+	Simulation bool            `json:"simulation,omitempty"`
+	Fee        U64             `json:"fee"`
+	Payload    json.RawMessage `json:"payload"`
 	// TimeMs 是所在区块的时间，交易还没确认或索引还没同步到时为 0。
 	TimeMs int64 `json:"time_ms"`
 }
@@ -344,6 +349,7 @@ func (a *API) tx(w http.ResponseWriter, r *http.Request) {
 	if row, ok := a.Index.Tx(id); ok {
 		out.TimeMs = row.TimeMs
 	}
+	out.Simulation = a.simulation().isAccount(out.Sender)
 	writeJSON(w, http.StatusOK, out)
 }
 
@@ -356,6 +362,7 @@ type KeySizes struct {
 
 // AccountDetail 是地址页需要的全部信息。
 type AccountDetail struct {
+	Simulation   bool          `json:"simulation,omitempty"`
 	Address      types.Address `json:"address"`
 	Height       uint64        `json:"height"`
 	Nonce        uint64        `json:"nonce"`
@@ -384,7 +391,8 @@ func (a *API) account(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out := AccountDetail{
-		Address: addr, Height: acc.Height, Nonce: acc.Nonce, PendingNonce: acc.PendingNonce,
+		Simulation: a.simulation().isAccount(addr),
+		Address:    addr, Height: acc.Height, Nonce: acc.Nonce, PendingNonce: acc.PendingNonce,
 		Balance: U64(acc.Balance), Registered: acc.Registered,
 		TxCount: a.Index.AddrTxCount(addr),
 	}
@@ -462,6 +470,10 @@ func (a *API) assets(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rows, next, total := a.Index.Assets(f, p)
+	sim := a.simulation()
+	for i := range rows {
+		rows[i].Simulation = sim.isIssuer(rows[i].Issuer)
+	}
 	out := map[string]any{"items": rows, "total": total}
 	if next >= 0 {
 		out["next_before"] = next
@@ -472,6 +484,8 @@ func (a *API) assets(w http.ResponseWriter, r *http.Request) {
 // AssetDetail 是仓单详情：节点给出的链上记录，加上索引里的流转路线。
 type AssetDetail struct {
 	rpc.Asset
+	Simulation        bool               `json:"simulation,omitempty"`
+	SimulationSummary *SimulationSummary `json:"simulation_summary,omitempty"`
 	// Indexed 为 false 表示索引还没有同步到这张仓单，Steps 为空。
 	Indexed       bool        `json:"indexed"`
 	IssuedHeight  uint64      `json:"issued_height"`
@@ -503,6 +517,14 @@ func (a *API) asset(w http.ResponseWriter, r *http.Request) {
 		out.IssuedHeight, out.IssuedTimeMs = row.IssuedHeight, row.IssuedTimeMs
 		out.UpdatedHeight, out.UpdatedTimeMs = row.UpdatedHeight, row.UpdatedTimeMs
 		out.Steps = row.Steps
+	}
+	sim := a.simulation()
+	for i := range out.Steps {
+		out.Steps[i].Simulation = sim.isAccount(out.Steps[i].From)
+	}
+	if out.ID == id && sim.isIssuer(out.Issuer) {
+		out.Simulation = true
+		out.SimulationSummary = sim.summary(out.Asset)
 	}
 	writeJSON(w, http.StatusOK, out)
 }

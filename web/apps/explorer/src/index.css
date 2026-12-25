@@ -1,1 +1,11 @@
 @import "@eondeed/ui/styles.css";
+
+/* 小屏上让交易筛选和地址页签换行，只有表格本身需要左右滚动。 */
+@media (width < 40rem) {
+  main [role="radiogroup"] {
+    flex-wrap: wrap;
+  }
+  main [role="radiogroup"] > button {
+    flex-grow: 1;
+  }
+}

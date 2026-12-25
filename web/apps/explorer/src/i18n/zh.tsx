@@ -25,6 +25,22 @@ export const zh = {
     minUnit: (n: number) => `${formatInt(n)} 最小单位`,
     timeAndAgo: (time: string, ago: string) => `${time}，${ago}`,
   },
+  simulation: {
+    badge: "模拟测试",
+    account: "模拟账户",
+    totals: "全链统计包含模拟交易和模拟仓单。",
+    steps: (n: number) => `其中 ${formatInt(n)} 步为模拟交易`,
+    summary: "模拟仓单摘要",
+    source: { ai: "AI 生成", local: "本地模板" },
+    goods: "品名",
+    spec: "规格",
+    quantity: "数量",
+    units: (_one: boolean) => ({
+      t: "吨", kg: "千克", piece: "件", box: "箱", bag: "袋",
+      drum: "桶", roll: "卷", pallet: "托盘", m3: "立方米", l: "升",
+    }),
+    note: "货物资料为虚构的链下测试数据，链上状态证明仅覆盖仓单记录。",
+  },
   shell: {
     docTitle: "EonDeed 浏览器",
     home: "EonDeed 浏览器首页",

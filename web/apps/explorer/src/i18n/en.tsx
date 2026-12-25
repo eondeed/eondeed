@@ -25,6 +25,23 @@ export const en: Messages = {
     minUnit: (n) => plural(n, "base unit"),
     timeAndAgo: (time, ago) => `${time}, ${ago}`,
   },
+  simulation: {
+    badge: "Simulation",
+    account: "Simulation account",
+    totals: "Chain totals include simulated transactions and receipts.",
+    steps: (n) => `${formatInt(n)} simulated`,
+    summary: "Simulated receipt summary",
+    source: { ai: "AI-generated", local: "Local template" },
+    goods: "Goods",
+    spec: "Specification",
+    quantity: "Quantity",
+    units: (one) => ({
+      t: "t", kg: "kg", piece: one ? "piece" : "pieces", box: one ? "box" : "boxes",
+      bag: one ? "bag" : "bags", drum: one ? "drum" : "drums", roll: one ? "roll" : "rolls",
+      pallet: one ? "pallet" : "pallets", m3: "m³", l: "L",
+    }),
+    note: "These fictional goods details are stored off-chain for testing. The state proof covers only the on-chain receipt record.",
+  },
   shell: {
     docTitle: "EonDeed Explorer",
     home: "EonDeed Explorer home",

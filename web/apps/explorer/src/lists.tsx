@@ -30,6 +30,7 @@ import { Link } from "react-router";
 import { useNow } from "./api";
 import { currentMessages, useM } from "./i18n";
 import { to } from "./routes";
+import { SimulationBadge } from "./simulation";
 
 // 一笔带双签的 REGISTER 约 12.9 KB，是链上最大的交易。交易列表里的字节条以它为满格。
 const TX_BAR_MAX = 13_200;
@@ -78,10 +79,24 @@ export function blockColumns(now: number): Column<BlockRow>[] {
   ];
 }
 
+// 标记跟着 ID，窄屏隐藏交易双方或仓单发行人时也能看到。
+function RecordLink({ record }: { record: TxRow | AssetRow }) {
+  return (
+    <span className="inline-flex flex-wrap items-center gap-x-2 gap-y-1 whitespace-nowrap max-sm:flex-col max-sm:items-start">
+      {"txid" in record ? (
+        <HashText value={record.txid} href={to.tx(record.txid)} copy={false} />
+      ) : (
+        <HashText value={record.id} href={to.asset(record.id)} copy={false} />
+      )}
+      <SimulationBadge record={record} />
+    </span>
+  );
+}
+
 export function txColumns(now: number, opts: { self?: string } = {}): Column<TxRow>[] {
   const { common, list: m } = currentMessages();
   return [
-    { key: "id", header: m.tx, cell: (t) => <HashText value={t.txid} href={to.tx(t.txid)} copy={false} /> },
+    { key: "id", header: m.tx, cell: (t) => <RecordLink record={t} /> },
     { key: "type", header: m.type, cell: (t) => <TxTypeTag type={t.type} /> },
     {
       key: "parties",
@@ -145,7 +160,7 @@ export function txColumns(now: number, opts: { self?: string } = {}): Column<TxR
 export function assetColumns(now: number): Column<AssetRow>[] {
   const { common, list: m } = currentMessages();
   return [
-    { key: "id", header: m.asset, cell: (a) => <HashText value={a.id} href={to.asset(a.id)} copy={false} /> },
+    { key: "id", header: m.asset, cell: (a) => <RecordLink record={a} /> },
     { key: "tier", header: m.tier, cell: (a) => <TierBadge tier={a.tier} /> },
     {
       key: "days",
