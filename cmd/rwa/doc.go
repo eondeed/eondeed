@@ -6,8 +6,10 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"path/filepath"
 
 	"eondeed/internal/codec"
+	"eondeed/internal/filelock"
 	"eondeed/internal/material"
 	"eondeed/internal/rpc"
 	"eondeed/internal/types"
@@ -198,13 +200,12 @@ func (a *app) docGrant(args []string) error {
 	pkgPath := fs.String("package", "", "加密资料包")
 	as := fs.String("as", "", "已获授权的账户名")
 	to := fs.String("to", "", "要授权的账户名或地址")
-	outPath := fs.String("out", "", "写到另一个文件，默认更新原文件")
+	outPath := fs.String("out", "", "写到另一个新文件（不覆盖已有的文件），默认更新原文件")
 	_ = fs.Parse(args)
 	if *pkgPath == "" || *as == "" || *to == "" {
 		return errors.New("--package、--as 和 --to 必填")
 	}
-	pkg, err := material.LoadPackage(*pkgPath)
-	if err != nil {
+	if _, err := material.LoadPackage(*pkgPath); err != nil {
 		return err
 	}
 	ks, err := a.keystore()
@@ -214,9 +215,6 @@ func (a *app) docGrant(args []string) error {
 	toAddr, err := ks.Resolve(*to)
 	if err != nil {
 		return err
-	}
-	if pkg.IsRecipient(toAddr) {
-		return errors.New("这个账户已在授权名单里")
 	}
 	// 对方的公钥从节点取，地址核对无误后才使用。
 	keys, err := a.fetchKeys(toAddr)
@@ -231,14 +229,43 @@ func (a *app) docGrant(args []string) error {
 	if err != nil {
 		return err
 	}
+	path, inPlace := *outPath, false
+	if path == "" || sameFile(path, *pkgPath) {
+		path, inPlace = *pkgPath, true
+	}
+
+	// 就地更新是“读出来、加一个人、写回去”。两个钱包进程同时给同一个资料包授权时，
+	// 后写的会把先写的那一个人抹掉。所以这三步在锁里做，而且在锁里重新读一遍：
+	// 上面取公钥、解锁账户花的时间里，文件可能已经被别的进程改过。
+	if inPlace {
+		unlock, err := filelock.Lock(filepath.Join(filepath.Dir(path), ".rwa.lock"), lockWait, func() {
+			fmt.Fprintln(os.Stderr, "另一个钱包进程正在改这个目录里的资料包，等它结束……")
+		})
+		if err != nil {
+			if errors.Is(err, filelock.ErrTimeout) {
+				return fmt.Errorf("等了 %s，另一个钱包进程仍在改 %s 里的资料包。资料包没有改动，稍后再试", lockWait, filepath.Dir(path))
+			}
+			return err
+		}
+		defer unlock()
+	}
+	pkg, err := material.LoadPackage(*pkgPath)
+	if err != nil {
+		return err
+	}
+	if pkg.IsRecipient(toAddr) {
+		return errors.New("这个账户已在授权名单里")
+	}
 	if err := pkg.Grant(acc.Address, acc.KEM(), recipient); err != nil {
 		return err
 	}
-	path := *outPath
-	if path == "" {
-		path = *pkgPath
+	if inPlace {
+		err = pkg.Save(path)
+	} else if err = pkg.SaveNew(path); errors.Is(err, os.ErrExist) {
+		// 写到另一个文件时从不覆盖：那里可能是另一张仓单的资料包，盖掉就找不回来了。
+		return fmt.Errorf("%s 已存在，没有覆盖它。请换一个文件名；要更新原来的资料包，不加 --out", path)
 	}
-	if err := pkg.Save(path); err != nil {
+	if err != nil {
 		return err
 	}
 	if a.jsonOut {
@@ -248,4 +275,14 @@ func (a *app) docGrant(args []string) error {
 	fmt.Printf("资料包      %s（现有 %d 个授权账户）\n", path, len(pkg.Recipients))
 	fmt.Println("授权无法撤回：对方解密之后就持有了资料。")
 	return nil
+}
+
+// sameFile 报告两个路径是不是同一个文件。
+func sameFile(a, b string) bool {
+	ia, err := os.Stat(a)
+	if err != nil {
+		return false
+	}
+	ib, err := os.Stat(b)
+	return err == nil && os.SameFile(ia, ib)
 }

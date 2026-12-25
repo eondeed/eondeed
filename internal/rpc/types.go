@@ -169,9 +169,11 @@ type SigVerify struct {
 
 // ChainParams 是 chain_params 的结果。
 type ChainParams struct {
-	ChainID    string            `json:"chain_id"`
-	Params     types.Params      `json:"params"`
-	Validators []types.Validator `json:"validators"`
+	ChainID string `json:"chain_id"`
+	// GenesisHash 和链 ID 一起才确定一条链：两条链可以取同一个链 ID。
+	GenesisHash codec.Hash        `json:"genesis_hash"`
+	Params      types.Params      `json:"params"`
+	Validators  []types.Validator `json:"validators"`
 }
 
 // AddressParam 是只带一个地址的参数。

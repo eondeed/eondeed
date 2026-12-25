@@ -12,6 +12,7 @@ require (
 	github.com/libp2p/go-libp2p-pubsub v0.20.0
 	github.com/multiformats/go-multiaddr v0.16.1
 	golang.org/x/crypto v0.62.0
+	golang.org/x/sys v0.51.0
 	golang.org/x/term v0.49.0
 )
 
@@ -113,7 +114,6 @@ require (
 	golang.org/x/mod v0.43.0 // indirect
 	golang.org/x/net v0.65.0 // indirect
 	golang.org/x/sync v0.25.0 // indirect
-	golang.org/x/sys v0.51.0 // indirect
 	golang.org/x/telemetry v0.0.0-20261116191925-e77a43154acb // indirect
 	golang.org/x/text v0.45.0 // indirect
 	golang.org/x/time v0.16.0 // indirect

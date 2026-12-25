@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -15,6 +16,7 @@ import (
 	"golang.org/x/term"
 
 	"eondeed/internal/codec"
+	"eondeed/internal/filelock"
 	"eondeed/internal/rpc"
 	"eondeed/internal/state"
 	"eondeed/internal/types"
@@ -26,6 +28,12 @@ type app struct {
 	home    string
 	rpcURL  string
 	jsonOut bool
+	// stdout 是 JSON 输出的去处，为空时是标准输出。测试里几个命令同时执行时各用各的。
+	stdout io.Writer
+	// chain 是已经向 chainURL 这个节点问到的链身份和链参数，见 chainIdentity。
+	chain       *chainIdentity
+	chainParams *rpc.ChainParams
+	chainURL    string
 }
 
 func main() {
@@ -171,8 +179,12 @@ func (a *app) printJSON(v any) error {
 	if err != nil {
 		return err
 	}
-	fmt.Println(string(data))
-	return nil
+	w := a.stdout
+	if w == nil {
+		w = os.Stdout
+	}
+	_, err = fmt.Fprintln(w, string(data))
+	return err
 }
 
 // readPassword 从环境变量或终端取口令。confirm 为 true 时要求输入两次。
@@ -284,26 +296,63 @@ func (a *app) keys(args []string) error {
 	}
 }
 
+// chainIdentity 确定一条链：链 ID 加创世哈希。只看链 ID 不够，两条链可以取同一个。
+type chainIdentity struct {
+	chainID string
+	genesis codec.Hash
+}
+
+// chainIdentity 向节点问它在哪条链上，连同链参数一起返回。两者都是创世时定下的，
+// 一个节点不会变，所以同一个节点只问一次。
+func (a *app) chainIdentity() (*chainIdentity, *rpc.ChainParams, error) {
+	if a.chain != nil && a.chainURL == a.rpcURL {
+		return a.chain, a.chainParams, nil
+	}
+	c := a.client()
+	var params rpc.ChainParams
+	if err := c.Call(rpc.MethodParams, nil, &params); err != nil {
+		return nil, nil, err
+	}
+	id := &chainIdentity{chainID: params.ChainID, genesis: params.GenesisHash}
+	if id.genesis.IsZero() {
+		// 旧版节点的 chain_params 不带创世哈希，从 status 里取。
+		var st rpc.Status
+		if err := c.Call(rpc.MethodStatus, nil, &st); err != nil {
+			return nil, nil, err
+		}
+		if st.ChainID != params.ChainID {
+			return nil, nil, fmt.Errorf("节点先后报告了两个链 ID：%s 和 %s", params.ChainID, st.ChainID)
+		}
+		id.genesis = st.GenesisHash
+	}
+	if id.genesis.IsZero() {
+		return nil, nil, errors.New("节点没有报告创世哈希，无法确认它在哪条链上")
+	}
+	a.chain, a.chainParams, a.chainURL = id, &params, a.rpcURL
+	return id, &params, nil
+}
+
 // txContext 是构造交易前从节点取的信息。
 type txContext struct {
 	chainID string
+	genesis codec.Hash
 	params  types.Params
 	fees    wallet.FeeInputs
 	account rpc.Account
 }
 
 func (a *app) txContext(addr types.Address, tip uint64) (*txContext, error) {
-	c := a.client()
-	var params rpc.ChainParams
-	if err := c.Call(rpc.MethodParams, nil, &params); err != nil {
+	chain, params, err := a.chainIdentity()
+	if err != nil {
 		return nil, err
 	}
 	var acc rpc.Account
-	if err := c.Call(rpc.MethodAccount, rpc.AddressParam{Address: addr}, &acc); err != nil {
+	if err := a.client().Call(rpc.MethodAccount, rpc.AddressParam{Address: addr}, &acc); err != nil {
 		return nil, err
 	}
 	return &txContext{
-		chainID: params.ChainID,
+		chainID: chain.chainID,
+		genesis: chain.genesis,
 		params:  params.Params,
 		fees:    wallet.FeeInputs{BaseFee: params.Params.BaseFee, RegisterFee: params.Params.RegisterFee, Tip: tip},
 		account: acc,
@@ -338,57 +387,166 @@ const probeTries = 3
 // probeGap 是两次查询的间隔。测试里会调小。
 var probeGap = 500 * time.Millisecond
 
-// submit 提交一笔新交易并按需等待确认。extra 在交易被节点接受之后才显示。
-// intent 标识用户的这个请求，见 outbox.go。
-func (a *app) submit(tx *types.Tx, intent string, wait bool, extra ...field) error {
-	// 先存下来再发：答复丢了的话，这是之后查询和重发的依据。
-	if _, err := a.savePending(tx, intent, extra); err != nil {
-		return fmt.Errorf("提交之前没能把交易存进钱包目录: %w", err)
+// 同一个账户的交易命令互相等待的期限。持有锁的进程最多做一次提交（请求超时
+// 15 秒）和随后的几次查询。测试里会调小。
+var lockWait = 60 * time.Second
+
+// waitTimeout 是 --wait 等待交易确认的期限。测试里会调小。
+var waitTimeout = 60 * time.Second
+
+// lockAccount 取得一个账户在这个钱包目录里的提交锁，见 transact。
+func (a *app) lockAccount(addr types.Address) (unlock func(), err error) {
+	path := filepath.Join(a.outboxDir(), addr.String()+".lock")
+	unlock, err = filelock.Lock(path, lockWait, func() {
+		fmt.Fprintln(os.Stderr, "另一个钱包进程正在用这个账户提交交易，等它结束……")
+	})
+	if errors.Is(err, filelock.ErrTimeout) {
+		return nil, fmt.Errorf("等了 %s，另一个钱包进程仍在用账户 %s 提交交易。本次没有发出交易，稍后再试", lockWait, addr.Short())
 	}
-	return a.send(tx, wait, extra, false)
+	return unlock, err
 }
 
-// send 把交易发给节点。交易这时已经在 outbox 里，节点明确答复之后才从那里删掉。
-// resend 表示这笔交易以前发出过、结果未知，现在是原样重发。
-func (a *app) send(tx *types.Tx, wait bool, extra []field, resend bool) error {
+// draft 是一笔签好了、还没有发出的交易。
+type draft struct {
+	tx *types.Tx
+	// extra 在交易被节点接受之后一并显示。
+	extra []field
+	// discard 在这笔交易确定没有进过任何节点时调用：没有发出，或者第一次提交就被
+	// 明确拒绝。它清掉为这笔交易准备的文件。可以为空。
+	discard func()
+}
+
+func (d *draft) drop() {
+	if d.discard != nil {
+		d.discard()
+	}
+}
+
+// transact 完成一个交易命令：先处理这个账户结果未知的交易，再造一笔新的发出去。
+// intent 标识用户的这个请求，见 outbox.go。build 用刚取到的链上信息造出交易并
+// 签名，可能被调用不止一次。
+//
+// 几个钱包进程可能同时用同一个账户（两个终端、脚本里并行的命令）。它们靠这个
+// 账户的提交锁互相排斥，规则是两条：
+//
+//   - 一笔交易从存进 outbox 到节点答复、记录相应更新，全程在锁里。别的进程
+//     因此不会把一笔正在提交的交易当成“结果未知”去重发，也不会在它被拒绝、
+//     清理的同时把它发到别的节点。
+//   - 取链上信息和签名不在锁里（它们可能很慢，不该让别的命令等）。所以存之前
+//     在锁里再看一遍 outbox：从上一次检查到现在，这个账户多出了别的交易，
+//     就放弃手里这一笔，从头再来。多出来的如果是同一个请求，接着处理它，
+//     不另发新的。
+//
+// 锁在等待确认（--wait）之前放开。
+func (a *app) transact(sender types.Address, intent string, wait, forceNew bool, tip uint64, build func(*txContext) (*draft, error)) error {
+	const tries = 3
+	for i := 1; ; i++ {
+		seen, done, err := a.resumePending(sender, intent, wait, forceNew)
+		if done {
+			return err
+		}
+		ctx, err := a.txContext(sender, tip)
+		if err != nil {
+			return err
+		}
+		d, err := build(ctx)
+		if err != nil {
+			return err
+		}
+		unlock, err := a.lockAccount(sender)
+		if err != nil {
+			d.drop()
+			return err
+		}
+		now, err := a.pendingOf(sender)
+		if err != nil {
+			unlock()
+			d.drop()
+			return err
+		}
+		raced := false
+		for _, p := range now {
+			raced = raced || !seen[p.name()]
+		}
+		if raced {
+			unlock()
+			d.drop()
+			if i == tries {
+				return errors.New("这个账户同时有别的钱包进程在提交交易，试了几次都没有排上。本次没有发出交易，稍后再试")
+			}
+			continue
+		}
+		// 先存下来再发：答复丢了的话，这是之后查询和重发的依据。
+		rec, err := a.savePending(d.tx, intent, ctx.genesis, d.extra)
+		if err != nil {
+			unlock()
+			d.drop()
+			return fmt.Errorf("提交之前没能把交易存进钱包目录: %w", err)
+		}
+		info, err := a.send(rec, d.tx, false)
+		if isRejected(err) {
+			d.drop()
+		}
+		unlock()
+		if err != nil {
+			return err
+		}
+		return a.finish(rec, d.tx, wait, info)
+	}
+}
+
+// send 把 outbox 里的一笔交易发给节点，并按节点的答复更新它的记录 rec。调用者持有
+// 这个账户的提交锁。resend 表示这笔交易以前发出过、结果未知，现在是原样重发。
+//
+// 节点收下了就返回它的状态。记录这时还在，由 finish 在结果明确之后删。
+func (a *app) send(rec *pendingTx, tx *types.Tx, resend bool) (*rpc.Tx, error) {
 	id := tx.ID()
 	var res rpc.SubmitResult
-	var info *rpc.Tx
 	err := a.client().Call(rpc.MethodSubmit, rpc.SubmitParam{Tx: tx.Raw()}, &res)
 	switch {
 	case err == nil:
+		if res.Status != rpc.TxConfirmed {
+			return &rpc.Tx{TxID: id, Status: rpc.TxPending}, nil
+		}
+		// 节点说这笔交易早已确认。查一下在哪个高度；查不到也照实报告已确认。
+		if info, found, _ := a.lookupTx(id); found && info.Status == rpc.TxConfirmed {
+			return info, nil
+		}
+		return &rpc.Tx{TxID: id, Status: rpc.TxConfirmed}, nil
 	case isRejected(err) && resend:
 		// 上一次它可能已经进了别的节点的交易池。这个节点现在不收（池满、限流、
 		// 余额不够），不说明它在别处也没了，所以记录留着。
-		return fmt.Errorf("节点没有接受重发的交易: %w\n"+
+		return nil, fmt.Errorf("节点没有接受重发的交易: %w\n"+
 			"交易 ID   %s\n"+
 			"这笔交易仍留在钱包里。它上一次发出后可能已经到了别的节点，在它的序号被别的交易用掉之前仍有可能生效。\n"+
 			"稍后重新执行同样的命令会再试一次；确实要放弃它另发一笔，加 --new。", err, id)
 	case isRejected(err):
-		// 第一次提交就被拒绝：这笔交易没有进过任何节点的交易池。
-		a.dropPending(id)
-		return fmt.Errorf("节点拒绝了交易: %w", err)
-	default:
-		// 没有得到答复：节点可能已经收到，也可能没有。问一下。
-		found := false
-		for i := 0; i < probeTries && !found; i++ {
-			if i > 0 {
-				time.Sleep(probeGap)
-			}
-			info, found, _ = a.lookupTx(id)
-		}
-		if !found {
-			return &unknownResult{id, err}
-		}
-		fmt.Fprintln(os.Stderr, "提交时没有收到节点的答复，查询后确认节点已经收到这笔交易。")
+		// 第一次提交就被拒绝：这笔交易没有进过任何节点的交易池。从存下它到现在
+		// 锁一直在自己手里，别的进程也没有机会把它发到别处。
+		a.dropPending(rec)
+		return nil, fmt.Errorf("节点拒绝了交易: %w", err)
 	}
-	a.dropPending(id)
-	return a.report(tx, wait, extra, info)
+	// 没有得到答复：节点可能已经收到，也可能没有。问一下。
+	for i := 0; i < probeTries; i++ {
+		if i > 0 {
+			time.Sleep(probeGap)
+		}
+		if info, found, _ := a.lookupTx(id); found {
+			fmt.Fprintln(os.Stderr, "提交时没有收到节点的答复，查询后确认节点已经收到这笔交易。")
+			return info, nil
+		}
+	}
+	return nil, &unknownResult{id, err}
 }
 
-// report 显示一笔已被节点接受的交易，并按需等待确认。info 是已经查到的状态，可以为空。
-func (a *app) report(tx *types.Tx, wait bool, extra []field, info *rpc.Tx) error {
-	id := tx.ID()
+// finish 显示一笔节点已经收下的交易，要求等待时等到它确认。rec 是它在 outbox 里的
+// 记录，info 是已经知道的状态。
+//
+// outbox 里的记录在结果明确之后才删。不等待的，节点收下就算明确。要等待的，
+// 等到确认才算：中途出错（连接断了、超时）时记录留着，交易 ID 写在错误里，
+// 重新执行同样的命令会接着查这一笔，不会另发一笔。
+func (a *app) finish(rec *pendingTx, tx *types.Tx, wait bool, info *rpc.Tx) error {
+	id, extra := tx.ID(), rec.fields()
 	out := map[string]any{
 		"txid":     id,
 		"type":     tx.Body.Type.String(),
@@ -396,6 +554,10 @@ func (a *app) report(tx *types.Tx, wait bool, extra []field, info *rpc.Tx) error
 		"fee":      tx.Body.Fee,
 		"sig_algs": algNames(tx),
 		"status":   rpc.TxPending,
+	}
+	confirmed := info != nil && info.Status == rpc.TxConfirmed
+	if !wait || confirmed {
+		a.dropPending(rec)
 	}
 	for _, f := range extra {
 		out[f.key] = f.value
@@ -410,28 +572,54 @@ func (a *app) report(tx *types.Tx, wait bool, extra []field, info *rpc.Tx) error
 		fmt.Printf("长度      %d 字节\n", tx.Size())
 		fmt.Printf("手续费    %d（%s）\n", tx.Body.Fee, types.FormatAmount(tx.Body.Fee))
 	}
-	confirmed := info != nil && info.Status == rpc.TxConfirmed
+	var waitErr error
 	if wait && !confirmed {
-		got, err := a.waitConfirmed(id, 60*time.Second)
-		if err != nil {
-			return &submitted{err}
+		got, err := a.waitConfirmed(id, waitTimeout)
+		var dead *deadTx
+		switch {
+		case err == nil:
+			a.dropPending(rec)
+			info, confirmed = got, true
+		case errors.As(err, &dead):
+			// 它的序号已经被别的交易用掉，不会再生效，不必再记着。
+			a.dropPending(rec)
+			waitErr = fmt.Errorf("%w\n交易 ID   %s", err, id)
+		default:
+			waitErr = fmt.Errorf("节点已经收下这笔交易，但没能等到它确认: %w\n"+
+				"交易 ID   %s\n"+
+				"它仍记在钱包里。用 rwa tx %s 查询；重新执行同样的命令会接着查这一笔，不会另发一笔。", err, id, id)
 		}
-		info, confirmed = got, true
 	}
-	if confirmed {
-		out["status"] = info.Status
-		out["height"] = info.Height
+	switch {
+	case confirmed && info.Height > 0:
+		out["status"], out["height"] = rpc.TxConfirmed, info.Height
 		if !a.jsonOut {
 			fmt.Printf("状态      已确认，高度 %d\n", info.Height)
 		}
-	} else if !a.jsonOut {
+	case confirmed:
+		out["status"] = rpc.TxConfirmed
+		if !a.jsonOut {
+			fmt.Println("状态      已确认")
+		}
+	case !a.jsonOut:
 		fmt.Println("状态      已进入交易池")
 	}
+	// 等待出了错也照样给出回执：交易已经被节点收下，脚本需要它的 ID。
 	if a.jsonOut {
-		return a.printJSON(out)
+		if err := a.printJSON(out); err != nil {
+			return err
+		}
+	}
+	if waitErr != nil {
+		return &submitted{waitErr}
 	}
 	return nil
 }
+
+// deadTx 表示节点明确答复这笔交易没有上链、以后也不会上链。
+type deadTx struct{ reason string }
+
+func (d *deadTx) Error() string { return "交易没有上链，也不会再上链：" + d.reason }
 
 func algNames(tx *types.Tx) []string {
 	var out []string
@@ -462,7 +650,7 @@ func (a *app) waitConfirmed(id codec.Hash, timeout time.Duration) (*rpc.Tx, erro
 			if d := rpcErr.Data; d != nil && d.Dropped != "" {
 				switch {
 				case d.Final:
-					return nil, fmt.Errorf("交易没有上链，也不会再上链：%s", d.Dropped)
+					return nil, &deadTx{d.Dropped}
 				case d.Kind == rpc.DroppedFailed:
 					return nil, fmt.Errorf("节点试执行这笔交易没有通过，把它移出了交易池：%s\n"+
 						"别的节点上可能还留着它：在它的序号被别的交易用掉之前，不能排除它以后上链。"+
@@ -492,22 +680,16 @@ func (a *app) register(args []string) error {
 	if err != nil {
 		return err
 	}
-	intent := intentOf("register")
-	if done, err := a.resumePending(acc.Address, intent, *wait, *fresh); done {
-		return err
-	}
-	ctx, err := a.txContext(acc.Address, *tip)
-	if err != nil {
-		return err
-	}
-	if ctx.account.Registered {
-		return errors.New("该账户已登记")
-	}
-	tx, err := acc.Register(ctx.chainID, ctx.account.PendingNonce, ctx.fees)
-	if err != nil {
-		return err
-	}
-	return a.submit(tx, intent, *wait)
+	return a.transact(acc.Address, intentOf("register"), *wait, *fresh, *tip, func(ctx *txContext) (*draft, error) {
+		if ctx.account.Registered {
+			return nil, errors.New("该账户已登记")
+		}
+		tx, err := acc.Register(ctx.chainID, ctx.account.PendingNonce, ctx.fees)
+		if err != nil {
+			return nil, err
+		}
+		return &draft{tx: tx}, nil
+	})
 }
 
 const newFlagUsage = "不管上一次结果未知的同一请求，另发一笔新交易"
@@ -540,19 +722,13 @@ func (a *app) pay(args []string) error {
 	if err != nil {
 		return err
 	}
-	intent := intentOf("pay", toAddr, amount)
-	if done, err := a.resumePending(acc.Address, intent, *wait, *fresh); done {
-		return err
-	}
-	ctx, err := a.txContext(acc.Address, *tip)
-	if err != nil {
-		return err
-	}
-	tx, err := acc.Pay(ctx.chainID, ctx.account.PendingNonce, toAddr, amount, ctx.fees)
-	if err != nil {
-		return err
-	}
-	return a.submit(tx, intent, *wait)
+	return a.transact(acc.Address, intentOf("pay", toAddr, amount), *wait, *fresh, *tip, func(ctx *txContext) (*draft, error) {
+		tx, err := acc.Pay(ctx.chainID, ctx.account.PendingNonce, toAddr, amount, ctx.fees)
+		if err != nil {
+			return nil, err
+		}
+		return &draft{tx: tx}, nil
+	})
 }
 
 func (a *app) status() error {
@@ -687,7 +863,7 @@ func (a *app) tx(args []string) error {
 	var info rpc.Tx
 	if err := a.client().Call(rpc.MethodTx, rpc.TxParam{TxID: id}, &info); err != nil {
 		if isNotFound(err) {
-			if _, perr := a.loadPending(id); perr == nil {
+			if recs, _ := a.pendingByID(id); len(recs) > 0 {
 				return fmt.Errorf("节点没有这笔交易。它提交后结果未知，还保存在钱包里，可以用 rwa tx resend %s 原样重发", id)
 			}
 		}

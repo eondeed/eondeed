@@ -145,7 +145,7 @@ func (s *Server) dispatch(method string, params json.RawMessage) (any, *Error) {
 		return s.status(), nil
 	case MethodParams:
 		g := s.c.Genesis()
-		return ChainParams{ChainID: g.ChainID, Params: g.Params, Validators: g.Validators}, nil
+		return ChainParams{ChainID: g.ChainID, GenesisHash: s.c.GenesisHash(), Params: g.Params, Validators: g.Validators}, nil
 	case MethodAccount:
 		var p AddressParam
 		if e := decodeParams(params, &p); e != nil {

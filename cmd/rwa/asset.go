@@ -175,82 +175,79 @@ func (a *app) assetIssue(args []string) error {
 	// 同一份资料、同一个持有人、同样的天数算同一个请求。上一次发出后结果未知时，
 	// 接着处理那一笔（连同它的资料包），不另造一张仓单。
 	intent := intentOf("issue", holderAddr, *days, codec.Sum("rwa/wallet/intent", doc))
-	if done, err := a.resumePending(acc.Address, intent, *wait, *fresh); done {
-		return err
-	}
-	ctx, err := a.txContext(acc.Address, *tip)
-	if err != nil {
-		return err
-	}
-	if !ctx.account.Registered {
-		return errors.New("发行人尚未登记公钥，请先执行 rwa register")
-	}
-
-	// 资料包授权给发行人和持有人。持有人的公钥从节点取，地址核对无误后才使用。
-	self, err := material.RecipientOf(&acc.Keys)
-	if err != nil {
-		return err
-	}
-	recipients := []material.RecipientKey{self}
-	if holderAddr != acc.Address {
-		keys, err := a.fetchKeys(holderAddr)
-		if err != nil {
-			return fmt.Errorf("持有人：%w", err)
+	// kept 是这一次新建、已经随交易发出去的资料包。
+	kept := ""
+	err = a.transact(acc.Address, intent, *wait, *fresh, *tip, func(ctx *txContext) (*draft, error) {
+		if !ctx.account.Registered {
+			return nil, errors.New("发行人尚未登记公钥，请先执行 rwa register")
 		}
-		r, err := material.RecipientOf(keys)
+		// 资料包授权给发行人和持有人。持有人的公钥从节点取，地址核对无误后才使用。
+		self, err := material.RecipientOf(&acc.Keys)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		recipients = append(recipients, r)
-	}
+		recipients := []material.RecipientKey{self}
+		if holderAddr != acc.Address {
+			keys, err := a.fetchKeys(holderAddr)
+			if err != nil {
+				return nil, fmt.Errorf("持有人：%w", err)
+			}
+			r, err := material.RecipientOf(keys)
+			if err != nil {
+				return nil, err
+			}
+			recipients = append(recipients, r)
+		}
 
-	// 资产 ID 由发行人和 Nonce 决定，签名前就能算出，承诺里要用到它。
-	nonce := ctx.account.PendingNonce
-	id := types.NewAssetID(ctx.chainID, acc.Address, nonce)
-	salt, err := material.NewSalt()
-	if err != nil {
-		return err
-	}
-	content := &material.Content{Salt: salt, Doc: doc}
-	pkg, err := material.Seal(ctx.chainID, id, content, recipients...)
-	if err != nil {
-		return err
-	}
-	tier := types.TierFor(uint32(*days), ctx.params.DualSigMinDays)
-	tx, err := acc.Issue(ctx.chainID, nonce, types.IssuePayload{
-		Holder: holderAddr, Commitment: pkg.Commitment, RetentionDays: uint32(*days),
-	}, tier.Algs(), ctx.fees)
-	if err != nil {
-		return err
-	}
+		// 资产 ID 由发行人和 Nonce 决定，签名前就能算出，承诺里要用到它。
+		nonce := ctx.account.PendingNonce
+		id := types.NewAssetID(ctx.chainID, acc.Address, nonce)
+		salt, err := material.NewSalt()
+		if err != nil {
+			return nil, err
+		}
+		content := &material.Content{Salt: salt, Doc: doc}
+		pkg, err := material.Seal(ctx.chainID, id, content, recipients...)
+		if err != nil {
+			return nil, err
+		}
+		tier := types.TierFor(uint32(*days), ctx.params.DualSigMinDays)
+		tx, err := acc.Issue(ctx.chainID, nonce, types.IssuePayload{
+			Holder: holderAddr, Commitment: pkg.Commitment, RetentionDays: uint32(*days),
+		}, tier.Algs(), ctx.fees)
+		if err != nil {
+			return nil, err
+		}
 
-	// 先把资料包落盘再提交交易：盐只存在于资料包里，交易上链之后它才丢失就
-	// 再也无法证明资料与承诺相符。保存从不覆盖已有的文件。
-	path := *outPath
-	if path == "" {
-		path, err = a.savePackage(pkg, id)
-	} else if err = pkg.SaveNew(path); errors.Is(err, os.ErrExist) {
-		return fmt.Errorf("%s 已存在，请换一个文件名", path)
-	}
-	if err != nil {
-		return fmt.Errorf("保存资料包失败: %w", err)
-	}
-	err = a.submit(tx, intent, *wait,
-		field{"asset_id", "资产 ID   ", id},
-		field{"retention_days", "存证天数  ", *days},
-		field{"tier", "签名等级  ", tier.String()},
-		field{"commitment", "资料承诺  ", pkg.Commitment},
-		field{"package", "资料包    ", path},
-	)
-	switch {
-	case err == nil, isSubmitted(err):
-		// 交易已被节点接受，资料包留着。
-	case isRejected(err):
-		// 节点明确拒绝，这笔交易不会上链。path 是这一次新建的文件，没有用处了。
-		_ = os.Remove(path)
-	default:
+		// 先把资料包落盘再提交交易：盐只存在于资料包里，交易上链之后它才丢失就
+		// 再也无法证明资料与承诺相符。保存从不覆盖已有的文件。
+		path := *outPath
+		if path == "" {
+			path, err = a.savePackage(pkg, id)
+		} else if err = pkg.SaveNew(path); errors.Is(err, os.ErrExist) {
+			return nil, fmt.Errorf("%s 已存在，请换一个文件名", path)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("保存资料包失败: %w", err)
+		}
+		kept = path
+		return &draft{
+			tx: tx,
+			extra: []field{
+				{"asset_id", "资产 ID   ", id},
+				{"retention_days", "存证天数  ", *days},
+				{"tier", "签名等级  ", tier.String()},
+				{"commitment", "资料承诺  ", pkg.Commitment},
+				{"package", "资料包    ", path},
+			},
+			// 这笔交易没有进过任何节点。path 是这一次新建的文件，没有用处了。
+			discard: func() { _ = os.Remove(path); kept = "" },
+		}, nil
+	})
+	var unknown *unknownResult
+	if errors.As(err, &unknown) && kept != "" {
 		// 连接中断之类：交易可能已经到了节点。宁可多留一个文件。
-		err = fmt.Errorf("%w\n资料包保留在 %s。如果这笔交易其实已被节点收到，核对资料时还需要它", err, path)
+		err = fmt.Errorf("%w\n资料包保留在 %s。如果这笔交易其实已被节点收到，核对资料时还需要它", err, kept)
 	}
 	return err
 }
@@ -314,59 +311,54 @@ func (a *app) assetMove(args []string, transfer bool) error {
 	if transfer {
 		intent = intentOf("transfer", id, toAddr)
 	}
-	// 放在下面的检查之前：上一次的转移其实已经生效时，应当报告那一笔，
-	// 而不是说“这个账户不是当前持有人”。
-	if done, err := a.resumePending(acc.Address, intent, *wait, *fresh); done {
-		return err
-	}
-	asset, err := a.fetchAsset(id, nil)
-	if err != nil {
-		return err
-	}
-	// 这些条件节点都会再查一遍。在本地先查，是为了给出明确的原因，
-	// 而不是让交易进了交易池再悄悄被丢弃。
-	if asset.Status != types.AssetActive.String() {
-		return errors.New("仓单已核销，不能再转移或核销")
-	}
-	if asset.Holder != acc.Address {
-		return errors.New("这个账户不是仓单的当前持有人")
-	}
-	if transfer {
-		if toAddr == acc.Address {
-			return errors.New("不能把仓单转给自己")
+	// 下面的检查放在处理结果未知的交易之后（transact 先做那一步）：上一次的转移
+	// 其实已经生效时，应当报告那一笔，而不是说“这个账户不是当前持有人”。
+	return a.transact(acc.Address, intent, *wait, *fresh, *tip, func(ctx *txContext) (*draft, error) {
+		asset, err := a.fetchAsset(id, nil)
+		if err != nil {
+			return nil, err
 		}
-		var recv rpc.Account
-		if err := a.client().Call(rpc.MethodAccount, rpc.AddressParam{Address: toAddr}, &recv); err != nil {
-			return err
+		// 这些条件节点都会再查一遍。在本地先查，是为了给出明确的原因，
+		// 而不是让交易进了交易池再悄悄被丢弃。
+		if asset.Status != types.AssetActive.String() {
+			return nil, errors.New("仓单已核销，不能再转移或核销")
 		}
-		if !recv.Registered {
-			return errors.New("接收方尚未登记公钥")
+		if asset.Holder != acc.Address {
+			return nil, errors.New("这个账户不是仓单的当前持有人")
 		}
-	}
-	ctx, err := a.txContext(acc.Address, *tip)
-	if err != nil {
-		return err
-	}
+		if transfer {
+			if toAddr == acc.Address {
+				return nil, errors.New("不能把仓单转给自己")
+			}
+			var recv rpc.Account
+			if err := a.client().Call(rpc.MethodAccount, rpc.AddressParam{Address: toAddr}, &recv); err != nil {
+				return nil, err
+			}
+			if !recv.Registered {
+				return nil, errors.New("接收方尚未登记公钥")
+			}
+		}
 
-	algs := types.TierSingle.Algs()
-	if asset.Tier == types.TierDual.String() && !*omit {
-		algs = types.TierDual.Algs()
-	}
-	nonce := ctx.account.PendingNonce
-	var tx *types.Tx
-	if transfer {
-		tx, err = acc.Transfer(ctx.chainID, nonce, types.TransferPayload{AssetID: id, To: toAddr, ExpectedVersion: asset.Version}, algs, ctx.fees)
-	} else {
-		tx, err = acc.Redeem(ctx.chainID, nonce, types.RedeemPayload{AssetID: id, ExpectedVersion: asset.Version}, algs, ctx.fees)
-	}
-	if err != nil {
-		return err
-	}
-	return a.submit(tx, intent, *wait,
-		field{"asset_id", "资产 ID   ", id},
-		field{"asset_version", "资产版本  ", fmt.Sprintf("%d → %d", asset.Version, asset.Version+1)},
-		field{"tier", "签名等级  ", asset.Tier},
-	)
+		algs := types.TierSingle.Algs()
+		if asset.Tier == types.TierDual.String() && !*omit {
+			algs = types.TierDual.Algs()
+		}
+		nonce := ctx.account.PendingNonce
+		var tx *types.Tx
+		if transfer {
+			tx, err = acc.Transfer(ctx.chainID, nonce, types.TransferPayload{AssetID: id, To: toAddr, ExpectedVersion: asset.Version}, algs, ctx.fees)
+		} else {
+			tx, err = acc.Redeem(ctx.chainID, nonce, types.RedeemPayload{AssetID: id, ExpectedVersion: asset.Version}, algs, ctx.fees)
+		}
+		if err != nil {
+			return nil, err
+		}
+		return &draft{tx: tx, extra: []field{
+			{"asset_id", "资产 ID   ", id},
+			{"asset_version", "资产版本  ", fmt.Sprintf("%d → %d", asset.Version, asset.Version+1)},
+			{"tier", "签名等级  ", asset.Tier},
+		}}, nil
+	})
 }
 
 func (a *app) printAsset(as *rpc.Asset) {
