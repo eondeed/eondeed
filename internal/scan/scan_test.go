@@ -386,6 +386,14 @@ func TestPaging(t *testing.T) {
 	if rows, _, total := x.Assets(AssetFilter{Status: StatusRedeemed, Tier: "single"}, Page{Before: -1}); total != 1 || rows[0].ID != s.short {
 		t.Errorf("按状态和等级筛选的结果不对")
 	}
+	// 游标为 0：没有比它更早的，三种列表都是空的一页，不能从头再来。
+	zero := Page{Before: 0, Limit: 1}
+	blocks, older := x.Blocks(zero)
+	txs, olderTx := x.Txs(TxFilter{}, zero)
+	assets, olderAsset, _ := x.Assets(AssetFilter{}, zero)
+	if len(blocks)+len(txs)+len(assets) != 0 || older != 0 || olderTx >= 0 || olderAsset >= 0 {
+		t.Errorf("游标为 0 时应当是空的一页: 区块 %d、交易 %d、仓单 %d", len(blocks), len(txs), len(assets))
+	}
 	if got := len(x.BlockTxs(3)); got != 2 {
 		t.Errorf("第 3 块有 %d 笔交易，应为 2", got)
 	}
@@ -515,24 +523,38 @@ func TestFollowsNodeWithoutGenesisInParams(t *testing.T) {
 	}
 }
 
-// 接口回答之前只补链头附近的几块，差得多时不等。
-func TestCatchUpOnlyNearHead(t *testing.T) {
-	n := newTestChain(t, "rwa-scan-catchup")
-	for range nearHead + 1 {
+// 接口回答之前只补一轮，一轮补不完时不等，而且要在回答里说明。
+func TestCatchUpOneBatch(t *testing.T) {
+	holder := account(t, "holder")
+	n := newTestChain(t, "rwa-scan-catchup", holder)
+	n.pay(holder, account(t, "alice").Address, 1)
+	for range stepBatch + 1 {
 		n.mine()
 	}
 	x := NewIndex()
 	f := &Follower{Src: n.client, Index: x}
-	if f.CatchUp(nearHead+1) || x.Height() != 0 {
-		t.Fatalf("差 %d 块时不应在回答前去追，索引却到了 %d", nearHead+1, x.Height())
+	web := httptest.NewServer((&API{Index: x, Follower: f, Src: n.client}).Handler())
+	defer web.Close()
+	path := "/accounts/" + holder.Address.String()
+	var acc AccountDetail
+	get(t, web.URL+"/api/v1", path, &acc)
+	if acc.Indexed || acc.Height != stepBatch+1 || x.Height() != 0 {
+		t.Fatalf("差 %d 块时不应在回答前去追，还要说明索引没有跟上: indexed=%t，索引到了 %d", stepBatch+1, acc.Indexed, x.Height())
 	}
-	syncAll(t, f)
-	n.mine()
-	if !f.CatchUp(nearHead+2) || x.Height() != nearHead+2 {
-		t.Errorf("只差一块时应当补上，索引高度 %d", x.Height())
+	if _, err := f.Step(); err != nil || x.Height() != stepBatch {
+		t.Fatalf("一轮应当补 %d 块，索引高度 %d，%v", stepBatch, x.Height(), err)
+	}
+	// 差得比“链头附近”多，但一轮补得上：要补上再回答。
+	for range nearHead {
+		n.mine()
+	}
+	const head = stepBatch + 1 + nearHead
+	get(t, web.URL+"/api/v1", path, &acc)
+	if !acc.Indexed || acc.TxCount != 1 || x.Height() != head {
+		t.Errorf("差 %d 块时应当补上: indexed=%t，交易 %d 笔，索引高度 %d", nearHead+1, acc.Indexed, acc.TxCount, x.Height())
 	}
 	// 节点还没有的高度补不上。
-	if f.CatchUp(nearHead + 3) {
+	if f.CatchUp(head + 1) {
 		t.Errorf("节点还没出的块不可能补上")
 	}
 }
@@ -580,8 +602,12 @@ func TestAccountAt(t *testing.T) {
 		{"bob，第 4 块", s.bob.Address, 4, 3, 1, 0},
 		{"bob，超过索引的高度", s.bob.Address, 99, 3, 1, 0},
 	} {
-		if txs, held, issued := x.AccountAt(c.addr, c.height); txs != c.txs || held != c.held || issued != c.issued {
+		txs, held, issued, block := x.AccountAt(c.addr, c.height)
+		if txs != c.txs || held != c.held || issued != c.issued {
 			t.Errorf("%s：交易 %d 笔、持有 %d 张、签发 %d 张，应为 %d、%d、%d", c.name, txs, held, issued, c.txs, c.held, c.issued)
+		}
+		if row, ok := x.Block(c.height); block != row.ID || block.IsZero() == ok {
+			t.Errorf("%s：区块 %s 不是第 %d 块", c.name, block.Short(), c.height)
 		}
 	}
 }
@@ -940,6 +966,67 @@ func TestAssetWhenNodeSwitchedChain(t *testing.T) {
 	}
 }
 
+// 同一份创世上的链被从头重放：创世、资产 ID、资料和版本都与旧链相同，经手的人和
+// 地址的往来却不同。索引还没换过去的时候，不能给新链的记录配上旧链的内容。
+func TestReplayedChainNotMixed(t *testing.T) {
+	issuer, bob, cara, dave := account(t, "issuer"), account(t, "bob"), account(t, "cara"), account(t, "dave")
+	a := newTestChain(t, "rwa-scan-replay-mix", issuer, bob, cara, dave)
+	b := a.replay()
+	id := a.issue(issuer, issuer.Address, 365)
+	a.mine()
+	a.transfer(issuer, id, bob.Address)
+	a.mine()
+	a.transfer(bob, id, dave.Address)
+	a.mine()
+	b.issue(issuer, issuer.Address, 365)
+	b.mine()
+	b.transfer(issuer, id, cara.Address)
+	b.mine()
+	b.transfer(cara, id, dave.Address) // 终点、版本和旧链一样，中间经手的人不同。
+	b.mine()
+
+	src := &switchSrc{cur: a.client}
+	f, base := serve(t, src)
+	src.set(b.client)
+	check := func(when string, indexed bool) {
+		t.Helper()
+		for _, c := range []struct {
+			query string
+			steps int
+			last  types.Address
+		}{{"", 3, dave.Address}, {"?height=2", 2, cara.Address}} {
+			var got AssetDetail
+			get(t, base, "/assets/"+id.String()+c.query, &got)
+			want := 0
+			if indexed {
+				want = c.steps
+			}
+			if got.Holder != c.last || got.Indexed != indexed || len(got.Steps) != want {
+				t.Errorf("%s，%s：indexed=%t，%d 步，应为 %t、%d 步", when, c.query, got.Indexed, len(got.Steps), indexed, want)
+			}
+			if indexed && len(got.Steps) > 1 && *got.Steps[1].To != cara.Address {
+				t.Errorf("%s，%s：第一次转让应当是给 cara 的", when, c.query)
+			}
+		}
+		// 第 1 块在两条链上是同一个区块，那时的样子不论索引换没换都是对的。
+		var first AssetDetail
+		get(t, base, "/assets/"+id.String()+"?height=1", &first)
+		if !first.Indexed || len(first.Steps) != 1 || first.Holder != issuer.Address {
+			t.Errorf("%s，第 1 块时：indexed=%t，%d 步，应为 true、1 步", when, first.Indexed, len(first.Steps))
+		}
+	}
+	check("索引还是旧链的", false)
+	var bobs AccountDetail
+	if get(t, base, "/accounts/"+bob.Address.String(), &bobs); bobs.Indexed {
+		t.Errorf("bob 在新链上没有往来，却配上了旧链的 %d 笔交易", bobs.TxCount)
+	}
+	syncAll(t, f)
+	check("索引换过去之后", true)
+	if get(t, base, "/accounts/"+bob.Address.String(), &bobs); !bobs.Indexed || bobs.TxCount != 0 {
+		t.Errorf("索引换过去之后: indexed=%t，%d 笔交易，应为 0 笔", bobs.Indexed, bobs.TxCount)
+	}
+}
+
 // 地址页上余额和序号来自节点，三个数来自索引，两部分必须是同一个高度上的。
 func TestAccountCountsAtNodeHeight(t *testing.T) {
 	issuer, holder := account(t, "issuer"), account(t, "holder")
@@ -960,7 +1047,7 @@ func TestAccountCountsAtNodeHeight(t *testing.T) {
 	n.mine()
 	var behind AccountDetail
 	get(t, base, path, &behind)
-	if behind.Height != 2 || behind.Held != 1 || behind.TxCount != 1 {
+	if !behind.Indexed || behind.Height != 2 || behind.Held != 1 || behind.TxCount != 1 {
 		t.Errorf("索引慢一块时: 高度 %d，持有 %d 张，交易 %d 笔，应为 2、1、1", behind.Height, behind.Held, behind.TxCount)
 	}
 
@@ -975,7 +1062,7 @@ func TestAccountCountsAtNodeHeight(t *testing.T) {
 	stale.Store(&at2)
 	var ahead AccountDetail
 	get(t, base, path, &ahead)
-	if ahead.Height != 2 || ahead.Held != 1 || ahead.TxCount != 1 {
+	if !ahead.Indexed || ahead.Height != 2 || ahead.Held != 1 || ahead.TxCount != 1 {
 		t.Errorf("索引快一块时: 高度 %d，持有 %d 张，交易 %d 笔，应为 2、1、1", ahead.Height, ahead.Held, ahead.TxCount)
 	}
 	stale.Store(nil)

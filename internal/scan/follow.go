@@ -125,8 +125,7 @@ func (f *Follower) Run(ctx context.Context) {
 // 这样 Run 能及时响应退出。
 const stepBatch = 256
 
-// nearHead 是离链头多近算“跟得上”：这么近的区块逐块通知前端，接口也愿意在回答前
-// 等索引把它们补上。
+// nearHead 是离链头多近算“跟得上”：这么近的区块逐块通知前端。
 const nearHead = 8
 
 // Step 做一轮同步：看一眼链头，把缺的区块补上。caughtUp 表示已追到链头。
@@ -136,17 +135,18 @@ func (f *Follower) Step() (caughtUp bool, err error) {
 	return f.step()
 }
 
-// CatchUp 在索引比 height 落后不多时马上补一轮，返回索引是否已经到了 height。
+// CatchUp 在索引比 height 落后、一轮就补得上时马上补一轮，返回索引是否已经到了 height。
 //
 // 接口把节点的回答和索引里的内容放在一起给出去，而索引每隔 Poll 才看一次链头，
 // 总比节点慢一点。节点说它在 height 上，接口就先让索引也到 height，两部分才对得上。
-// 差得多时（刚启动，或者在追一条很长的链）不在这里等。
+// 差得更多时（刚启动，或者在追一条很长的链）不在这里等。返回 false 时两部分对不上，
+// 接口要在回答里说明，不能当作索引已经到了那里。
 func (f *Follower) CatchUp(height uint64) bool {
 	have := f.Index.Height()
 	if have >= height {
 		return true
 	}
-	if height-have > nearHead {
+	if height-have > stepBatch {
 		return false
 	}
 	f.stepMu.Lock()

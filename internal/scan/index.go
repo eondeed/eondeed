@@ -434,7 +434,8 @@ func (x *Index) step(version uint64, tx *TxRow, to *types.Address) AssetStep {
 // ---------------------------------------------------------------------------
 // 查询。返回的都是副本，调用方可以随意使用。
 
-// Page 是翻页参数。Before 是上一页最后一项的游标，取比它更早的；为负表示从最新的开始。
+// Page 是翻页参数。Before 是上一页最后一项的游标，取比它更早的；为负表示从最新的开始，
+// 为 0 时没有比它更早的，是空的一页。
 type Page struct {
 	Before int64
 	Limit  int
@@ -458,8 +459,8 @@ func (x *Index) Blocks(p Page) (rows []BlockRow, next uint64) {
 	x.mu.RLock()
 	defer x.mu.RUnlock()
 	top := uint64(len(x.blocks))
-	if p.Before > 0 && uint64(p.Before)-1 < top {
-		top = uint64(p.Before) - 1
+	if p.Before >= 0 {
+		top = min(top, uint64(max(p.Before-1, 0)))
 	}
 	n := p.limit()
 	rows = make([]BlockRow, 0, n)
@@ -588,13 +589,16 @@ func (x *Index) Tx(id codec.Hash) (TxRow, bool) {
 
 // AccountAt 返回一个地址在高度 height 时的三个数：相关的交易笔数、名下有效的仓单数、
 // 签发过的仓单数。三个数取自同一时刻的索引；索引已经超过 height 时只算到 height
-// 为止，还没到 height 时有多少算多少。
+// 为止，还没到 height 时有多少算多少。block 是同一时刻索引里 height 那个区块的 ID，
+// 索引还没到 height 时为零。
 //
 // 地址页上的余额和序号来自节点，这三个数来自索引。节点说明了它读的是哪个高度，
-// 这里就按那个高度算，两部分才是同一个时刻的。
-func (x *Index) AccountAt(addr types.Address, height uint64) (txs, held, issued int) {
+// 这里就按那个高度算；调用方再核对节点在那个高度上的区块也是 block，两部分才是
+// 同一条链、同一个时刻的。
+func (x *Index) AccountAt(addr types.Address, height uint64) (txs, held, issued int, block codec.Hash) {
 	x.mu.RLock()
 	defer x.mu.RUnlock()
+	block = x.blockID(height)
 	// 交易按链上顺序存放，一个地址的交易序号也就按高度排好了。
 	seqs := x.byAddr[addr]
 	txs = sort.Search(len(seqs), func(i int) bool { return x.txs[seqs[i]].Height > height })
@@ -613,7 +617,15 @@ func (x *Index) AccountAt(addr types.Address, height uint64) (txs, held, issued 
 			held++
 		}
 	}
-	return txs, held, issued
+	return txs, held, issued, block
+}
+
+// blockID 返回一个高度的区块 ID，索引里没有时返回零。调用方持有锁。
+func (x *Index) blockID(height uint64) codec.Hash {
+	if height == 0 || height > uint64(len(x.blocks)) {
+		return codec.Hash{}
+	}
+	return x.blocks[height-1].ID
 }
 
 // stepsUpTo 返回流转路线上高度不超过 height 的那一段。路线按高度从低到高。
@@ -691,6 +703,30 @@ func (x *Index) Asset(id codec.Hash) (AssetRow, bool) {
 	row := *a
 	row.Steps = append([]AssetStep(nil), a.Steps...)
 	return row, true
+}
+
+// AssetAt 返回一张仓单在高度 height 时的样子：流转路线、版本、状态、持有人和最近变更
+// 都只算到 height。block 是路线最后一步所在的区块，和仓单取自同一时刻的索引。
+func (x *Index) AssetAt(id codec.Hash, height uint64) (row AssetRow, block codec.Hash, ok bool) {
+	x.mu.RLock()
+	defer x.mu.RUnlock()
+	a := x.assetIDs[id]
+	if a == nil {
+		return AssetRow{}, codec.Hash{}, false
+	}
+	steps := stepsUpTo(a.Steps, height)
+	if len(steps) == 0 {
+		return AssetRow{}, codec.Hash{}, false
+	}
+	last := &steps[len(steps)-1]
+	row = *a
+	row.Steps = append([]AssetStep(nil), steps...)
+	row.Version, row.UpdatedHeight, row.UpdatedTimeMs = last.Version, last.Height, last.TimeMs
+	active := false
+	if row.Holder, active = holderAt(steps, height); active {
+		row.Status = StatusActive
+	}
+	return row, x.blockID(last.Height), true
 }
 
 // ValidatorStats 返回各验证者的出块和签名次数，以及已索引的区块数。

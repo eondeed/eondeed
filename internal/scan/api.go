@@ -371,12 +371,32 @@ type AccountDetail struct {
 	Registered   bool          `json:"registered"`
 	// Keys 在账户未登记时为 null。
 	Keys *KeySizes `json:"keys"`
-	// 以下来自索引。
-	TxCount int `json:"tx_count"`
-	Held    int `json:"held"`
-	Issued  int `json:"issued"`
+	// 以下来自索引。Indexed 为 false 表示索引还没有同步到 Height，或者节点已经换了一条
+	// 链：这时后面三个数与 Height、余额不是同一个时刻的，只能当作“至少有这么多”，
+	// 甚至是旧链上的，前端应当说明还在同步。
+	Indexed bool `json:"indexed"`
+	TxCount int  `json:"tx_count"`
+	Held    int  `json:"held"`
+	Issued  int  `json:"issued"`
 	// ValidatorPower 在这个地址是验证者的操作账户时给出。
 	ValidatorPower *uint64 `json:"validator_power,omitempty"`
+}
+
+// sameBlock 报告索引在 height 上的区块 id 是不是节点现在那条链上的。
+//
+// 两边只比高度是不够的：同一份创世上的链被从头重放之后，同一个高度上可以是另一个
+// 区块，前面的内容也可以全不一样。区块里有前一块的哈希，这一块相同，它和它之前的
+// 就全都相同。问不到节点时按不是处理。
+func (a *API) sameBlock(height uint64, id codec.Hash) bool {
+	if height == 0 {
+		return true // 还没有区块，两边都是空的。
+	}
+	if id.IsZero() {
+		return false
+	}
+	var b rpc.Block
+	err := a.Src.Call(rpc.MethodBlock, rpc.BlockParam{Height: &height}, &b)
+	return err == nil && b.ID == id
 }
 
 func (a *API) account(w http.ResponseWriter, r *http.Request) {
@@ -397,8 +417,11 @@ func (a *API) account(w http.ResponseWriter, r *http.Request) {
 	}
 	// 余额和序号是节点在 acc.Height 上读到的，索引里的三个数也算到这个高度：
 	// 索引慢了就先补上，快了就只算到这里。否则同一个高度会先后给出两种答案。
+	// 补不上的，和节点在这个高度上不是同一个区块的，用 Indexed 说明。
 	a.Follower.CatchUp(acc.Height)
-	out.TxCount, out.Held, out.Issued = a.Index.AccountAt(addr, acc.Height)
+	var block codec.Hash
+	out.TxCount, out.Held, out.Issued, block = a.Index.AccountAt(addr, acc.Height)
+	out.Indexed = a.sameBlock(acc.Height, block)
 	if acc.Registered {
 		var keys types.AccountKeys
 		err := a.Src.Call(rpc.MethodAccountKeys, rpc.AddressParam{Address: addr}, &keys)
@@ -514,22 +537,21 @@ func (a *API) asset(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out.Steps = []AssetStep{}
-	if row, ok := a.Index.Asset(id); ok {
-		// 节点的记录是 out.Height 上的，路线也只取到这个高度：回看历史高度时不会
-		// 带出之后的转让和核销。
-		//
-		// 路线的最后一步必须正好是节点给的这个版本，发行人和资料承诺也要相同，
-		// 才是同一张仓单在同一时刻的两面。对不上有两种情况：索引还没跟到这个版本；
-		// 或者节点已经换了一条链，索引里是旧链上同一个 ID 的仓单。两种都不能拼在
-		// 一起给出去，按索引里还没有处理。
-		steps := stepsUpTo(row.Steps, out.Height)
-		if n := len(steps); n > 0 && steps[n-1].Version == out.Version &&
-			row.Issuer == out.Issuer && row.Commitment == out.Commitment {
-			out.Indexed = true
-			out.IssuedHeight, out.IssuedTimeMs = row.IssuedHeight, row.IssuedTimeMs
-			out.UpdatedHeight, out.UpdatedTimeMs = steps[n-1].Height, steps[n-1].TimeMs
-			out.Steps = steps
-		}
+	// 节点的记录是 out.Height 上的，路线也只取到这个高度：回看历史高度时不会带出之后
+	// 的转让和核销。
+	//
+	// 路线走到头必须正好是节点给的这个样子，而且最后一步所在的区块就是节点那条链上的，
+	// 才是同一张仓单在同一时刻的两面。对不上有两种情况：索引还没跟到这个版本；或者
+	// 节点已经换了一条链，索引里是旧链上同一个 ID 的仓单，它可以有同样的发行人、资料
+	// 和版本，经手的人却不同。两种都不能拼在一起给出去，按索引里还没有处理。
+	if row, block, ok := a.Index.AssetAt(id, out.Height); ok && row.Version == out.Version &&
+		row.Holder == out.Holder && row.Status == out.Status &&
+		row.Issuer == out.Issuer && row.Commitment == out.Commitment &&
+		a.sameBlock(row.UpdatedHeight, block) {
+		out.Indexed = true
+		out.IssuedHeight, out.IssuedTimeMs = row.IssuedHeight, row.IssuedTimeMs
+		out.UpdatedHeight, out.UpdatedTimeMs = row.UpdatedHeight, row.UpdatedTimeMs
+		out.Steps = row.Steps
 	}
 	sim := a.simulation()
 	for i := range out.Steps {
