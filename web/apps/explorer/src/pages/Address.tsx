@@ -6,6 +6,7 @@ import { useApi } from "../api";
 import { useM } from "../i18n";
 import { Empty, Failed, Section } from "../layout";
 import { assetColumns, PagedTable, txColumns } from "../lists";
+import { SimulationBadge } from "../simulation";
 
 const TABS = ["txs", "held", "issued"] as const;
 
@@ -41,6 +42,7 @@ export function AddressPage() {
           <div className="min-w-0 flex-1">
             <h1 className="heading t-1 flex flex-wrap items-center gap-x-4 gap-y-1">
               {m.title}
+              <SimulationBadge record={a} account />
               {a?.validator_power ? (
                 <span className="rounded-chip bg-line px-2.5 py-1 font-sans text-base leading-normal font-normal tracking-normal text-fg-2">
                   {m.validator(<span className="num text-fg">{a.validator_power}</span>)}

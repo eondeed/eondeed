@@ -88,11 +88,13 @@ type TxRow struct {
 	// Amount 只有 PAY 有。
 	Amount *U64 `json:"amount,omitempty"`
 	// AssetID 只有仓单交易有。
-	AssetID *codec.Hash `json:"asset_id,omitempty"`
+	AssetID    *codec.Hash `json:"asset_id,omitempty"`
+	Simulation bool        `json:"simulation,omitempty"`
 }
 
 // AssetStep 是仓单流转路线上的一步。
 type AssetStep struct {
+	Simulation bool `json:"simulation,omitempty"`
 	// Version 是这一步之后的资产版本号，0 是签发。
 	Version uint64        `json:"version"`
 	TxID    codec.Hash    `json:"txid"`
@@ -109,6 +111,7 @@ type AssetStep struct {
 
 // AssetRow 是一张仓单在索引里的记录。
 type AssetRow struct {
+	Simulation bool `json:"simulation,omitempty"`
 	// Seq 是签发的先后序号，用作翻页游标。
 	Seq           int           `json:"seq"`
 	ID            codec.Hash    `json:"id"`

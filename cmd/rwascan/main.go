@@ -36,6 +36,7 @@ func usage() {
                        每一项可以写成 名字=URL，不写名字时依次叫 node0、node1……
   --listen ADDR        HTTP 监听地址，默认 127.0.0.1:8088
   --static DIR         前端构建产物的目录（web/apps/explorer/dist）。不给时只提供接口
+  --simulation-dir DIR 模拟器导出的公开目录，只读取账户名单和仓单摘要。不设置时关闭标记
   --cors-origin LIST   允许跨域访问接口的来源，用逗号分隔，* 表示任何来源
   --poll DURATION      追上链头后查询节点的间隔，默认 500ms
   --debug              输出调试日志
@@ -79,6 +80,7 @@ func run(args []string) error {
 	rpcSpec := fs.String("rpc", envOr("RWA_RPC", "http://127.0.0.1:8545"), "")
 	listen := fs.String("listen", "127.0.0.1:8088", "")
 	static := fs.String("static", "", "")
+	simulationDir := fs.String("simulation-dir", "", "")
 	corsSpec := fs.String("cors-origin", "", "")
 	poll := fs.Duration("poll", 500*time.Millisecond, "")
 	debug := fs.Bool("debug", false, "")
@@ -113,7 +115,7 @@ func run(args []string) error {
 	follower := &scan.Follower{Src: nodes[0].Src, Index: index, Hub: hub, Log: log, Poll: *poll}
 	api := &scan.API{
 		Index: index, Follower: follower, Hub: hub, Src: nodes[0].Src, Nodes: nodes,
-		CORSOrigins: origins, StaticDir: *static,
+		CORSOrigins: origins, StaticDir: *static, SimulationDir: *simulationDir,
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

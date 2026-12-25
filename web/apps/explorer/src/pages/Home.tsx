@@ -153,14 +153,17 @@ function Head({ s, blocks }: { s?: Summary; blocks?: BlockRow[] }) {
 
 /** 搜索框下面的一行数字。 */
 function Numbers({ s }: { s?: Summary }) {
-  const { common, home: m } = useM();
+  const { common, home: m, simulation } = useM();
   return (
-    <dl className="stats">
-      <Stat label={m.mempool} value={s && common.txCount(s.mempool_txs)} note={s && formatBytes(s.mempool_bytes)} />
-      <Stat label={m.tps} value={s && m.tpsValue(s.tps.toFixed(s.tps < 10 ? 2 : 1))} note={m.tpsNote} />
-      <Stat label={m.totalTxs} value={s && common.txCount(s.totals.txs)} note={s && formatBytes(s.totals.tx_bytes)} />
-      <Stat label={m.assets} value={s && m.active(s.totals.assets_active)} note={s && m.redeemed(s.totals.assets_redeemed)} />
-    </dl>
+    <div>
+      <dl className="stats">
+        <Stat label={m.mempool} value={s && common.txCount(s.mempool_txs)} note={s && formatBytes(s.mempool_bytes)} />
+        <Stat label={m.tps} value={s && m.tpsValue(s.tps.toFixed(s.tps < 10 ? 2 : 1))} note={m.tpsNote} />
+        <Stat label={m.totalTxs} value={s && common.txCount(s.totals.txs)} note={s && formatBytes(s.totals.tx_bytes)} />
+        <Stat label={m.assets} value={s && m.active(s.totals.assets_active)} note={s && m.redeemed(s.totals.assets_redeemed)} />
+      </dl>
+      <p role="note" className="mt-3 text-sm text-fg-2">{simulation.totals}</p>
+    </div>
   );
 }
 

@@ -15,9 +15,10 @@ import { useApi, useNow } from "../api";
 import { useM } from "../i18n";
 import { Empty, Failed, Field, Fields, Loading, PageTitle, Section } from "../layout";
 import { to } from "../routes";
+import { isSimulated, SimulationBadge, simulationSummary, SimulationSummary } from "../simulation";
 
 export function AssetPage() {
-  const { common, asset: m } = useM();
+  const { common, asset: m, simulation } = useM();
   const { id = "" } = useParams();
   const [params, setParams] = useSearchParams();
   const at = params.get("height");
@@ -53,6 +54,9 @@ export function AssetPage() {
   }
   const a = q.data;
   if (!a) return <Loading />;
+  const simulatedSteps = a.indexed ? a.steps.filter(isSimulated).length : 0;
+  // 模拟摘要占一段，后面两段的底色跟着换。
+  const extra = simulationSummary(a) !== undefined;
 
   return (
     <>
@@ -64,7 +68,8 @@ export function AssetPage() {
             : m.sub(retentionLabel(a.retention_days))
         }
         aside={
-          <div className="flex items-center gap-4">
+          <div className="flex flex-wrap items-center gap-4">
+            <SimulationBadge record={a} />
             <TierBadge tier={a.tier} />
             <StatusPill tone={a.status === "active" ? "ok" : "off"}>{statusLabel(a.status)}</StatusPill>
           </div>
@@ -81,7 +86,17 @@ export function AssetPage() {
         </div>
       )}
 
-      <Section title={m.route} aside={a.indexed ? m.steps(a.steps.length) : undefined}>
+      <Section
+        title={m.route}
+        aside={
+          a.indexed && (
+            <>
+              {m.steps(a.steps.length)}
+              {simulatedSteps > 0 && <span className="text-warn"> · {simulation.steps(simulatedSteps)}</span>}
+            </>
+          )
+        }
+      >
         {a.indexed ? (
           <RouteLine
             issuer={a.issuer}
@@ -96,7 +111,13 @@ export function AssetPage() {
         )}
       </Section>
 
-      <Section tone="band" title={m.record} aside={m.readAt(<span className="num text-fg">{formatInt(a.height)}</span>)}>
+      <SimulationSummary asset={a} />
+
+      <Section
+        tone={extra ? "ink" : "band"}
+        title={m.record}
+        aside={m.readAt(<span className="num text-fg">{formatInt(a.height)}</span>)}
+      >
         <Fields>
           <Field label={m.id} hint={m.idHint}>
             <HashText value={a.id} full />
@@ -126,7 +147,7 @@ export function AssetPage() {
         </Fields>
       </Section>
 
-      <Section>
+      <Section tone={extra ? "band" : "ink"}>
         <div className="grid gap-x-16 gap-y-12 lg:grid-cols-2">
           <TimeTravel key={at ?? "head"} current={height} onGo={(h) => setParams(h ? { height: String(h) } : {}, { replace: true })} />
           <StateProof id={a.id} height={height} />

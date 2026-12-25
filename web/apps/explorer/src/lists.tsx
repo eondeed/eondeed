@@ -28,16 +28,23 @@ import { useNow } from "./api";
 import { currentMessages, useM } from "./i18n";
 import { Empty, Failed } from "./layout";
 import { to } from "./routes";
+import { isSimulated, SimulationBadge } from "./simulation";
 
 // 一笔带双签的 REGISTER 约 12.9 KB，是链上最大的交易。交易列表里的字节条以它为满格。
 const TX_BAR_MAX = 13_200;
 
 // 小屏给时间和签名信息留出位置，完整 ID 可在详情页查看。
-function ListId({ value, href }: { value: string; href: string }) {
+// 模拟标记跟着 ID，窄屏隐藏交易双方或仓单发行人时也能看到。
+function ListId({ value, href, record }: { value: string; href: string; record: TxRow | AssetRow }) {
   return (
     <>
       <HashText value={value} href={href} copy={false} className="max-sm:hidden" />
       <HashText value={value} href={href} copy={false} head={4} tail={3} className="sm:hidden" />
+      {isSimulated(record) && (
+        <span className="ml-3 max-sm:my-1 max-sm:ml-0 max-sm:block">
+          <SimulationBadge record={record} />
+        </span>
+      )}
     </>
   );
 }
@@ -80,7 +87,7 @@ export function txColumns(now: number, opts: { self?: string } = {}): Column<TxR
       header: m.tx,
       cell: (t) => (
         <>
-          <ListId value={t.txid} href={to.tx(t.txid)} />
+          <ListId value={t.txid} href={to.tx(t.txid)} record={t} />
           <span className="block text-sm text-fg-2 sm:hidden">{timeAgo(t.time_ms, now)}</span>
         </>
       ),
@@ -149,7 +156,7 @@ export function txColumns(now: number, opts: { self?: string } = {}): Column<TxR
 export function assetColumns(now: number): Column<AssetRow>[] {
   const { common, list: m } = currentMessages();
   return [
-    { key: "id", header: m.asset, cell: (a) => <ListId value={a.id} href={to.asset(a.id)} /> },
+    { key: "id", header: m.asset, cell: (a) => <ListId value={a.id} href={to.asset(a.id)} record={a} /> },
     {
       key: "tier",
       header: m.tier,
