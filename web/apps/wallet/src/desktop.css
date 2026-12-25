@@ -1,0 +1,108 @@
+/* 账户、交易、工具分成三组。窗口矮时只滚动导航，底部的切换账户始终可见。 */
+.side-nav {
+  min-height: 0;
+  overflow-y: auto;
+  padding: 0 0.75rem 0.5rem;
+}
+.side-group + .side-group {
+  margin-top: clamp(0.4rem, 1.6svh, 1.25rem);
+  border-top: 1px solid var(--line);
+  padding-top: clamp(0.4rem, 1.6svh, 1.25rem);
+}
+.side-group .side-link {
+  padding: clamp(0.45rem, 1.25svh, 0.75rem) 0.75rem;
+  border-radius: var(--radius-control);
+  gap: 0.75rem;
+  transition: color 120ms, background-color 120ms;
+}
+.side-group .side-link:hover,
+.side-account[aria-expanded="true"] {
+  background: var(--line);
+}
+.side-group .side-link[aria-current="page"] {
+  background: color-mix(in srgb, var(--text) 12%, transparent);
+  font-weight: 600;
+}
+.side-group .side-link[aria-current="page"] svg {
+  color: var(--brand);
+}
+.account-menu {
+  width: calc(100% - 1.5rem);
+}
+.account-menu button {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.6rem 1rem;
+  text-align: left;
+  outline-offset: -2px;
+}
+.account-menu button:hover,
+.account-menu button:focus {
+  background: var(--line);
+}
+.wallet-bar {
+  min-height: 4.25rem;
+  font-size: 0.9rem;
+  white-space: nowrap;
+}
+.wallet-bar .icon-btn:hover {
+  background: var(--line);
+}
+.wallet-bar .icon-btn[aria-current="page"] svg {
+  color: var(--brand);
+}
+
+/* 总览里同时看得见余额、常用操作和最近的仓单。大额余额只在可用宽度不足时缩小。 */
+.overview-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1.25rem;
+}
+.overview-funds {
+  container-type: inline-size;
+  flex: 1 1 17rem;
+  min-width: 0;
+}
+.overview-actions {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 0.625rem;
+}
+.overview-actions .btn {
+  min-width: clamp(5.5rem, 8vw, 7.5rem);
+  flex-direction: column;
+  padding: 0.9rem 0.75rem;
+  font-size: 0.9rem;
+}
+.overview + .section-band {
+  padding-block: clamp(1.25rem, 3svh, 2rem);
+}
+.overview + .section-band .section-head {
+  margin-bottom: 1rem;
+}
+.receipt-tile {
+  display: grid;
+  width: 100%;
+  grid-template-columns: minmax(6rem, 1fr) minmax(10.5rem, 1.65fr) minmax(8rem, 1.55fr) minmax(5.5rem, 1fr) auto;
+  align-items: center;
+  gap: clamp(0.75rem, 1.65vw, 2rem);
+}
+.account-list .tile {
+  padding: 1rem;
+}
+.account-list .tile[aria-current="true"] {
+  box-shadow: inset 0 0 0 1px var(--text-2);
+}
+.account-fields {
+  overflow-wrap: anywhere;
+}
+.list tbody tr:has(button.link) {
+  cursor: pointer;
+}
+.list tbody tr:is(:hover, :focus-within) {
+  background: var(--line);
+}

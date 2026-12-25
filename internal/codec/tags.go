@@ -20,6 +20,7 @@ const (
 	TagDoc     = "rwa/v1/doc"
 	TagPkg     = "rwa/v1/pkg"
 	TagPkgWrap = "rwa/v1/pkg-wrap"
+	TagPkgFile = "rwa/v1/pkg-file"
 )
 
 // 签名上下文字符串，对应 FIPS 204 和 FIPS 205 的 context 参数。

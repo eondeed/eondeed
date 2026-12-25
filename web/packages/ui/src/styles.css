@@ -1,0 +1,199 @@
+@import "tailwindcss";
+@source "./";
+
+/*
+ * 设计令牌，由正式 logo 推出：朱印红 #E4412A、墨蓝 #132337（浅底），
+ * 亮朱红 #FF6047、暖白 #FAF8F3（深底）。
+ *
+ * 朱红只用在 logo、双签和当前导航项的图标。
+ * 单签只有墨蓝灰，双签多一份 SLH-DSA 签名，就像多盖了一枚朱印。
+ * 主按钮用正文色做底，不用朱红；错误色偏玫红，并且总带图标，免得和朱红混淆。
+ */
+:root,
+[data-theme="dark"] {
+  color-scheme: dark;
+  --ink: #0d1826;
+  --surface: #132337;
+  --raised: #1b2e46;
+  --sunken: #0a1320;
+  --line: rgb(250 248 243 / 0.09);
+  --line-strong: rgb(250 248 243 / 0.18);
+  --text: #faf8f3;
+  --text-2: #b4bcc6;
+  --text-3: #8d99a9;
+  --brand: #ff6047;
+  --brand-text: #ff6047;
+  --logo-text: #faf8f3;
+  --mldsa: #9db2cc;
+  --slhdsa: var(--brand);
+  --body-bytes: #42566f;
+  --ok: #5cc79a;
+  --warn: #e5b04e;
+  --bad: #ff86a3;
+  --off: #8d99a9;
+  --shadow: 0 12px 32px -20px rgb(0 0 0 / 0.7);
+}
+
+[data-theme="light"] {
+  color-scheme: light;
+  --ink: #faf8f3;
+  --surface: #ffffff;
+  --raised: #ffffff;
+  --sunken: #f1ede4;
+  --line: rgb(19 35 55 / 0.1);
+  --line-strong: rgb(19 35 55 / 0.22);
+  --text: #132337;
+  --text-2: #4d5a6b;
+  --text-3: #5f6b7c;
+  --brand: #e4412a;
+  --brand-text: #b32c17;
+  --logo-text: #132337;
+  --mldsa: #4a6382;
+  --slhdsa: var(--brand);
+  --body-bytes: #c3c9d1;
+  --ok: #1c7a54;
+  --warn: #80560a;
+  --bad: #a8123e;
+  --off: #5f6b7c;
+  --shadow: 0 1px 2px rgb(19 35 55 / 0.05), 0 10px 28px -20px rgb(19 35 55 / 0.3);
+}
+
+@theme inline {
+  --color-ink: var(--ink);
+  --color-surface: var(--surface);
+  --color-raised: var(--raised);
+  --color-sunken: var(--sunken);
+  --color-line: var(--line);
+  --color-line-strong: var(--line-strong);
+  --color-fg: var(--text);
+  --color-fg-2: var(--text-2);
+  --color-fg-3: var(--text-3);
+  --color-brand: var(--brand);
+  --color-brand-text: var(--brand-text);
+  --color-mldsa: var(--mldsa);
+  --color-slhdsa: var(--slhdsa);
+  --color-body-bytes: var(--body-bytes);
+  --color-ok: var(--ok);
+  --color-warn: var(--warn);
+  --color-bad: var(--bad);
+  --color-off: var(--off);
+
+  --font-sans:
+    "IBM Plex Sans Variable", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", system-ui,
+    sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+
+  /* 圆角按层级分：面板最大，控件居中，标签最小。 */
+  --radius-panel: 18px;
+  --radius-control: 10px;
+  --radius-chip: 6px;
+
+  --shadow-panel: var(--shadow);
+
+  --animate-block-in: block-in 420ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  --animate-fade-in: fade-in 160ms ease-out;
+}
+
+@keyframes block-in {
+  from {
+    opacity: 0;
+    transform: translateX(14px) scaleY(0.6);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@layer base {
+  html {
+    background: var(--ink);
+    color: var(--text);
+    font-family: var(--font-sans);
+    font-size: 15px;
+    line-height: 1.55;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  body {
+    min-height: 100dvh;
+  }
+
+  /* 数字一律等宽，表格里上下对齐。 */
+  table,
+  .num {
+    font-variant-numeric: tabular-nums;
+  }
+
+  a {
+    color: inherit;
+    text-decoration: none;
+  }
+
+  :is(a[href], button:enabled, select:enabled, input[type="checkbox"]:enabled, input[type="range"]:enabled) {
+    cursor: pointer;
+  }
+  button:disabled {
+    cursor: not-allowed;
+  }
+
+  /* 焦点框用正文色。不用朱红：红框看着像出错。 */
+  :focus-visible {
+    outline: 2px solid var(--text);
+    outline-offset: 2px;
+    border-radius: 4px;
+  }
+
+  ::selection {
+    background: color-mix(in srgb, var(--brand) 30%, transparent);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+      animation-duration: 0.01ms !important;
+      transition-duration: 0.01ms !important;
+    }
+  }
+}
+
+@layer components {
+  .course-identity {
+    display: flex;
+    align-items: center;
+    gap: 0.8em;
+    font-size: clamp(13px, 0.8rem, 15px);
+    line-height: 1.32;
+    white-space: nowrap;
+    text-align: left;
+  }
+  /* https://www.fudan.edu.cn/bsxt/ 的蓝红双版原图。左边蓝色校徽位于 (40,5) 起的 188px 正方形内。 */
+  .course-emblem {
+    flex: none;
+    width: 3em;
+    aspect-ratio: 1;
+    border-radius: 50%;
+    background: white url("../brand/fudan-emblems.png") 13.38% 20% / 259.04% auto no-repeat;
+  }
+
+  .link {
+    text-decoration: underline;
+    text-decoration-color: var(--line-strong);
+    text-underline-offset: 3px;
+    transition: text-decoration-color 120ms;
+  }
+  .link:hover {
+    text-decoration-color: currentColor;
+  }
+}

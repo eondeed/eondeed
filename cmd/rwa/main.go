@@ -21,6 +21,7 @@ import (
 	"eondeed/internal/state"
 	"eondeed/internal/types"
 	"eondeed/internal/wallet"
+	"eondeed/internal/walletapp"
 )
 
 // app 保存全局选项。
@@ -41,7 +42,7 @@ func main() {
 	fs := flag.NewFlagSet("rwa", flag.ExitOnError)
 	fs.Usage = usage
 	fs.StringVar(&a.home, "home", envOr("RWA_HOME", defaultHome()), "钱包目录")
-	fs.StringVar(&a.rpcURL, "rpc", envOr("RWA_RPC", "http://127.0.0.1:8545"), "节点 JSON-RPC 地址")
+	fs.StringVar(&a.rpcURL, "rpc", envOr("RWA_RPC", walletapp.DefaultRPC), "节点 JSON-RPC 地址")
 	fs.BoolVar(&a.jsonOut, "json", false, "查询结果以 JSON 输出")
 	_ = fs.Parse(os.Args[1:])
 	args := fs.Args()
@@ -60,7 +61,7 @@ func usage() {
 
 全局选项:
   --home DIR    钱包目录，默认 ~/.rwa，也可用环境变量 RWA_HOME
-  --rpc URL     节点地址，默认 http://127.0.0.1:8545，也可用 RWA_RPC
+  --rpc URL     节点地址，默认 `+walletapp.DefaultRPC+`，也可用 RWA_RPC
   --json        查询结果以 JSON 输出
 
 密钥:
@@ -82,9 +83,11 @@ func usage() {
 
 仓单:
   asset issue --from <发行人> --holder <名字或地址> --days <存证天数>
-              --doc <资料.json> [--out 资料包] [--tip N] [--wait]
+              --doc <资料.json> [--file 附件]... [--out 资料包] [--tip N] [--wait]
       签发仓单。资料只留在链下：链上写入承诺，资料加密成资料包，
-      授权给发行人和持有人。存证天数达到链的阈值时自动双签
+      授权给发行人和持有人。存证天数达到链的阈值时自动双签。
+      --file 可以给多次：文件的 SHA3-384 写进资料，随承诺签名上链，
+      文件本身加密后放在资料包里
   asset transfer --from <持有人> --id <资产 ID> --to <名字或地址> [--tip N] [--wait]
   asset redeem --from <持有人> --id <资产 ID> [--tip N] [--wait]
   asset show <资产 ID> [--height H]
@@ -96,9 +99,10 @@ func usage() {
 
 资料:
   doc verify --package <资料包> --as <名字> [--height H] [--root <状态根>]
-             [--proof 证明文件] [--show] [--out 明文文件]
+             [--proof 证明文件] [--show] [--out 明文文件] [--files-dir 目录]
   doc verify --plain <明文文件> [--height H] [--root <状态根>] [--proof 证明文件] [--show]
-      解密资料并对照指定高度的链上承诺，改动一个字段即失败
+      解密资料并对照指定高度的链上承诺，改动一个字段即失败。
+      附件逐个核对，--files-dir 把它们存出来
   doc grant --package <资料包> --as <名字> --to <名字或地址> [--out 新资料包]
       把资料包追加授权给另一个账户，例如受让人或审计方
 
@@ -115,6 +119,9 @@ func usage() {
   proof get --asset <资产 ID> [--height H] [--out 文件]
   proof verify --file <文件> [--root <状态根>]
       不给 --root 时向节点查询该高度的区块头并比对状态根
+
+图形钱包:
+  serve --stdio              在标准输入输出上提供服务，由图形钱包启动，不需要手工执行
 
 口令从环境变量 RWA_PASSWORD 读取，未设置时在终端提示输入。
 `)
@@ -160,6 +167,8 @@ func (a *app) run(cmd string, args []string) error {
 		return a.asset(args)
 	case "doc":
 		return a.doc(args)
+	case "serve":
+		return a.serve(args)
 	case "help", "-h", "--help":
 		usage()
 		return nil

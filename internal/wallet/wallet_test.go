@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -88,8 +89,9 @@ func TestKeyFileHidesSecrets(t *testing.T) {
 			t.Fatal("密钥文件里出现了明文私钥")
 		}
 	}
+	// Windows 没有这种权限位，靠用户目录自己的访问控制。
 	info, _ := os.Stat(path)
-	if info.Mode().Perm() != 0o600 {
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
 		t.Fatalf("密钥文件权限为 %o，应为 600", info.Mode().Perm())
 	}
 }
