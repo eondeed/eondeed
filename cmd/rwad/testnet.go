@@ -42,6 +42,8 @@ type timingConfig struct {
 	TimeoutPrecommitMs      uint64 `json:"timeout_precommit_ms"`
 	TimeoutPrecommitDeltaMs uint64 `json:"timeout_precommit_delta_ms"`
 	RebroadcastMs           uint64 `json:"rebroadcast_ms"`
+	// MaxClockDriftMs 是提议的区块时间戳最多可以比本机时钟超前多少。
+	MaxClockDriftMs uint64 `json:"max_clock_drift_ms"`
 }
 
 func defaultTiming() timingConfig {
@@ -54,6 +56,7 @@ func defaultTiming() timingConfig {
 		TimeoutPrecommitMs:      uint64(d.TimeoutPrecommit.Milliseconds()),
 		TimeoutPrecommitDeltaMs: uint64(d.TimeoutPrecommitDelta.Milliseconds()),
 		RebroadcastMs:           uint64(d.Rebroadcast.Milliseconds()),
+		MaxClockDriftMs:         uint64(d.MaxClockDrift.Milliseconds()),
 	}
 }
 
@@ -72,6 +75,7 @@ func (t timingConfig) config(gen *types.Genesis) consensus.Config {
 	set(&c.TimeoutPrecommit, t.TimeoutPrecommitMs)
 	set(&c.TimeoutPrecommitDelta, t.TimeoutPrecommitDeltaMs)
 	set(&c.Rebroadcast, t.RebroadcastMs)
+	set(&c.MaxClockDrift, t.MaxClockDriftMs)
 	return c
 }
 

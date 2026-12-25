@@ -132,7 +132,11 @@ func TestOpenRejectsGenesisWithoutRewardRoom(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	if _, err := Open(st, &g, DefaultConfig()); err == nil {
+	_, err = Open(st, &g, DefaultConfig())
+	if err == nil {
 		t.Fatal("余额加一份出块奖励就溢出的创世配置应当被拒绝")
+	}
+	if !strings.Contains(err.Error(), "出块奖励") {
+		t.Fatalf("拒绝的原因不对: %v", err)
 	}
 }

@@ -273,6 +273,17 @@ type Misbehavior struct {
 	Second    codec.Hash
 }
 
+// FutureBlock 报告本节点因为一个提议的区块时间戳超前本机时钟太多而预投了空票。
+// 只要时钟的差距还在，换多少轮都是这个结果，所以要让运维的人看得见原因：
+// 不是提议者的时钟快了，就是本机的时钟慢了。
+type FutureBlock struct {
+	Height   uint64
+	Round    uint32
+	Proposer types.Address
+	Ahead    time.Duration // 区块时间戳比本机时钟超前多少
+	Limit    time.Duration // 允许的上限，即 Config.MaxClockDrift
+}
+
 func (SendProposal) isOutput() {}
 func (SendVote) isOutput()     {}
 func (StartTimer) isOutput()   {}
@@ -280,6 +291,7 @@ func (Decided) isOutput()      {}
 func (HaveBlock) isOutput()    {}
 func (WantBlock) isOutput()    {}
 func (Misbehavior) isOutput()  {}
+func (FutureBlock) isOutput()  {}
 
 // Snapshot 是状态机当前状态的只读摘要，供查询和日志使用。
 type Snapshot struct {

@@ -3,6 +3,7 @@ package consensus_test
 import (
 	"fmt"
 	"math"
+	"strings"
 	"testing"
 	"time"
 
@@ -225,6 +226,9 @@ func TestFarFutureTimestampIsNotVotedFor(t *testing.T) {
 	if proposed == 0 {
 		t.Fatal("作恶节点一次都没有提议，场景没有搭起来")
 	}
+	if s.futureBlocks == 0 {
+		t.Error("没有节点报告过“提议的时间戳超前太多”：运维的人看不到链为什么一直换轮")
+	}
 	limit := s.now.Add(s.cfg.MaxClockDrift).UnixMilli()
 	for _, i := range honest {
 		for _, b := range s.nodes[i].app.blocks {
@@ -232,5 +236,161 @@ func TestFarFutureTimestampIsNotVotedFor(t *testing.T) {
 				t.Fatalf("节点 %d 确认了时间戳为 %d 的区块（高度 %d），远远超前于时钟", i, b.Header.TimeMs, b.Header.Height)
 			}
 		}
+	}
+}
+
+// 转发别人的票要有限度。十个验证者时分成三组轮流：停在更早一轮的节点每催一次，
+// 本节点补发一次自己的票，每三次里只有一次把别人的票也转发出去。催得再勤，
+// 一个重发间隔里也只动作一次。见过对方在更靠后的轮次里发过消息的，它的旧票
+// 只是迟到的或者别人转发来的，不算信号。
+func TestRelayOfOthersVotesIsBounded(t *testing.T) {
+	s := newSim(t, 10, 244)
+	s.cfg = consensus.DefaultConfig(simChainID, 2*time.Second)
+	n := s.nodes[0]
+	s.start(n.idx)
+
+	// feed 把一张票直接交给节点 0，返回它因此转发了几张别人的票。
+	feed := func(v *types.Vote) (others int) {
+		t.Helper()
+		outs, err := n.core.HandleVote(v, s.now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, o := range outs {
+			if sv, ok := o.(consensus.SendVote); ok && sv.Vote.Validator != n.addr {
+				others++
+			}
+		}
+		s.exec(n, outs)
+		return others
+	}
+	sign := func(from *simNode, typ types.VoteType, round uint32) *types.Vote {
+		t.Helper()
+		v := &types.Vote{Type: typ, Height: 1, Round: round, Validator: from.addr}
+		if err := v.Sign(simChainID, from.key); err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+
+	// 七个验证者在第 0 轮预提交空票：超过三分之二，节点 0 等一个超时后进第 1 轮。
+	voters := s.nodes[1:8]
+	for _, from := range voters {
+		if got := feed(sign(from, types.VotePrecommit, 0)); got != 0 {
+			t.Fatalf("还在同一轮，不该转发，却转发了 %d 张", got)
+		}
+	}
+	s.runFor(10 * time.Second)
+	if got := n.core.Snapshot().Round; got != 1 {
+		t.Fatalf("准备阶段：节点 0 应当在第 1 轮，实际在第 %d 轮", got)
+	}
+
+	// 验证者 1 一直停在第 0 轮，每个重发间隔重发一次它的票。
+	stuck := sign(voters[0], types.VotePrecommit, 0)
+	var full, quiet int
+	for i := 0; i < 6; i++ {
+		switch got := feed(stuck); {
+		case got == 0:
+			quiet++
+		case got >= len(voters)-1:
+			full++
+		default:
+			t.Fatalf("第 %d 次：转发了 %d 张，既不是不转发，也不是把那一轮别人的票都转发", i+1, got)
+		}
+		// 同一个间隔里再催，不再动作。
+		if got := feed(stuck); got != 0 {
+			t.Fatalf("第 %d 次：同一个重发间隔里又转发了 %d 张", i+1, got)
+		}
+		s.runFor(s.cfg.Rebroadcast)
+	}
+	// 十个验证者分三组：六次里轮到两次。
+	if full != 2 || quiet != 4 {
+		t.Fatalf("六次里应当有两次转发别人的票、四次只补发自己的，实际 %d 次和 %d 次", full, quiet)
+	}
+
+	// 验证者 2 已经在第 1 轮发过消息：它那张第 0 轮的旧票不是求助的信号。
+	moved := voters[1]
+	feed(sign(moved, types.VotePrevote, 1))
+	for i := 0; i < 3; i++ {
+		s.runFor(s.cfg.Rebroadcast)
+		if got := feed(sign(moved, types.VotePrecommit, 0)); got != 0 {
+			t.Fatalf("对方已经到了第 1 轮，它的旧票却让本节点转发了 %d 张", got)
+		}
+	}
+}
+
+// 一轮结束的依据写不进签名记录。偶尔一次：重试之后照常换轮，依据也确实存下了。
+// 一直写不进去：状态机停下并说明原因，不带着一份没有存下的依据进下一轮。
+func TestRoundEndWriteFailure(t *testing.T) {
+	for _, persistent := range []bool{false, true} {
+		name, failures := "偶尔一次", 1
+		if persistent {
+			name, failures = "一直写不进去", -1
+		}
+		t.Run(name, func(t *testing.T) {
+			s := newSim(t, 4, 245)
+			j := &flakyJournal{MemJournal: s.nodes[0].journal, prefix: "e/", failures: failures}
+			n, err := s.startWith(j)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// 另外三个验证者在第 0 轮预提交空票：过了三分之二，再等一个超时就换轮。
+			var timer *consensus.Timer
+			for _, from := range s.nodes[1:] {
+				v := &types.Vote{Type: types.VotePrecommit, Height: 1, Round: 0, Validator: from.addr}
+				if err := v.Sign(simChainID, from.key); err != nil {
+					t.Fatal(err)
+				}
+				outs, err := n.core.HandleVote(v, s.now)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, o := range outs {
+					if st, ok := o.(consensus.StartTimer); ok && st.Timer.Kind == consensus.TimerPrecommit {
+						timer = &st.Timer
+					}
+				}
+			}
+			if timer == nil {
+				t.Fatal("场景没有搭起来：预提交过了三分之二，却没有启动换轮的定时器")
+			}
+			n.core.HandleTimeout(*timer, s.now.Add(time.Minute))
+			err = n.core.Err()
+			if persistent {
+				if err == nil {
+					t.Fatal("换轮的依据写不进去，状态机却没有停下")
+				}
+				if !strings.Contains(err.Error(), "签名记录") {
+					t.Fatalf("错误没有说明原因: %v", err)
+				}
+				if got := n.core.Snapshot().Round; got != 0 {
+					t.Fatalf("依据没有存下，却进了第 %d 轮", got)
+				}
+				if j.failed < 2 {
+					t.Fatalf("只试了 %d 次就放弃了", j.failed)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("写入只失败一次，状态机却停下了: %v", err)
+			}
+			if j.failed != 1 {
+				t.Fatalf("应当正好失败 1 次，实际 %d 次：这个场景没有真正考到写入失败", j.failed)
+			}
+			if got := n.core.Snapshot().Round; got != 1 {
+				t.Fatalf("应当进了第 1 轮，实际在第 %d 轮", got)
+			}
+			names, _, err := j.Journal(1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			saved := false
+			for _, name := range names {
+				saved = saved || strings.HasPrefix(name, "e/")
+			}
+			if !saved {
+				t.Fatal("换了轮，签名记录里却没有这一轮结束的依据")
+			}
+		})
 	}
 }

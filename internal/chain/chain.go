@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"sync"
+	"time"
 
 	"eondeed/internal/codec"
 	"eondeed/internal/mempool"
@@ -48,6 +49,9 @@ type Chain struct {
 	// indexMu 让“持有索引”和链头一起变化。索引只有最新的一份，不像状态树
 	// 那样按高度可读，所以读索引时要同时知道它对应哪个链头。
 	indexMu sync.RWMutex
+
+	// clock 返回当前时刻（毫秒），测试里会换掉。
+	clock func() int64
 
 	commitMu sync.Mutex // 串行化组块、校验和提交
 	// cands 记住在当前链头之上组出或校验过的候选区块的执行结果，提交时不必
@@ -107,6 +111,7 @@ func Open(st *store.Store, gen *types.Genesis, cfg Config) (*Chain, error) {
 		valHash: types.ValidatorSetHash(gen.Validators),
 		cands:   map[codec.Hash]*candidate{},
 		exec:    state.NewExecutor(gen.ChainID, gen.Params, state.NewSigCache(cfg.SigCacheSize)),
+		clock:   func() int64 { return time.Now().UnixMilli() },
 	}
 	head, ok, err := st.Head()
 	if err != nil {
@@ -491,9 +496,19 @@ func (c *Chain) CommitBlock(b *types.Block, commit *types.Commit) error {
 	c.mu.Unlock()
 	c.indexMu.Unlock()
 
-	c.pool.Committed(txs, c.gen.Params.MaxBlockBytes-b.TxBytes())
+	// 交易池据此判断哪些交易“本可以进这个区块却没有进”。追块时取回的旧区块不算：
+	// 它是在本节点有机会把交易传出去之前组出来的，一口气取回上百个的话，会把
+	// 重新广播的间隔白白推到最长。
+	room := c.gen.Params.MaxBlockBytes - b.TxBytes()
+	if c.clock()-b.Header.TimeMs > staleBlockMs {
+		room = 0
+	}
+	c.pool.Committed(txs, room)
 	return nil
 }
+
+// staleBlockMs 是区块时间戳比本机时钟落后多少就算旧区块（毫秒）。
+const staleBlockMs = 30_000
 
 // BlockAt 返回指定高度的区块。
 func (c *Chain) BlockAt(height uint64) (*types.Block, error) {

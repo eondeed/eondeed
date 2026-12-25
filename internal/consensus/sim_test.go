@@ -215,6 +215,8 @@ type sim struct {
 	misbehaviors int
 	// relayed 是各节点转发别的验证者的票的次数。
 	relayed int
+	// futureBlocks 是各节点报告“提议的时间戳超前太多”的次数。
+	futureBlocks int
 	// onSigned 在节点每签出一条消息时调用，测试用它来在特定时刻制造故障。
 	onSigned func(n *simNode, k signKey, id codec.Hash)
 	// tolerateEquivocation 为 true 时，发现双投只记数，不让测试失败。
@@ -470,6 +472,8 @@ func (s *sim) exec(n *simNode, outs []consensus.Output) {
 			s.fetch(n, o.BlockID)
 		case consensus.Misbehavior:
 			s.misbehaviors++
+		case consensus.FutureBlock:
+			s.futureBlocks++
 		}
 	}
 }

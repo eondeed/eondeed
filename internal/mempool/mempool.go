@@ -118,8 +118,10 @@ type Pool struct {
 	seq     uint64
 	bytes   int
 	// blocks 是 Committed 被调用的次数，overdue 是等着重新广播的交易，见 noteMissed。
+	// overdue 里只记交易 ID：没有人来取的时候（单节点运行），它不会把已经移出
+	// 交易池的交易留在内存里。
 	blocks  uint64
-	overdue []*entry
+	overdue []codec.Hash
 
 	// 悬空交易的总笔数、总字节数，和有悬空交易的队列。
 	gapped      int
@@ -544,7 +546,7 @@ func (p *Pool) noteMissed(room uint64) {
 		default:
 			if e.missed++; e.missed >= e.patience && len(p.overdue) < overdueKept {
 				e.due = true
-				p.overdue = append(p.overdue, e)
+				p.overdue = append(p.overdue, e.tx.ID())
 			}
 		}
 		if next := p.senders[e.tx.Body.Sender].byNonce[e.tx.Body.Nonce+1]; next != nil {
@@ -561,11 +563,11 @@ func (p *Pool) Overdue(limit int) [][]byte {
 	var out [][]byte
 	n := 0
 	for ; n < len(p.overdue) && len(out) < limit; n++ {
-		e := p.overdue[n]
-		e.due, e.missed = false, 0
-		if p.byID[e.tx.ID()] != e {
-			continue // 已经上链，或者被移出了
+		e := p.byID[p.overdue[n]]
+		if e == nil || !e.due {
+			continue // 已经上链，或者被移出了（之后又进来的是另一条记录）
 		}
+		e.due, e.missed = false, 0
 		if e.patience < missedMax {
 			e.patience *= 2
 		}

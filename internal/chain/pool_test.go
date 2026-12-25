@@ -10,6 +10,7 @@ import (
 
 	"eondeed/internal/codec"
 	"eondeed/internal/mempool"
+	"eondeed/internal/store"
 	"eondeed/internal/types"
 )
 
@@ -404,5 +405,51 @@ func TestOverdueSkipsGappedUntilReady(t *testing.T) {
 	ids := overdueIDs(t, pool, 10)
 	if len(ids) != 2 || ids[0] != first.ID() || ids[1] != second.ID() {
 		t.Fatalf("两笔应当按序号先后重新广播，实际 %d 笔", len(ids))
+	}
+}
+
+// 追块时取回的旧区块不算“错过”：它们是在本节点有机会把交易传出去之前组出来的。
+// 取回多少个都不该要求重新广播，更不该把重新广播的间隔推到最长。
+func TestOldBlocksAreNotCountedAsMissed(t *testing.T) {
+	a := newActor(t)
+	e := newEnv(t, nil, []*actor{a})
+	pool := e.c.Pool()
+
+	// src 是同一条链上的另一个节点，区块由它出：它的池里没有下面这笔交易。
+	st, err := store.OpenMem()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	c, err := Open(st, e.gen, DefaultConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := &env{t: t, st: st, c: c, gen: e.gen, proposer: e.proposer, cons: e.cons, now: e.now}
+	c.clock = func() int64 { return src.now }
+	follow := func(b *types.Block, late int64) {
+		t.Helper()
+		e.now = b.Header.TimeMs + late
+		if err := e.c.CommitBlock(b, e.commitFor(b)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	e.mustSubmit(e.payTx(a, 0, e.proposer, 10))
+
+	// 本机时钟比这些区块晚了一分钟：它们是追块取回来的。
+	for i := 0; i < 12; i++ {
+		follow(src.mine(), 60_000)
+	}
+	if ids := overdueIDs(t, pool, 10); len(ids) != 0 {
+		t.Fatalf("取回的都是旧区块，不应当要求重新广播: %v", ids)
+	}
+
+	// 追上之后，新出的区块照常算：头一个只记下，再错过两个就重新广播。
+	for i := 1; i <= 3; i++ {
+		follow(src.mine(), 0)
+		if ids := overdueIDs(t, pool, 10); (len(ids) == 1) != (i == 3) {
+			t.Fatalf("追上之后的第 %d 个区块：要求重新广播的是 %v", i, ids)
+		}
 	}
 }

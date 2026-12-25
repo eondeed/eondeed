@@ -553,6 +553,10 @@ func (n *Node) resendOverdue() {
 	if len(n.host.Network().Peers()) == 0 {
 		return // 没有可发的对象，留到连上之后
 	}
+	// 刚连上的节点还没有订阅完主题，这时发出去它收不到，等待的区块数却照样翻倍。
+	if time.Now().UnixNano() < n.connAt.Load()+int64(txResendDelay) {
+		return
+	}
 	for _, raw := range n.chain.Pool().Overdue(txResendMax) {
 		n.enqueue(n.txTopic, raw)
 	}

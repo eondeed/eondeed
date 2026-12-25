@@ -316,6 +316,10 @@ func (e *Engine) execute(outs []consensus.Output) {
 			e.log.Warn("验证者在同一位置发出了矛盾的消息",
 				"validator", o.Validator.Short(), "height", o.Height, "round", o.Round,
 				"kind", o.Kind, "first", o.First.Short(), "second", o.Second.Short())
+		case consensus.FutureBlock:
+			e.log.Warn("提议的区块时间戳比本机时钟超前太多，投了空票；请核对提议者和本机的时钟",
+				"height", o.Height, "round", o.Round, "proposer", o.Proposer.Short(),
+				"ahead", o.Ahead.Round(time.Second).String(), "limit", o.Limit.String())
 		}
 	}
 }

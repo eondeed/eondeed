@@ -156,8 +156,9 @@ type roundState struct {
 	prevoteTimer   bool
 	precommitTimer bool
 	polDone        bool
-	// lastHelp 是上一次给停在这一轮的节点补发投票的时刻。
+	// lastHelp 是上一次给停在这一轮的节点补发投票的时刻，helps 是补发过几次。
 	lastHelp time.Time
+	helps    int
 }
 
 func (rs *roundState) set(t types.VoteType) *voteSet {
@@ -201,6 +202,8 @@ type State struct {
 	blocks map[codec.Hash]*blockEntry
 	wanted map[codec.Hash]bool
 	future []futureMsg
+	// lastJump 是上一次转发“上一轮的预提交”的时刻，见 help。
+	lastJump time.Time
 
 	lastProgress time.Time
 	out          []Output
@@ -301,6 +304,7 @@ func (s *State) enterHeight(now, prevStart time.Time) {
 	s.lockedRound, s.lockedID = -1, codec.Hash{}
 	s.validRound, s.validID = -1, codec.Hash{}
 	s.rounds = map[uint32]*roundState{}
+	s.lastJump = time.Time{}
 	s.blocks = map[codec.Hash]*blockEntry{}
 	s.wanted = map[codec.Hash]bool{}
 	s.lastProgress = now
@@ -801,9 +805,11 @@ func (s *State) acceptVote(v *types.Vote, proof bool, now time.Time) error {
 			return errors.New("投票的轮次超前太多")
 		}
 		// 已经有这张票了，不必再验一次签名。落后的节点会反复重发它的票，
-		// 这正是要给它补发的信号。
+		// 这正是要给它补发的信号。提议附带的证明不是：那是提议者发来的旧票。
 		if rs := s.rounds[v.Round]; rs != nil && rs.set(v.Type).has(v) {
-			s.help(v, now)
+			if !proof {
+				s.help(v, now)
+			}
 			return nil
 		}
 	}
@@ -815,7 +821,9 @@ func (s *State) acceptVote(v *types.Vote, proof bool, now time.Time) error {
 		return nil
 	}
 	s.addVote(v, proof)
-	s.help(v, now)
+	if !proof {
+		s.help(v, now)
+	}
 	return nil
 }
 
@@ -829,10 +837,18 @@ func (s *State) acceptVote(v *types.Vote, proof bool, now time.Time) error {
 //     本节点跳过了中间几轮、手里没有那几轮的票时，靠的是这一条。
 //
 // 每张票都带着投票者的签名，收到的节点逐张验证，转发的节点动不了手脚。
-// 对停在同一轮的节点，每个重发间隔至多转发一次。
+//
+// 转发的量要有个限度：一轮有两倍于验证者个数的票，人人都转发的话，一次就是
+// 验证者个数平方那么多条消息，每条又要被每个节点验一次签名。所以：
+//
+//   - 只有“看上去停在那一轮”的验证者的票才算信号：见过它在更靠后的轮次里发过
+//     消息，这张票就只是迟到的，或者是别人转发来的，不必理会。
+//   - 对停在同一轮的节点，每个重发间隔至多动作一次。自己在那一轮的票每次都补发；
+//     别人的票轮着转发，每次大约 relayFanout 个节点，见 relayTurn。
+//   - 上一轮的预提交不论为哪一轮补发，每个重发间隔至多转发一次。
 func (s *State) help(v *types.Vote, now time.Time) {
 	me, ok := s.me()
-	if !ok || v.Validator == me || v.Round >= s.round {
+	if !ok || v.Validator == me || v.Round >= s.round || s.seenAfter(v.Validator, v.Round) {
 		return
 	}
 	rs := s.rounds[v.Round]
@@ -843,18 +859,59 @@ func (s *State) help(v *types.Vote, now time.Time) {
 		return
 	}
 	rs.lastHelp = now
+	rs.helps++
+	s.resendVotes(v.Round)
+	if !s.relayTurn(me, rs.helps) {
+		return
+	}
 	for _, set := range []*voteSet{rs.prevotes, rs.precommits} {
 		for _, held := range set.all() {
-			s.emit(SendVote{Vote: held})
+			if held.Validator != me {
+				s.emit(SendVote{Vote: held})
+			}
 		}
 	}
-	if prev := s.round - 1; prev != v.Round {
+	if prev := s.round - 1; prev != v.Round && (s.lastJump.IsZero() || now.Sub(s.lastJump) >= s.cfg.Rebroadcast) {
 		if prs := s.rounds[prev]; prs != nil && s.vals.HasQuorum(prs.precommits.total) {
+			s.lastJump = now
 			for _, held := range prs.precommits.all() {
 				s.emit(SendVote{Vote: held})
 			}
 		}
 	}
+}
+
+// seenAfter 报告是否见过一个验证者在比 round 更靠后的轮次里发过消息。
+func (s *State) seenAfter(addr types.Address, round uint32) bool {
+	for r, rs := range s.rounds {
+		if r > round && rs.senders[addr] {
+			return true
+		}
+	}
+	return false
+}
+
+// relayFanout 是每个重发间隔里大约有几个节点转发别人的票。
+const relayFanout = 4
+
+// relayTurn 报告第 n 次为某一轮补发时，轮不轮得到本节点转发别人的票。
+//
+// 验证者不超过 relayFanout 个时每次都转发。再多就分成若干组轮流，组数是验证者
+// 个数除以 relayFanout（向上取整），本节点按自己在验证者集合里的位置错开：
+// 每个间隔大约 relayFanout 个节点在转发，每个节点隔“组数”次轮到一回。
+// 只到了某一个节点的票因此最多晚“组数减一”个重发间隔才被转发出去。
+func (s *State) relayTurn(me types.Address, n int) bool {
+	vals := s.vals.Validators()
+	groups := (len(vals) + relayFanout - 1) / relayFanout
+	if groups <= 1 {
+		return true
+	}
+	for i, v := range vals {
+		if v.Operator == me {
+			return (i+n)%groups == 0
+		}
+	}
+	return false
 }
 
 func (s *State) resendVotes(round uint32) {
@@ -1051,7 +1108,14 @@ func (s *State) stepOnce(now time.Time) bool {
 			}
 			if ready {
 				id := codec.Hash{}
-				if unlocked && s.timely(e.block, now) && s.valid(e) {
+				if !s.timely(e.block, now) {
+					// 换轮也治不好的事，要让运维的人看得见原因。
+					s.emit(FutureBlock{
+						Height: s.height, Round: s.round, Proposer: p.Proposer,
+						Ahead: time.Duration(e.block.Header.TimeMs-now.UnixMilli()) * time.Millisecond,
+						Limit: s.cfg.MaxClockDrift,
+					})
+				} else if unlocked && s.valid(e) {
 					id = p.BlockID
 				}
 				s.vote(types.VotePrevote, id, nil)

@@ -87,7 +87,9 @@ func newEnvParams(t *testing.T, params types.Params, funded, registered []*actor
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &env{t: t, st: st, c: c, gen: gen, proposer: op.addr, cons: cons, now: 2_000}
+	e := &env{t: t, st: st, c: c, gen: gen, proposer: op.addr, cons: cons, now: 2_000}
+	c.clock = func() int64 { return e.now }
+	return e
 }
 
 // commitFor 让唯一的验证者给区块签出提交证书。
@@ -542,6 +544,7 @@ func TestBlockByteLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 	e := &env{t: t, st: st, c: c, gen: gen, proposer: op.addr, cons: cons, now: 2_000}
+	c.clock = func() int64 { return e.now }
 	for _, a := range actors {
 		e.mustSubmit(e.registerTx(a))
 	}

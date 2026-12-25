@@ -7,6 +7,7 @@ package node_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -21,6 +22,7 @@ import (
 	"eondeed/internal/consensus"
 	"eondeed/internal/crypto"
 	"eondeed/internal/engine"
+	"eondeed/internal/mempool"
 	"eondeed/internal/node"
 	"eondeed/internal/p2p"
 	"eondeed/internal/store"
@@ -788,6 +790,11 @@ func TestNetworkFollowerTxsReachValidators(t *testing.T) {
 		}
 		c.obsNet.BroadcastTx(tx.Raw())
 	}
+	// settle 等“连上之后的那一次补发”过去：它在连上 2 秒后进行，每秒检查一次。
+	// 不等的话，200 毫秒一块的链 2 秒内就到了下面要等的高度，交易是被那一次补发
+	// 顺路带过去的，这里要测的“连接一直好着、却没有人再发”就没有测到：
+	// 少了这一步，前两个场景在加重新广播之前的代码上也能通过。
+	settle := func() { time.Sleep(4 * time.Second) }
 
 	// 发送者还没有登记公钥。登记和付款几乎同时广播出去，验证者先收到付款的话，
 	// 验不了它的签名，只能拒绝；登记上链之后没有人再把付款发给它。
@@ -803,6 +810,7 @@ func TestNetworkFollowerTxsReachValidators(t *testing.T) {
 		c.startObserver()
 		c.startAll()
 		c.waitHeight(5, 30*time.Second, c.all()...)
+		settle()
 		// 付款先广播，保证验证者先看到的是它验不了的那一笔。
 		pay := c.pay(from, 1, to, 100)
 		if _, err := c.obsChain.SubmitTx(register.Raw()); err != nil {
@@ -833,6 +841,7 @@ func TestNetworkFollowerTxsReachValidators(t *testing.T) {
 		time.Sleep(8 * time.Second)
 		c.startAll()
 		c.waitHeight(10, 30*time.Second, c.all()...)
+		settle()
 		if c.m[0].node.Chain.Pool().Get(second.ID()) != nil {
 			t.Fatal("场景没有搭起来：验证者已经有序号靠后的那一笔了")
 		}
@@ -876,9 +885,12 @@ func TestNetworkFollowerTxsReachValidators(t *testing.T) {
 // 锁定区块的提议者没回来时，其余节点要靠自己记下的区块正文把它重新提出来。
 // 各种锁的状态由共识仿真测试逐一构造，这里是在真实的网络和存储上走一遍。
 //
-// 每一轮停下之前提交一笔交易，让正在进行的区块不是空的。这笔交易不一定能确认：
-// 交易池只在内存里，四个节点一起停下时它如果还没进一个被锁定的区块，就丢了。
-// 所以这里不要求它们都确认，只要求各节点对确认了几笔的结论一致。
+// 每一轮停下之前提交一笔交易，让正在进行的区块不是空的。这笔交易不一定在这一轮
+// 里确认：交易池只在内存里，四个验证者一起停下时它如果还没进一个被锁定的区块，
+// 验证者这边就没有它了。只跟随的那个节点没有停，它的交易池里还留着，过后会重新
+// 广播（先是连上之后的那次补发，再是“有空位却没被带上”的重新广播），所以它可能
+// 在后面某一轮才确认，也可能在下一轮提交的那一刻正好已经回到这个节点的交易池里。
+// 所以这里不要求它们都确认，只要求各节点在同一个高度上对确认了几笔的结论一致。
 func TestNetworkAllRestartOneMissing(t *testing.T) {
 	c := newCluster(t, 4)
 	c.startAll()
@@ -892,12 +904,28 @@ func TestNetworkAllRestartOneMissing(t *testing.T) {
 		}
 		return acc.Nonce
 	}
+	nonceAtHeight := func(i int, height uint64) uint64 {
+		view, err := c.m[i].node.Chain.ViewAt(height)
+		if err != nil {
+			t.Fatalf("读节点 %d 在高度 %d 的状态: %v", i, height, err)
+		}
+		acc, err := view.Account(alice.Address)
+		if err != nil {
+			t.Fatalf("读节点 %d 上的账户: %v", i, err)
+		}
+		return acc.Nonce
+	}
 
 	for cycle := 0; cycle < 4; cycle++ {
 		missing := cycle
-		// 上一轮的交易可能没确认，序号以链上的为准。
+		// 上一轮的交易可能没确认，序号以链上的为准。那样的话这一笔和上一轮的那一笔
+		// 逐字节相同；它如果刚由只跟随的节点重新广播回来，已经在这个节点的交易池里，
+		// 这一轮要的东西（一笔等着打包的交易）也就有了。
 		tx := c.pay(alice, nonceAt((cycle+1)%4), bob.Address, types.UnitsPerRWC)
-		if _, err := c.m[(cycle+1)%4].node.SubmitTx(tx.Raw()); err != nil {
+		switch _, err := c.m[(cycle+1)%4].node.SubmitTx(tx.Raw()); {
+		case errors.Is(err, mempool.ErrKnown):
+			t.Logf("第 %d 轮：上一轮没确认的那一笔已经回到节点 %d 的交易池里，不必再提交", cycle, (cycle+1)%4)
+		case err != nil:
 			t.Fatalf("第 %d 轮提交交易: %v", cycle, err)
 		}
 		// 等到有节点锁定了区块再一起停：这时区块得到了足够的预投票，还没有确认。
@@ -937,12 +965,14 @@ func TestNetworkAllRestartOneMissing(t *testing.T) {
 	c.waitHeight(target, 60*time.Second, c.all()...)
 	c.checkChains(target)
 	c.noEquivocation()
-	confirmed := nonceAt(0)
+	// 在同一个高度上比：还没确认的交易随时可能由只跟随的节点重新广播回来、在某个
+	// 节点上先一步确认，各节点当前的序号不一定是同一时刻的。
+	confirmed := nonceAtHeight(0, target)
 	for i := range c.m {
-		if got := nonceAt(i); got != confirmed {
-			t.Fatalf("节点 0 上确认了 %d 笔交易，节点 %d 上是 %d 笔", confirmed, i, got)
+		if got := nonceAtHeight(i, target); got != confirmed {
+			t.Fatalf("高度 %d 上，节点 0 确认了 %d 笔交易，节点 %d 是 %d 笔", target, confirmed, i, got)
 		}
 	}
-	t.Logf("四笔交易里确认了 %d 笔", confirmed)
+	t.Logf("到高度 %d 为止，四笔交易里确认了 %d 笔", target, confirmed)
 	c.stopAll()
 }
