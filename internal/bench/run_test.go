@@ -12,6 +12,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -387,6 +389,117 @@ func TestRunLostRequestIsUnknown(t *testing.T) {
 	}
 	if s.Rejected != 0 || s.Accepted != 0 || s.TimedOut != 0 || s.Confirmed != 0 {
 		t.Fatalf("不应当算成被拒绝或者被接受：%d、%d、%d、%d", s.Rejected, s.Accepted, s.TimedOut, s.Confirmed)
+	}
+}
+
+// frozenStatus 是放在节点前面的一层转发：链状态永远答第一次问到的那一份，
+// 看上去像一个停在原地、不再跟进的节点。别的请求照常转发。
+func frozenStatus(t *testing.T, real string) string {
+	t.Helper()
+	var mu sync.Mutex
+	var first []byte
+	proxy := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+		data, _ := io.ReadAll(req.Body)
+		var q struct{ Method string }
+		_ = json.Unmarshal(data, &q)
+		mu.Lock()
+		cached := first
+		mu.Unlock()
+		if q.Method == rpc.MethodStatus && cached != nil {
+			_, _ = rw.Write(cached)
+			return
+		}
+		resp, err := http.Post(real, "application/json", bytes.NewReader(data))
+		if err != nil {
+			http.Error(rw, err.Error(), http.StatusBadGateway)
+			return
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		if q.Method == rpc.MethodStatus {
+			mu.Lock()
+			first = body
+			mu.Unlock()
+		}
+		_, _ = rw.Write(body)
+	}))
+	t.Cleanup(proxy.Close)
+	return proxy.URL
+}
+
+// 提交的答复丢了，交易进了区块，可是提交它的那个节点到运行结束也没有跟到那个
+// 高度。它和得到了答复的交易一样算：节点收下了，没有等到确认。不算结果未知。
+func TestRunLostReplyOnLaggingNode(t *testing.T) {
+	spec := smallSpec(0, 0)
+	spec.Lanes = 2
+	spec.Txs = 6
+	w := mustGenerate(t, spec)
+	real := startNode(t, w, 100*time.Millisecond)
+	lagging := frozenStatus(t, lostReplies(t, real, true))
+	res, err := Run(context.Background(), w, RunConfig{
+		RPC: []string{real, lagging}, DistinctNodes: true, Rate: 4, Duration: time.Second, Drain: 500 * time.Millisecond, Poll: 10 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := res.Summary
+	// 两条序列各发出一笔：后一个节点不跟进，区块到不了“所有节点都确认”，序列都在等。
+	if s.Sent != 2 || s.LostReplies != 1 {
+		t.Fatalf("场景没有搭起来：发出 %d 笔，答复丢失 %d 次", s.Sent, s.LostReplies)
+	}
+	for _, tx := range res.Txs {
+		if tx.Height == 0 {
+			t.Fatalf("场景没有搭起来：第 %d 笔没有进区块", tx.Seq)
+		}
+	}
+	if s.Unknown != 0 || s.DeadLanes != 0 {
+		t.Fatalf("交易已经在区块里，不是结果未知：未知 %d，停下的序列 %d", s.Unknown, s.DeadLanes)
+	}
+	if s.Accepted != 2 || s.Confirmed != 1 || s.TimedOut != 1 || s.Rejected != 0 {
+		t.Fatalf("应当是接受 2、确认 1、超时 1、拒绝 0，实际 %d、%d、%d、%d", s.Accepted, s.Confirmed, s.TimedOut, s.Rejected)
+	}
+}
+
+// 一条序列发完了，另一条的提交没有得到答复、交易也一直没有出现：窗口结束时没有
+// 哪条序列还能再发，负载其实已经发完，要如实标出来。
+func TestRunExhaustedWithStuckLane(t *testing.T) {
+	spec := smallSpec(0, 0)
+	spec.Lanes = 2
+	spec.Txs = 6
+	w := mustGenerate(t, spec)
+	real := startNode(t, w, 100*time.Millisecond)
+	var passed atomic.Int32
+	// 同一个节点的另一个入口：经过它的提交到不了节点，别的请求照常。
+	other := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+		data, _ := io.ReadAll(req.Body)
+		var q struct{ Method string }
+		_ = json.Unmarshal(data, &q)
+		if q.Method == rpc.MethodSubmit {
+			passed.Add(1)
+			return
+		}
+		resp, err := http.Post(real, "application/json", bytes.NewReader(data))
+		if err != nil {
+			http.Error(rw, err.Error(), http.StatusBadGateway)
+			return
+		}
+		defer resp.Body.Close()
+		_, _ = io.Copy(rw, resp.Body)
+	}))
+	t.Cleanup(other.Close)
+	res, err := Run(context.Background(), w, RunConfig{
+		RPC: []string{real, other.URL}, DistinctNodes: true, Duration: 2 * time.Second, Drain: 300 * time.Millisecond, Poll: 10 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := res.Summary
+	if passed.Load() != 1 || s.Sent != 4 || s.Confirmed != 3 || s.Unknown != 1 || s.LostReplies != 1 || s.DeadLanes != 1 {
+		t.Fatalf("场景没有搭起来：一条序列应当发完 3 笔并确认，另一条发出 1 笔后停下。实际发出 %d、确认 %d、未知 %d、答复丢失 %d、停下 %d",
+			s.Sent, s.Confirmed, s.Unknown, s.LostReplies, s.DeadLanes)
+	}
+	if !s.WorkloadExhausted {
+		t.Fatal("没有哪条序列还能再发，应当标出负载已经发完")
 	}
 }
 

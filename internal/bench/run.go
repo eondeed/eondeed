@@ -104,6 +104,7 @@ type runner struct {
 	outstanding int // 已被节点接受（或者可能已被接受）、还没在所有节点上确认的笔数
 	deadLanes   int
 	lostReplies int // 没有得到答复的提交次数
+	lostOpen    int // 其中那一笔到现在还没有在所有节点上确认的：它所在的序列在等
 
 	blocks     map[uint64]*blockState
 	base       uint64 // 运行开始时各节点链头的最小值
@@ -374,7 +375,10 @@ func (r *runner) dispatch(ctx context.Context, jobs chan<- int, measureFrom, mea
 	for sent := 0; ; {
 		if r.cfg.Rate > 0 {
 			due := r.start.Add(time.Duration(float64(sent) / r.cfg.Rate * float64(time.Second)))
-			if !due.Before(end) || !sleepUntil(ctx, due) {
+			if !due.Before(end) {
+				return starved, r.spent(finished, lanes)
+			}
+			if !sleepUntil(ctx, due) {
 				return starved, false
 			}
 		}
@@ -389,13 +393,13 @@ func (r *runner) dispatch(ctx context.Context, jobs chan<- int, measureFrom, mea
 			select {
 			case lane = <-r.ready:
 			case <-stop.C:
-				return starved, false
+				return starved, r.spent(finished, lanes)
 			case <-ctx.Done():
 				return starved, false
 			}
 		}
 		if !time.Now().Before(end) {
-			return starved, false
+			return starved, r.spent(finished, lanes)
 		}
 		g := lane + r.laneNext[lane]*lanes
 		if g >= len(r.w.Entries) {
@@ -412,6 +416,15 @@ func (r *runner) dispatch(ctx context.Context, jobs chan<- int, measureFrom, mea
 			return starved, false
 		}
 	}
+}
+
+// spent 在窗口结束时判断负载是不是其实已经发完了：有序列发完了，其余的都停着，
+// 不会再发。停着的有两种：交易被节点拒绝的；提交没有得到答复、那一笔到现在也没有
+// 确认的。后一种在运行中途不算停下（它可能马上就确认），所以只在窗口结束时看。
+func (r *runner) spent(finished, lanes int) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return finished > 0 && finished+r.deadLanes+r.lostOpen >= lanes
 }
 
 func (r *runner) dead() int {
@@ -469,6 +482,9 @@ func (r *runner) submit(g int) {
 		return
 	}
 	r.outstanding++
+	if st.lost {
+		r.lostOpen++
+	}
 }
 
 type observation struct {
@@ -576,6 +592,9 @@ func (r *runner) observe(o observation) {
 			st.doneAll = true
 			if st.acked && st.err == "" {
 				r.outstanding--
+				if st.lost {
+					r.lostOpen--
+				}
 				r.ready <- int(r.w.Entries[g].Lane)
 			}
 		}

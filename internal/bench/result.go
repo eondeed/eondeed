@@ -97,9 +97,11 @@ type Summary struct {
 	TimedOut  int     `json:"timed_out"`
 	SentTPS   float64 `json:"sent_tps"`
 	// LostReplies 是提交请求没有得到答复的笔数：连接断了，或者答复读不出来。
-	// 这样的交易不算被拒绝。之后在区块里看到了，按被接受并确认算；到运行结束
-	// 也没看到，记在 Unknown 里：不知道节点收到了没有。
-	// LostReplies 不为 0 的运行，发送端和节点之间的连接出过问题，结果要慎用。
+	// 它数的是整个运行，预热和窗口之后的也在内：不为 0 就说明发送端和节点之间的
+	// 连接出过问题，结果要慎用。
+	// 这样的交易不算被拒绝。之后在区块里看到了，和得到了答复的一样算（被接受；
+	// 提交它的节点也确认了就算确认，否则算超时）。到运行结束哪个节点的区块里都
+	// 没有它，窗口内发出的记在 Unknown 里：不知道节点收到了没有。
 	LostReplies int `json:"lost_replies"`
 	Unknown     int `json:"unknown"`
 	// RejectRate 是被节点拒绝的占已发出的比例，TimeoutRate 是被接受但到运行
@@ -278,6 +280,7 @@ func (r *runner) result(params types.Params, validators int, before, after []rpc
 		DrainS:         cfg.Drain.Seconds(),
 		PollMs:         ms(cfg.Poll),
 		DeadLanes:      r.deadLanes,
+		LostReplies:    r.lostReplies,
 		Env:            currentEnv(),
 	}
 	if s.Labels == nil {
@@ -419,13 +422,10 @@ func (r *runner) result(params types.Params, validators int, before, after []rpc
 		}
 		if measured {
 			s.Sent++
-			if st.lost {
-				s.LostReplies++
-			}
 			switch {
 			case st.err != "":
 				s.Rejected++
-			case st.lost && rec.ConfirmMs < 0:
+			case st.lost && st.height == 0:
 				s.Unknown++
 			case rec.ConfirmMs < 0:
 				s.Accepted++

@@ -118,6 +118,13 @@ func runRun(args []string) error {
 		s.Blocks, s.EmptyBlocks, s.LaterRoundBlock, s.AvgBlockTxs, s.AvgBlockBytes, 100*s.AvgFill, 100*s.CommitShare)
 	fmt.Printf("节点        平均占用 %.2f 个核，节点间发出 %.2f Mbit/s；每笔交易 %.0f 字节流量、%.2f 毫秒验签\n",
 		s.CPUCoresMean, s.P2POutMbpsMean, s.P2POutPerTx, s.TxVerifyMsPerTx)
+	if s.LostReplies > 0 {
+		fmt.Printf("注意        有 %d 次提交没有得到节点的答复，其中窗口内发出、到结束也没有在区块里出现的 %d 笔（结果未知）。\n"+
+			"            发送端和节点之间的连接出过问题，这次的结果要慎用\n", s.LostReplies, s.Unknown)
+	}
+	if s.DeadLanes > 0 {
+		fmt.Printf("注意        有 %d 条序列中途停下了（交易被拒绝，或者提交没有得到答复、到结束也没有确认），发送量因此偏低\n", s.DeadLanes)
+	}
 	if s.WorkloadExhausted {
 		fmt.Println("注意        负载在窗口结束前就发完了，吞吐和发送速率偏低。生成负载时把 --txs 调大")
 	}
