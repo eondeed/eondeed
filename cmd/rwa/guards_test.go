@@ -21,6 +21,7 @@ import (
 	"eondeed/internal/material"
 	"eondeed/internal/rpc"
 	"eondeed/internal/types"
+	"eondeed/internal/wallet"
 )
 
 // answer 以节点的名义答复一个请求，请求不交给节点。
@@ -415,15 +416,15 @@ type failingWriter struct{}
 
 func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("标准输出已经关闭") }
 
-// 文本回执写不出去时，调用者没有拿到结果：命令要报错，记录要留着。重新执行
-// 同样的命令得到的还是这一笔。
-func TestTextReceiptFailureKeepsRecord(t *testing.T) {
-	for _, wait := range []bool{false, true} {
-		name := "不等确认"
-		if wait {
-			name = "等确认"
-		}
-		t.Run(name, func(t *testing.T) {
+// 回执写不出去时，调用者没有拿到结果：命令要报错并说清是哪一笔，记录要留着。
+// 重新执行同样的命令得到的还是这一笔。
+func TestReceiptFailureKeepsRecord(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		wait, json bool
+	}{{"文本，不等确认", false, false}, {"文本，等确认", true, false}, {"JSON，不等确认", false, true}} {
+		wait := tc.wait
+		t.Run(tc.name, func(t *testing.T) {
 			e := newWalletEnv(t)
 			n := e.node()
 			e.ap.rpcURL = n.url
@@ -432,14 +433,18 @@ func TestTextReceiptFailureKeepsRecord(t *testing.T) {
 			if wait {
 				cmd = append(cmd, "--wait")
 			}
-			e.ap.jsonOut, e.ap.stdout = false, failingWriter{}
-			if _, err := e.run("pay", cmd...); !isSubmitted(err) || !strings.Contains(err.Error(), "回执没能写到标准输出") {
-				t.Fatalf("回执写不出去应当报错，实际 %v", err)
+			e.ap.jsonOut, e.ap.stdout = tc.json, failingWriter{}
+			_, err := e.run("pay", cmd...)
+			if !isSubmitted(err) || !strings.Contains(err.Error(), "回执没能写到标准输出") {
+				t.Fatalf("回执写不出去应当报错，并说明交易已经被收下，实际 %v", err)
 			}
 			if e.pendingCount() != 1 {
 				t.Fatalf("回执没有交到调用者手里，记录应当留着，实际 %d 条", e.pendingCount())
 			}
 			id := mustPendingID(t, e)
+			if !strings.Contains(err.Error(), id) {
+				t.Fatalf("错误里应当有交易 ID %s，实际 %v", id, err)
+			}
 			n.mine()
 			e.ap.jsonOut, e.ap.stdout = true, nil
 			if done := e.mustRun("pay", cmd...); done["txid"] != id || done["status"] != rpc.TxConfirmed {
@@ -455,10 +460,12 @@ func TestTextReceiptFailureKeepsRecord(t *testing.T) {
 
 // 结果未知的签发，重发之前资料包的密文坏了：文件还是合法的 JSON，声明的承诺也
 // 没变，只有实际打开才查得出来。重发会让一张资料再也打不开的仓单上链，所以不发。
+// 附件坏了也一样。
 func TestResendIssueOpensPackage(t *testing.T) {
 	e := newWalletEnv(t)
 	n, l := e.lossyNode()
-	issue := []string{"issue", "--from", "alice", "--holder", "alice", "--days", "365", "--doc", e.writeDoc("doc.json", `{"qty":20}`)}
+	issue := []string{"issue", "--from", "alice", "--holder", "alice", "--days", "365", "--doc", e.writeDoc("doc.json", `{"qty":20}`),
+		"--file", e.writeDoc("bill.txt", "一个附件")}
 	l.submitArrives.Store(false)
 	l.cutAtSubmit.Store(true)
 	if _, err := e.run("asset", issue...); err == nil {
@@ -492,6 +499,26 @@ func TestResendIssueOpensPackage(t *testing.T) {
 		}
 		if e.pendingCount() != 1 {
 			t.Fatalf("rwa %s 之后记录应当还在，实际 %d 条", cmd[0], e.pendingCount())
+		}
+	}
+
+	// 正文完好、只坏了一个附件，也不重发。
+	if err := os.WriteFile(pkgs[0], intact, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if pkg, err = material.LoadPackage(pkgs[0]); err != nil {
+		t.Fatal(err)
+	}
+	pkg.Files[0][0] ^= 1
+	if err := pkg.Save(pkgs[0]); err != nil {
+		t.Fatal(err)
+	}
+	for _, cmd := range [][]string{append([]string{"asset"}, issue...), {"tx", "resend", id}} {
+		if _, err := e.run(cmd[0], cmd[1:]...); err == nil || !strings.Contains(err.Error(), "bill.txt") {
+			t.Fatalf("rwa %s：附件坏了时不应当重发，实际 %v", cmd[0], err)
+		}
+		if count, _ := n.chain.Pool().Stats(); count != 0 || e.pendingCount() != 1 {
+			t.Fatalf("rwa %s：附件坏了的签发不应当发出去，记录应当还在：交易池 %d 笔，记录 %d 条", cmd[0], count, e.pendingCount())
 		}
 	}
 
@@ -620,34 +647,60 @@ func TestInternalErrorIsNotRejection(t *testing.T) {
 		}
 	})
 
-	t.Run("交易没有到节点", func(t *testing.T) {
+	// 限流的答复不带请求 ID，看不出说的是不是这次提交，和内部错误一样处理。
+	for name, code := range map[string]int{"内部错误": rpc.CodeInternal, "限流": rpc.CodeRateLimited} {
+		t.Run("交易没有到节点，"+name, func(t *testing.T) {
+			e := newWalletEnv(t)
+			n := e.node()
+			var refused atomic.Int32
+			e.ap.rpcURL = e.gate(n, func(method string, w http.ResponseWriter, data []byte) bool {
+				if method != rpc.MethodSubmit || refused.Add(1) > 1 {
+					return false
+				}
+				if code == rpc.CodeRateLimited {
+					data = nil // refuse 从请求里取 ID，没有请求就不带 ID。
+				}
+				(&lossy{}).refuse(w, data, code, name)
+				return true
+			})
+			var unknown *unknownResult
+			if _, err := e.run("asset", issueArgs(e)...); !errors.As(err, &unknown) {
+				t.Fatalf("应当按结果未知处理，实际 %v", err)
+			}
+			if len(packages(e)) != 1 || e.pendingCount() != 1 {
+				t.Fatalf("结果未知时资料包和记录都应当留着：资料包 %v，记录 %d 条", packages(e), e.pendingCount())
+			}
+			// 再执行一次：原样重发那一笔，沿用它的资料包。
+			receipt := e.mustRun("asset", issueArgs(e)...)
+			if receipt["package"] != packages(e)[0] || len(packages(e)) != 1 {
+				t.Fatalf("重新执行应当沿用原来的资料包: %v", receipt)
+			}
+		})
+	}
+
+	// 网关把两个请求的答复弄混了：这次提交其实成功了，拿到的却是给别的请求的拒绝。
+	t.Run("拒绝是给别的请求的", func(t *testing.T) {
 		e := newWalletEnv(t)
 		n := e.node()
-		var refused atomic.Int32
+		real := rpc.NewServer(n.chain, 0, nil)
 		e.ap.rpcURL = e.gate(n, func(method string, w http.ResponseWriter, data []byte) bool {
-			if method != rpc.MethodSubmit || refused.Add(1) > 1 {
+			if method != rpc.MethodSubmit {
 				return false
 			}
-			(&lossy{}).refuse(w, data, rpc.CodeInternal, "内部错误")
+			req, _ := http.NewRequest(http.MethodPost, "/", bytes.NewReader(data))
+			real.ServeHTTP(discard{}, req)
+			(&lossy{}).refuse(w, []byte(`{"id":987654}`), rpc.CodeTxRejected, "交易池已满")
 			return true
 		})
-		var unknown *unknownResult
-		if _, err := e.run("asset", issueArgs(e)...); !errors.As(err, &unknown) {
-			t.Fatalf("内部错误应当按结果未知处理，实际 %v", err)
-		}
-		if len(packages(e)) != 1 || e.pendingCount() != 1 {
-			t.Fatalf("结果未知时资料包和记录都应当留着：资料包 %v，记录 %d 条", packages(e), e.pendingCount())
-		}
-		// 再执行一次：原样重发那一笔，沿用它的资料包。
 		receipt := e.mustRun("asset", issueArgs(e)...)
-		if receipt["package"] != packages(e)[0] || len(packages(e)) != 1 {
-			t.Fatalf("重新执行应当沿用原来的资料包: %v", receipt)
+		if len(packages(e)) != 1 || receipt["package"] != packages(e)[0] {
+			t.Fatalf("交易已经在交易池里，资料包不能删: %v", packages(e))
 		}
 	})
 
 	// 真正的拒绝照旧清理：这笔交易没有进过任何节点，为它新建的资料包没有用处。
 	t.Run("节点明确拒绝", func(t *testing.T) {
-		for _, code := range []int{rpc.CodeTxRejected, rpc.CodeRateLimited, rpc.CodeInvalidParams} {
+		for _, code := range []int{rpc.CodeTxRejected, rpc.CodeInvalidParams} {
 			e := newWalletEnv(t)
 			n := e.node()
 			e.ap.rpcURL = e.gate(n, func(method string, w http.ResponseWriter, data []byte) bool {
@@ -739,10 +792,10 @@ func TestLegacyRecordKeptAfterReport(t *testing.T) {
 	}
 }
 
-// 记录里另存的发送者、序号、类型与它保存的交易对不上：记录坏了。不能当它不存在
-// （按发送者找记录时漏掉它，同一个请求就会另造一笔），要停下来。
+// 记录里另存的发送者、序号、类型、请求与它保存的交易对不上：记录坏了。不能当它
+// 不存在（按发送者或者请求找记录时漏掉它，同一个请求就会另造一笔），要停下来。
 func TestRecordFieldsMustMatchTx(t *testing.T) {
-	for _, field := range []string{"sender", "nonce", "type"} {
+	for _, field := range []string{"sender", "nonce", "type", "intent"} {
 		t.Run(field, func(t *testing.T) {
 			e := newWalletEnv(t)
 			n, l := e.lossyNode()
@@ -769,6 +822,8 @@ func TestRecordFieldsMustMatchTx(t *testing.T) {
 				rec["nonce"] = 7
 			case "type":
 				rec["type"] = "register"
+			case "intent":
+				rec["intent"] = intentOf("pay", dest, 1001)
 			}
 			if data, err = json.Marshal(rec); err != nil {
 				t.Fatal(err)
@@ -784,5 +839,114 @@ func TestRecordFieldsMustMatchTx(t *testing.T) {
 				t.Fatalf("同一个请求只应当付一次，收款方实际收到 %d", got)
 			}
 		})
+	}
+}
+
+// 每种交易的请求标识都能对照交易本身查出不符，自己造出来的都相符。
+func TestIntentMatchesTx(t *testing.T) {
+	e := newWalletEnv(t)
+	fees := wallet.FeeInputs{BaseFee: e.gen.Params.BaseFee, RegisterFee: e.gen.Params.RegisterFee}
+	to, id, doc := types.Address{7}, codec.Hash{8}, docDigest([]byte("资料"))
+	must := func(tx *types.Tx, err error) *types.Tx {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tx
+	}
+	algs := types.TierSingle.Algs()
+	txs := []struct {
+		tx     *types.Tx
+		intent string
+	}{
+		{must(e.acc.Register("wallet-test", 0, fees)), intentOf("register")},
+		{must(e.acc.Pay("wallet-test", 0, to, 5, fees)), intentOf("pay", to, 5)},
+		{must(e.acc.Issue("wallet-test", 0, types.IssuePayload{Holder: to, RetentionDays: 9}, algs, fees)), intentOf("issue", to, uint(9), doc)},
+		{must(e.acc.Transfer("wallet-test", 0, types.TransferPayload{AssetID: id, To: to}, algs, fees)), intentOf("transfer", id, to)},
+		{must(e.acc.Redeem("wallet-test", 0, types.RedeemPayload{AssetID: id}, algs, fees)), intentOf("redeem", id)},
+	}
+	for i, a := range txs {
+		for j, b := range txs {
+			if got := intentMatches(b.intent, a.tx); got != (i == j) {
+				t.Errorf("%s 交易与请求 %q：相符 = %t", a.tx.Body.Type, b.intent, got)
+			}
+		}
+	}
+	for _, bad := range []string{intentOf("issue", to, 8, doc), intentOf("issue", to, 9), intentOf("issue", to, 9, "abc"), ""} {
+		if intentMatches(bad, txs[2].tx) {
+			t.Errorf("签发交易不应当与请求 %q 相符", bad)
+		}
+	}
+}
+
+// 签发的记录缺了资料包的位置：不知道资料包还在不在，不能重发。
+func TestResendIssueNeedsPackagePath(t *testing.T) {
+	e := newWalletEnv(t)
+	n, l := e.lossyNode()
+	issue := []string{"issue", "--from", "alice", "--holder", "alice", "--days", "365", "--doc", e.writeDoc("doc.json", `{"qty":20}`)}
+	l.submitArrives.Store(false)
+	l.cutAtSubmit.Store(true)
+	if _, err := e.run("asset", issue...); err == nil {
+		t.Fatal("应当报告结果未知")
+	}
+	l.restore()
+	recs, err := e.ap.listPending()
+	if err != nil || len(recs) != 1 {
+		t.Fatalf("记录应当有一条: %d 条，%v", len(recs), err)
+	}
+	recs[0].Fields = nil
+	if err := e.ap.writePending(recs[0]); err != nil {
+		t.Fatal(err)
+	}
+	for _, cmd := range [][]string{append([]string{"asset"}, issue...), {"tx", "resend", recs[0].TxID.String()}} {
+		if _, err := e.run(cmd[0], cmd[1:]...); err == nil || !strings.Contains(err.Error(), "没有写资料包在哪里") {
+			t.Fatalf("rwa %s：不知道资料包在哪里时不应当重发，实际 %v", cmd[0], err)
+		}
+		if count, _ := n.chain.Pool().Stats(); count != 0 {
+			t.Fatalf("rwa %s 把资料包下落不明的签发交易发了出去", cmd[0])
+		}
+	}
+}
+
+// 签发被拒绝时只删这次生成的资料包。等节点答复的时候，那个位置上换成了另一张
+// 已确认仓单唯一的资料包，不能跟着删掉。
+func TestRejectedIssueKeepsSwappedInPackage(t *testing.T) {
+	e := newWalletEnv(t)
+	n := e.node()
+	e.ap.rpcURL = n.url
+	issue := func(doc string, more ...string) []string {
+		return append([]string{"issue", "--from", "alice", "--holder", "alice", "--days", "365", "--doc", doc}, more...)
+	}
+	sent := e.mustRun("asset", issue(e.writeDoc("a.json", `{"qty":1}`))...)
+	n.mine()
+	only, _ := sent["package"].(string)
+	out := filepath.Join(t.TempDir(), "b.pkg.json")
+	swap := true
+	e.ap.rpcURL = e.gate(n, func(method string, w http.ResponseWriter, data []byte) bool {
+		if method != rpc.MethodSubmit {
+			return false
+		}
+		if swap {
+			if err := os.Rename(only, out); err != nil {
+				t.Error(err)
+			}
+		}
+		(&lossy{}).refuse(w, data, rpc.CodeTxRejected, "交易池已满")
+		return true
+	})
+	b := e.writeDoc("b.json", `{"qty":2}`)
+	if _, err := e.run("asset", issue(b, "--out", out)...); !isRejected(err) {
+		t.Fatalf("应当报告被拒绝，实际 %v", err)
+	}
+	e.mustRun("doc", "verify", "--package", out, "--as", "alice")
+
+	// 没有被换掉的，照旧清理。
+	swap = false
+	own := filepath.Join(t.TempDir(), "own.pkg.json")
+	if _, err := e.run("asset", issue(b, "--out", own)...); !isRejected(err) {
+		t.Fatalf("应当报告被拒绝，实际 %v", err)
+	}
+	if _, err := os.Stat(own); !os.IsNotExist(err) {
+		t.Fatalf("被拒绝的签发不应当留下它自己的资料包: %v", err)
 	}
 }

@@ -136,6 +136,21 @@ func (a *app) savePackage(pkg *material.Package, id codec.Hash) (string, error) 
 	return alt, nil
 }
 
+// removePackage 删掉这次签发生成、没有用上的资料包 pkg，它当时存在 path。
+//
+// 等节点答复的时候，path 上可能已经换成了别的文件，比如另一张仓单唯一的资料包。
+// 所以先看它是不是这一份：盐是随机的，两次签发的承诺不会相同。不是就不动它。
+func removePackage(path string, pkg *material.Package) {
+	h, err := material.LoadHeader(path)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+	case err != nil || h.AssetID != pkg.AssetID || h.Commitment != pkg.Commitment:
+		fmt.Fprintf(os.Stderr, "注意：%s 已经不是这次签发生成的资料包，没有删除它。\n", path)
+	default:
+		_ = os.Remove(path)
+	}
+}
+
 func (a *app) assetIssue(args []string) error {
 	fs := flag.NewFlagSet("asset issue", flag.ExitOnError)
 	from := fs.String("from", "", "发行人账户名")
@@ -188,10 +203,9 @@ func (a *app) assetIssue(args []string) error {
 	if err != nil {
 		return err
 	}
-	// 附件的 SHA3-384 在资料里，所以换了附件也算不同的请求。
 	// 同一份资料、同一个持有人、同样的天数算同一个请求。上一次发出后结果未知时，
 	// 接着处理那一笔（连同它的资料包），不另造一张仓单。
-	intent := intentOf("issue", holderAddr, *days, codec.Sum("rwa/wallet/intent", doc))
+	intent := intentOf("issue", holderAddr, *days, docDigest(doc))
 	// kept 是这一次新建、已经随交易发出去的资料包。
 	kept := ""
 	err = a.transact(acc.Address, intent, *wait, *fresh, *tip, func(ctx *txContext) (*draft, error) {
@@ -262,8 +276,8 @@ func (a *app) assetIssue(args []string) error {
 				{"files", "附件个数  ", len(files)},
 				{"package", "资料包    ", path},
 			},
-			// 这笔交易没有进过任何节点。path 是这一次新建的文件，没有用处了。
-			discard: func() { _ = os.Remove(path); kept = "" },
+			// 这笔交易没有进过任何节点，为它准备的资料包没有用处了。
+			discard: func() { removePackage(path, pkg); kept = "" },
 		}, nil
 	})
 	var unknown *unknownResult
@@ -287,20 +301,24 @@ func isSubmitted(err error) bool {
 
 // isRejected 报告错误是不是说明节点确定没有收下这次提交的交易。
 //
-// 只认三种错误码：交易被拒绝、限流、参数无效。这三种节点都是在处理交易之前
-// 答的，交易没有进交易池。连接中断、响应读不出来不算，别的错误码也不算：
-// “内部错误”说的是节点（或者它前面的网关）自己出了问题，交易收没收下并不知道。
-// 把它当成拒绝，就会删掉一笔其实已经在交易池里的交易的记录和它的资料包。
+// 只认两种错误码：交易被拒绝、参数无效。这两种节点都是在处理交易之前答的，交易
+// 没有进交易池，而且答复里的请求 ID 对得上这次提交（对不上的，rpc.Client 不当成
+// 节点的错误）。连接中断、响应读不出来不算，别的错误码也不算：“内部错误”说的是
+// 节点（或者它前面的网关）自己出了问题，交易收没收下并不知道。把它当成拒绝，就会
+// 删掉一笔其实已经在交易池里的交易的记录和它的资料包。
 //
-// 钱包只能按错误码判断。节点前面的网关如果在转发之后自己合成这三种错误码，
-// 钱包分辨不出来。
+// 限流也不算。它的答复不带请求 ID，看不出说的是不是这次提交；按结果未知处理，记录
+// 和资料包留着，稍后重新执行同样的命令就把这一笔原样重发。
+//
+// 钱包只能按错误码判断。节点前面的网关如果在转发之后自己合成这两种错误码、又填上
+// 了正确的请求 ID，钱包分辨不出来。
 func isRejected(err error) bool {
 	var rpcErr *rpc.Error
 	if !errors.As(err, &rpcErr) {
 		return false
 	}
 	switch rpcErr.Code {
-	case rpc.CodeTxRejected, rpc.CodeRateLimited, rpc.CodeInvalidParams:
+	case rpc.CodeTxRejected, rpc.CodeInvalidParams:
 		return true
 	}
 	return false

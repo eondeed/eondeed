@@ -23,6 +23,18 @@ func idText(raw json.RawMessage) string {
 	return string(raw)
 }
 
+// noID 报告答复里是不是没有 id：缺这一项，或者写着 null。
+func noID(raw json.RawMessage) bool {
+	r := bytes.TrimSpace(raw)
+	return len(r) == 0 || bytes.Equal(r, []byte("null"))
+}
+
+// withoutID 报告一种错误是不是本来就不带 id：答的时候还没有读到请求，或者请求读不
+// 出来。限流的答复可能是节点给的，也可能是它前面的 nginx 给的，两者都不看请求。
+func withoutID(code int) bool {
+	return code == CodeRateLimited || code == CodeParse || code == CodeInvalidRequest
+}
+
 // Client 是 JSON-RPC 客户端。
 type Client struct {
 	url  string
@@ -46,11 +58,14 @@ func NewClient(url string) *Client {
 
 // Call 调用一个方法并把结果解到 result。节点返回的错误以 *Error 形式返回。
 //
-// 只有两种答复算数：一个错误对象，或者一份对得上这次请求的结果。别的都按
-// “没有得到答复”处理，返回普通的错误：HTTP 状态不是 2xx 却带着结果，答复的 id
-// 不是这次请求的，要结果而结果是空的。节点自己不会这样答；会这样答的是出了故障
-// 的网关或代理，那时请求有没有到节点是不知道的。调用方对“不知道”都有相应的
-// 处理（钱包把交易留着再查），把这样的答复当成成功就绕过了它。
+// 只有对得上这次请求的答复才算数，结果和错误都一样。别的都按“没有得到答复”处理，
+// 返回普通的错误：答复的 id 不是这次请求的，HTTP 状态不是 2xx 却带着结果，要结果
+// 而结果是空的。节点自己不会这样答；会这样答的是出了故障的网关或代理，那时请求有
+// 没有到节点是不知道的。调用方对“不知道”都有相应的处理（钱包把交易留着再查），把
+// 这样的答复当成成功或者当成拒绝，都绕过了它。
+//
+// 有几种错误本来就不带 id，见 withoutID。它们照样以 *Error 返回，但只说明这次没有
+// 问成，不能凭它断定节点没有处理过请求。
 func (c *Client) Call(method string, params, result any) error {
 	id := c.id.Add(1)
 	reqBody := map[string]any{"jsonrpc": "2.0", "id": id, "method": method}
@@ -78,16 +93,21 @@ func (c *Client) Call(method string, params, result any) error {
 	if err := json.Unmarshal(body, &env); err != nil {
 		return fmt.Errorf("节点返回了无法解析的响应（HTTP %d）", resp.StatusCode)
 	}
-	// 错误对象照实返回，不看 HTTP 状态和 id：限流的答复是节点前面的 nginx 直接给的，
-	// 状态是 429，也不知道请求的 id。它算不算“明确拒绝”由调用方按错误码判断。
-	if env.Error != nil {
-		return env.Error
-	}
-	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+	if env.Error == nil && (resp.StatusCode < 200 || resp.StatusCode > 299) {
 		return fmt.Errorf("节点返回了 HTTP %d，没有按约定答复", resp.StatusCode)
 	}
 	if got, err := strconv.ParseUint(string(bytes.TrimSpace(env.ID)), 10, 64); err != nil || got != id {
-		return fmt.Errorf("节点的答复对不上这次请求（请求的 id 是 %d，答复的是 %s）", id, idText(env.ID))
+		if env.Error != nil && noID(env.ID) && withoutID(env.Error.Code) {
+			return env.Error
+		}
+		msg := ""
+		if env.Error != nil {
+			msg = "，内容是错误：" + env.Error.Message
+		}
+		return fmt.Errorf("节点的答复对不上这次请求（请求的 id 是 %d，答复的是 %s%s）", id, idText(env.ID), msg)
+	}
+	if env.Error != nil {
+		return env.Error
 	}
 	if result == nil {
 		return nil

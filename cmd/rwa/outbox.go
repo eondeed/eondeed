@@ -16,10 +16,15 @@ package main
 //     原样重发。同一个请求因此至多生效一次。
 //   - 别的请求：说明那一笔的状态，然后照常执行。记录不动。
 //
-// 留着的记录只在两种情况下删：它的交易有了最终结果（已确认，或者序号被别的交易
-// 用掉、不会再上链），并且这个结果已经报告给了同一个请求的调用者；或者它确定
-// 不会上链。别的请求、别的钱包进程看到它在节点上，不删它：删了的话，当时的命令
-// 再执行一次就会另发一笔。用不着的记录用 rwa tx forget 去掉。
+// 留着的记录只在两种情况下删：它的交易已经确认，这个结果报告给了同一个请求的
+// 调用者，而且没有别的调用者还在指望这条记录；或者它确定不会上链。别的请求看到它
+// 在节点上，不删它：删了的话，当时的命令再执行一次就会另发一笔。用不着的记录用
+// rwa tx forget 去掉。
+//
+// “还在指望”的意思是：同一个请求可能有几个命令同时在跑，其中一个没有拿到结果就
+// 结束了，它告诉使用者“重新执行同样的命令，报告的还是这一笔”。另一个这时拿到了
+// 确认、把记录删掉，那位使用者照着做就会另付一笔。所以每许一次这样的诺都记进记录
+// 里，由许诺之后才启动的命令来兑现，全部兑现了才删，见 promise 和 settle。
 //
 // 确实要再发一笔相同的交易时：上一笔已经确认并且报告过了，再执行一次命令；
 // 否则加 --new。
@@ -38,6 +43,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -65,6 +71,8 @@ type pendingTx struct {
 	Genesis codec.Hash `json:"genesis_hash"`
 	// Fields 是提交成功后要显示的附加信息，重发时照原样显示。
 	Fields []savedField `json:"fields,omitempty"`
+	// Promised 是还没有兑现的承诺，每一项是许下的时刻，见 promise。
+	Promised []time.Time `json:"promised,omitempty"`
 }
 
 type savedField struct {
@@ -95,6 +103,30 @@ func intentOf(parts ...any) string {
 	}
 	return strings.Join(strs, "|")
 }
+
+// intentMatches 报告一条记录里的请求标识是否说的就是它保存的交易。签发的标识里还有
+// 资料的哈希，从交易里得不出来，这里只看它的格式；内容在 checkPackage 里核对。
+func intentMatches(intent string, tx *types.Tx) bool {
+	switch b := &tx.Body; b.Type {
+	case types.TxRegister:
+		return intent == intentOf("register")
+	case types.TxPay:
+		return intent == intentOf("pay", tx.Pay().To, tx.Pay().Amount)
+	case types.TxTransfer:
+		return intent == intentOf("transfer", tx.Transfer().AssetID, tx.Transfer().To)
+	case types.TxRedeem:
+		return intent == intentOf("redeem", tx.Redeem().AssetID)
+	case types.TxIssue:
+		doc, ok := strings.CutPrefix(intent, intentOf("issue", tx.Issue().Holder, tx.Issue().RetentionDays, ""))
+		_, err := codec.ParseHash(doc)
+		return ok && err == nil
+	}
+	return false
+}
+
+// docDigest 是签发请求的标识里代表资料的那一项。附件的 SHA3-384 在资料里，所以换了
+// 附件也算不同的请求。
+func docDigest(doc []byte) codec.Hash { return codec.Sum("rwa/wallet/intent", doc) }
 
 func (a *app) outboxDir() string { return filepath.Join(a.home, "outbox") }
 
@@ -145,12 +177,18 @@ func (p *pendingTx) unbound() bool { return p.Genesis.IsZero() }
 // 与链上的承诺相符。
 //
 // issuer 是已经解锁的发行人账户，用它把资料包实际打开：打开时会用解出来的盐和
-// 资料重算承诺。文件格式完好、声明的承诺也没变、只是密文坏了的资料包，只有这样
-// 才查得出来。issuer 为空时只核对资料包自己声明的内容。
+// 资料重算承诺，附件再逐个解开，对照资料里登记的长度和 SHA3-384。文件格式完好、
+// 声明的承诺也没变、只是密文坏了的资料包，只有这样才查得出来。issuer 为空时只核对
+// 资料包自己声明的内容。
+//
+// 签发交易都带着资料包。记录里没有写它在哪里，说明记录缺了内容，同样不能重发。
 func (p *pendingTx) checkPackage(tx *types.Tx, issuer *wallet.Account) error {
 	issue, path := tx.Issue(), p.fieldString("package")
-	if issue == nil || path == "" {
+	if issue == nil {
 		return nil
+	}
+	if path == "" {
+		return errors.New("这条记录缺了内容：没有写资料包在哪里，无法核对")
 	}
 	pkg, err := material.LoadPackage(path)
 	switch {
@@ -160,8 +198,13 @@ func (p *pendingTx) checkPackage(tx *types.Tx, issuer *wallet.Account) error {
 	case pkg.AssetID != types.NewAssetID(tx.Body.ChainID, tx.Body.Sender, tx.Body.Nonce):
 		err = errors.New("它是另一张仓单的资料包")
 	case issuer != nil:
-		if _, oerr := pkg.Open(issuer.Address, issuer.KEM()); oerr != nil {
+		content, oerr := pkg.Open(issuer.Address, issuer.KEM())
+		if oerr != nil {
 			err = fmt.Errorf("用发行人账户打不开它（%w）", oerr)
+		} else if _, oerr = pkg.OpenFiles(content, nil); oerr != nil {
+			err = oerr
+		} else if p.Intent != intentOf("issue", issue.Holder, issue.RetentionDays, docDigest(content.Doc)) {
+			err = errors.New("它的资料与记录里的请求不一致")
 		}
 	}
 	if err != nil {
@@ -171,7 +214,8 @@ func (p *pendingTx) checkPackage(tx *types.Tx, issuer *wallet.Account) error {
 }
 
 // issuerFor 取得核对一笔签发交易的资料包要用的发行人账户，见 checkPackage。
-// 不是带资料包的签发交易时返回空。账户这次命令里还没有解锁的话，在这里解锁。
+// 不是签发交易，或者记录里没有写资料包在哪里（checkPackage 会报错）时返回空。
+// 账户这次命令里还没有解锁的话，在这里解锁。
 func (a *app) issuerFor(p *pendingTx, tx *types.Tx) (*wallet.Account, error) {
 	if tx.Issue() == nil || p.fieldString("package") == "" {
 		return nil, nil
@@ -250,6 +294,100 @@ func writeRecord(path string, p *pendingTx) error {
 
 func (a *app) dropPending(p *pendingTx) { _ = os.Remove(a.pendingPath(p)) }
 
+// promise 在一个命令没有拿到结果就要结束、而它要告诉使用者“重新执行同样的命令，
+// 报告的还是这一笔”时调用：把这个承诺记进这笔交易的记录。locked 表示调用者已经持有
+// 这个账户的提交锁。返回错误时不能对使用者这样说。
+//
+// 记录这时可能已经不在：同一个请求的另一个命令拿到了确认，把它删了。这里把它存回
+// 去。一次命令至多许一次诺；它自己要是来兑现以前的承诺的，就换成新的一项，总数不变。
+func (a *app) promise(rec *pendingTx, locked bool) error {
+	if a.promised == rec.name() {
+		return nil
+	}
+	if !locked {
+		unlock, err := a.lockAccount(rec.Sender)
+		if err != nil {
+			return err
+		}
+		defer unlock()
+	}
+	cur, err := a.readPending(rec.name())
+	if os.IsNotExist(err) {
+		again := *rec
+		again.Promised = nil // 以前的承诺都已经兑现，记录才会被删掉。
+		cur, err = &again, nil
+	}
+	if err != nil {
+		return err
+	}
+	cur.Promised = append(redeemed(cur.Promised, a.started), time.Now())
+	if err := a.writePending(cur); err != nil {
+		return err
+	}
+	a.promised = rec.name()
+	return nil
+}
+
+// leave 许下承诺，返回要写进错误信息里的话：接下来该怎么办。
+func (a *app) leave(rec *pendingTx, locked bool) string {
+	if err := a.promise(rec, locked); err != nil {
+		return fmt.Sprintf("没能把它留在钱包里（%v）。先用 rwa tx %s 查询它的结果，不要直接重新执行：那样可能另发一笔。", err, rec.TxID)
+	}
+	return fmt.Sprintf("它仍留在钱包里。先用 rwa tx %s 查询。重新执行同样的命令时，钱包会先向节点查这一笔："+
+		"节点已收到就报告它，没有收到就把它原样重发，不会另发一笔。", rec.TxID)
+}
+
+// settle 在一笔交易已经确认、并且结果交给了调用者之后处理它的记录：兑现一项承诺，
+// 没有剩下的就把记录删掉。owed 为 true 表示还有承诺没有兑现，记录留着。
+func (a *app) settle(rec *pendingTx, locked bool) (owed bool) {
+	stay := func(err error) bool {
+		// 多留一条记录只会让同样的命令再报告一次这一笔，删错了会多付一笔。
+		fmt.Fprintf(os.Stderr, "注意：没能去掉交易 %s 的记录（%v）。\n", rec.TxID, err)
+		return true
+	}
+	if !locked {
+		unlock, err := a.lockAccount(rec.Sender)
+		if err != nil {
+			return stay(err)
+		}
+		defer unlock()
+	}
+	cur, err := a.readPending(rec.name())
+	if os.IsNotExist(err) {
+		return false
+	}
+	if err != nil {
+		return stay(err)
+	}
+	if cur.Promised = redeemed(cur.Promised, a.started); len(cur.Promised) == 0 {
+		a.dropPending(cur)
+		return false
+	}
+	if err := a.writePending(cur); err != nil {
+		return stay(err)
+	}
+	fmt.Fprintf(os.Stderr, "交易 %s 的记录还留在钱包里：另有一个同样的命令没有拿到结果就结束了，它的使用者会重新执行，到时报告的应当还是这一笔。\n"+
+		"确实要再发一笔相同的，加 --new；用不着这条记录了，执行 rwa tx forget %s。\n", rec.TxID, rec.TxID)
+	return true
+}
+
+// redeemed 返回 started 时刻启动的命令兑现一项承诺之后还剩下的。
+//
+// 承诺说的是“重新执行”，所以只有许诺之后才启动的命令算数：许诺之前就在跑的那些，
+// 它们的使用者不是听了这句话才执行的。有几项时兑现最早的一项。
+func redeemed(promised []time.Time, started time.Time) []time.Time {
+	first := -1
+	for i, at := range promised {
+		if at.Before(started) && (first < 0 || at.Before(promised[first])) {
+			first = i
+		}
+	}
+	if first < 0 {
+		return promised
+	}
+	return slices.Delete(slices.Clone(promised), first, first+1)
+}
+
 // readPending 读 outbox 里的一个文件。
 func (a *app) readPending(name string) (*pendingTx, error) {
 	data, err := os.ReadFile(filepath.Join(a.outboxDir(), name))
@@ -264,11 +402,11 @@ func (a *app) readPending(name string) (*pendingTx, error) {
 	if err != nil || tx.ID() != p.TxID || p.name() != name {
 		return nil, fmt.Errorf("outbox 里的 %s 已损坏", name)
 	}
-	// 发送者、序号和类型都能从交易本身得出，记录里另存的一份只是为了查找方便。
-	// 两边对不上时不猜哪一边对，也不当它不存在：按发送者找记录时漏掉它，
+	// 发送者、序号、类型和请求都能从交易本身得出，记录里另存的一份只是为了查找方便。
+	// 两边对不上时不猜哪一边对，也不当它不存在：按发送者或者按请求找记录时漏掉它，
 	// 同一个请求就会另造一笔。
-	if tx.Body.Sender != p.Sender || tx.Body.Nonce != p.Nonce || tx.Body.Type.String() != p.Type {
-		return nil, fmt.Errorf("outbox 里的 %s 已损坏：记录里的发送者、序号或类型与它保存的交易不一致。\n"+
+	if tx.Body.Sender != p.Sender || tx.Body.Nonce != p.Nonce || tx.Body.Type.String() != p.Type || !intentMatches(p.Intent, tx) {
+		return nil, fmt.Errorf("outbox 里的 %s 已损坏：记录里的发送者、序号、类型或请求与它保存的交易不一致。\n"+
 			"这条记录原本用来拦住重复提交，所以没有继续。它保存的交易 ID 是 %s，先用 rwa tx %s 查它的结果；\n"+
 			"确认用不着之后，把文件 %s 移走", name, p.TxID, p.TxID, filepath.Join(a.outboxDir(), name))
 	}
@@ -331,7 +469,7 @@ func (a *app) claimIntent(sender types.Address, intent string) (*claim, error) {
 			if derr == nil {
 				tx, derr = types.DecodeTx(p.Raw)
 			}
-			if derr != nil || tx.ID() != p.TxID || tx.Body.Sender != sender || p.Sender != sender || p.Intent != intent {
+			if derr != nil || tx.ID() != p.TxID || tx.Body.Sender != sender || p.Sender != sender || p.Intent != intent || !intentMatches(intent, tx) {
 				unlock()
 				return nil, fmt.Errorf("另一个钱包进程刚刚处理了同样的请求，但它留下的记录 %s 读不出来。\n"+
 					"不知道它有没有发出交易，所以本次没有发出交易。用 rwa account 和 rwa tx pending 核对之后再执行", c.note)
@@ -363,7 +501,9 @@ func (a *app) settleClaim(rec *pendingTx) {
 	}
 	a.claim = nil
 	if rec != nil {
-		if err := writeRecord(c.note, rec); err != nil {
+		note := *rec
+		note.Promised = nil // 承诺只记在 outbox 的记录里。
+		if err := writeRecord(c.note, &note); err != nil {
 			fmt.Fprintf(os.Stderr, "注意：没能记下这个请求发出的交易（%v）。此刻正在执行的同样的命令可能另发一笔。\n", err)
 		}
 	}
@@ -461,14 +601,12 @@ func (a *app) lookupTx(id codec.Hash) (info *rpc.Tx, found bool, err error) {
 type unknownResult struct {
 	id  codec.Hash
 	err error
+	// next 告诉使用者接下来该怎么办，见 leave。
+	next string
 }
 
 func (u *unknownResult) Error() string {
-	return fmt.Sprintf("提交交易时出错，无法确定节点是否已收到: %v\n"+
-		"交易 ID   %s\n"+
-		"这笔交易已保存在钱包里。先执行 rwa tx %s 查询。重新执行同样的命令时，钱包会先向节点查这一笔："+
-		"节点已收到就不再发新的，没有收到就把这一笔原样重发，不会变成两笔。",
-		u.err, u.id, u.id)
+	return fmt.Sprintf("提交交易时出错，无法确定节点是否已收到: %v\n交易 ID   %s\n%s", u.err, u.id, u.next)
 }
 
 func (u *unknownResult) Unwrap() error { return u.err }
@@ -536,8 +674,13 @@ func (a *app) resumePending(sender types.Address, intent string, wait, forceNew 
 		if err != nil {
 			return nil, true, err
 		}
+		same := p.Intent == intent && !forceNew
 		unreachable := func(err error) error {
-			return fmt.Errorf("钱包里有一笔结果未知的交易 %s（%s），现在仍无法向节点问清楚: %w", p.TxID, p.Type, err)
+			err = fmt.Errorf("钱包里有一笔结果未知的交易 %s（%s），现在仍无法向节点问清楚: %w", p.TxID, p.Type, err)
+			if same {
+				err = fmt.Errorf("%w\n%s", err, a.leave(p, true))
+			}
+			return err
 		}
 		if chain == nil {
 			if chain, _, err = a.chainIdentity(); err != nil {
@@ -567,7 +710,6 @@ func (a *app) resumePending(sender types.Address, intent string, wait, forceNew 
 				}
 			}
 		}
-		same := p.Intent == intent && !forceNew
 		switch {
 		case found && same:
 			fmt.Fprintf(os.Stderr, "这个请求上一次已经发出，节点收到了。下面是那一笔交易，这次没有另发新的。\n")
@@ -575,7 +717,7 @@ func (a *app) resumePending(sender types.Address, intent string, wait, forceNew 
 				fmt.Fprintf(os.Stderr, "注意：%v。交易已经在节点上，撤不回来；请尽快把资料包找回来。\n", err)
 			}
 			release()
-			kept, err := a.finish(p, tx, wait, false, info)
+			left, err := a.finish(p, tx, wait, false, info)
 			if p.unbound() && err == nil {
 				// 旧版钱包存的记录，finish 不删它：这个节点上查得到这笔交易，不说明这个
 				// 节点就在它当初要去的那条链上。删了的话，回到当初那条链上再执行同样的
@@ -583,12 +725,14 @@ func (a *app) resumePending(sender types.Address, intent string, wait, forceNew 
 				fmt.Fprintf(os.Stderr, "这条记录是旧版钱包存的，没有记下它属于哪条链，所以没有去掉。\n"+
 					"确认当前节点就在当时那条链上之后，执行 rwa tx resend --same-chain %s 去掉它；用不着了，执行 rwa tx forget %s。\n", p.TxID, p.TxID)
 			} else {
-				resumedHint(kept, err)
+				resumedHint(left, err)
 			}
 			return nil, true, err
 		case found && p.Intent == intent && info.Status == rpc.TxConfirmed && !p.unbound():
-			// 加了 --new：用户明说不管上一笔，而它已经有了结果，不必再留着。
-			a.dropPending(p)
+			// 加了 --new：用户明说不管上一笔，而它已经有了结果，不必再为他留着。
+			if a.settle(p, true) {
+				seen[p.name()] = true
+			}
 			fmt.Fprintf(os.Stderr, "提示：上一次同样的请求（交易 %s）%s。按 --new 另发一笔。\n", p.TxID, txStatusText(info))
 		case found:
 			// 节点有这一笔，但这次执行的是别的请求。记录留着：删了的话，当时的命令
@@ -621,8 +765,9 @@ func (a *app) resumePending(sender types.Address, intent string, wait, forceNew 
 			fmt.Fprintf(os.Stderr, "提示：之前结果未知的交易 %s（%s）没有生效，它的序号已被别的交易使用。\n", p.TxID, p.Type)
 		case same:
 			if err := p.checkPackage(tx, a.opened[sender]); err != nil {
+				_ = a.promise(p, true)
 				return nil, true, fmt.Errorf("这个请求上一次发出后结果未知（交易 %s），本来应当把那一笔原样重发，但是%w。\n"+
-					"盐只存在于资料包里，丢了就再也无法证明资料与链上的承诺相符，所以没有重发。\n"+
+					"盐只存在于资料包里，丢了、坏了就再也无法证明资料与链上的承诺相符，所以没有重发。\n"+
 					"把资料包放回原处再执行本命令；确实不要那一笔了，加 --new 重新签发", p.TxID, err)
 			}
 			fmt.Fprintf(os.Stderr, "这个请求上一次发出后结果未知，这个节点没有它。现在把那一笔交易原样重发，不另造新的。\n")
@@ -631,8 +776,8 @@ func (a *app) resumePending(sender types.Address, intent string, wait, forceNew 
 			if err != nil {
 				return nil, true, err
 			}
-			kept, err := a.finish(p, tx, wait, false, info)
-			resumedHint(kept, err)
+			left, err := a.finish(p, tx, wait, false, info)
+			resumedHint(left, err)
 			return nil, true, err
 		default:
 			// 这个节点没有它，不等于别的节点也没有：记录留着，直到它的序号被用掉。
@@ -691,15 +836,16 @@ func (a *app) resumePending(sender types.Address, intent string, wait, forceNew 
 		if info.Status != rpc.TxConfirmed {
 			// 还没有确认：把记录存回去。和接着处理留着的记录一样，确认之前同样的命令
 			// 报告的都是这一笔。
+			p.Promised = nil // 以前的承诺都已经兑现，记录才会被删掉。
 			if err := a.writePending(p); err != nil {
 				restored = false
 				fmt.Fprintf(os.Stderr, "注意：没能把它的记录存回钱包目录（%v）。它确认之前，再执行同样的命令可能另发一笔。\n", err)
 			}
 		}
 		release()
-		kept, err := a.finish(p, tx, wait, false, info)
+		left, err := a.finish(p, tx, wait, false, info)
 		if restored {
-			resumedHint(kept, err)
+			resumedHint(left, err)
 		}
 		return nil, true, err
 	}
@@ -707,10 +853,10 @@ func (a *app) resumePending(sender types.Address, intent string, wait, forceNew 
 }
 
 // resumedHint 在接着处理完以前留下的交易之后，告诉用户怎样才能再发一笔相同的。
-func resumedHint(kept bool, err error) {
+func resumedHint(left leftover, err error) {
 	switch {
-	case err != nil:
-	case kept:
+	case err != nil || left == recordOwed: // 后一种 settle 已经说明过了。
+	case left == recordWaiting:
 		fmt.Fprintln(os.Stderr, "它还没有确认，记录留在钱包里：确认之前，同样的命令报告的都是这一笔。确实要再发一笔相同的，加 --new。")
 	default:
 		fmt.Fprintln(os.Stderr, "确实要再发一笔相同的，请再执行一次本命令。")
@@ -906,8 +1052,8 @@ func (a *app) txResend(args []string) error {
 	}
 	unlock()
 	unlock = nil
-	kept, err := a.finish(p, tx, false, false, info)
-	if kept && err == nil {
+	left, err := a.finish(p, tx, false, false, info)
+	if left == recordWaiting && err == nil {
 		fmt.Fprintln(os.Stderr, "它还没有确认，记录留在钱包里。确认之后再执行一次本命令（或者当时的命令）会报告结果并去掉记录。")
 	}
 	return err

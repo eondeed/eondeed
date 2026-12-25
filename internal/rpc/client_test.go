@@ -53,6 +53,10 @@ func TestClientAcceptsOnlyProperAnswers(t *testing.T) {
 		{"结果是 null", 200, `{"jsonrpc":"2.0","id":%s,"result":null}`, false},
 		{"没有结果", 200, `{"jsonrpc":"2.0","id":%s}`, false},
 		{"不是 JSON", 200, `<html>bad gateway</html>`, false},
+		{"错误是给别的请求的", 200, `{"jsonrpc":"2.0","id":999999,"error":{"code":-32000,"message":"交易池已满"}}`, false},
+		{"限流是给别的请求的", 429, `{"jsonrpc":"2.0","id":999999,"error":{"code":-32002,"message":"请求过于频繁"}}`, false},
+		{"拒绝没有带 id", 200, `{"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"交易池已满"}}`, false},
+		{"未找到没有带 id", 200, `{"jsonrpc":"2.0","error":{"code":-32001,"message":"未找到"}}`, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -94,8 +98,8 @@ func countVerbs(s string) int {
 	return n
 }
 
-// 错误对象照实返回，不论 HTTP 状态和 id：限流的答复是 429，由节点前面的 nginx
-// 直接给出，它不知道请求的 id。
+// 对得上这次请求的错误对象照实返回，不论 HTTP 状态。本来就不带 id 的几种也照实
+// 返回：限流的答复是 429，由节点或者它前面的 nginx 直接给出，没有看过请求。
 func TestClientReturnsErrorObject(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -106,6 +110,8 @@ func TestClientReturnsErrorObject(t *testing.T) {
 		{"节点的拒绝", 200, `{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"交易池已满"}}`, CodeTxRejected},
 		{"节点的限流", 429, `{"jsonrpc":"2.0","id":%s,"error":{"code":-32002,"message":"请求过于频繁"}}`, CodeRateLimited},
 		{"网关的限流，没有 id", 429, `{"jsonrpc":"2.0","id":null,"error":{"code":-32002,"message":"请求过于频繁"}}`, CodeRateLimited},
+		{"节点的限流，不带 id 这一项", 429, `{"jsonrpc":"2.0","error":{"code":-32002,"message":"请求过于频繁"}}`, CodeRateLimited},
+		{"请求读不出来", 200, `{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"JSON 无法解析"}}`, CodeParse},
 		{"未找到", 200, `{"jsonrpc":"2.0","id":%s,"error":{"code":-32001,"message":"未找到"}}`, CodeNotFound},
 	}
 	for _, tc := range cases {

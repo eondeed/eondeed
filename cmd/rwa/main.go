@@ -41,6 +41,9 @@ type app struct {
 	opened map[types.Address]*wallet.Account
 	// claim 是正在执行的交易命令对它的请求的占位，见 claimIntent。
 	claim *claim
+	// started 是这次命令开始执行的时刻，promised 是它已经为哪条记录许过诺，见 promise。
+	started  time.Time
+	promised string
 	// onLockWait 在本进程开始等别的钱包进程放开一把锁时调用，可以为空。测试用它
 	// 确认“这个进程确实等在锁上了”，不靠估计时间。
 	onLockWait func()
@@ -148,6 +151,7 @@ func defaultHome() string {
 }
 
 func (a *app) run(cmd string, args []string) error {
+	a.started, a.promised = time.Now(), ""
 	switch cmd {
 	case "keys":
 		return a.keys(args)
@@ -420,7 +424,8 @@ type field struct {
 	value any
 }
 
-// 提交后没有得到答复时，向节点查几次这笔交易到了没有。
+// 提交后没有得到答复时，向节点查几次这笔交易到了没有；等待确认时，连着几次问不成
+// 就放弃。
 const probeTries = 3
 
 // probeGap 是两次查询的间隔。测试里会调小。
@@ -609,8 +614,8 @@ func (a *app) send(rec *pendingTx, tx *types.Tx, resend bool) (*rpc.Tx, error) {
 		// 余额不够），不说明它在别处也没了，所以记录留着。
 		return nil, fmt.Errorf("节点没有接受重发的交易: %w\n"+
 			"交易 ID   %s\n"+
-			"这笔交易仍留在钱包里。它上一次发出后可能已经到了别的节点，在它的序号被别的交易用掉之前仍有可能生效。\n"+
-			"稍后重新执行同样的命令会再试一次；确实要放弃它另发一笔，加 --new。", err, id)
+			"它上一次发出后可能已经到了别的节点，在它的序号被别的交易用掉之前仍有可能生效。\n%s\n"+
+			"确实要放弃它另发一笔，加 --new。", err, id, a.leave(rec, true))
 	case isRejected(err):
 		// 第一次提交就被拒绝：这笔交易没有进过任何节点的交易池。从存下它到现在
 		// 锁一直在自己手里，别的进程也没有机会把它发到别处。
@@ -627,20 +632,34 @@ func (a *app) send(rec *pendingTx, tx *types.Tx, resend bool) (*rpc.Tx, error) {
 			return info, nil
 		}
 	}
-	return nil, &unknownResult{id, err}
+	return nil, &unknownResult{id, err, a.leave(rec, true)}
 }
+
+// leftover 说明一个命令结束时它那笔交易的记录怎样了。
+type leftover int
+
+const (
+	// recordGone：记录已经去掉。
+	recordGone leftover = iota
+	// recordWaiting：交易还没有最终结果，记录留着。
+	recordWaiting
+	// recordOwed：交易已经确认，但还有别的命令许过的诺没有兑现，记录留着，见 settle。
+	recordOwed
+)
 
 // finish 显示一笔节点已经收下的交易，要求等待时等到它确认，并决定它在 outbox 里的
 // 记录 rec 的去留。info 是已经知道的状态。fresh 表示这笔交易是本次命令新造的；
-// 否则它是以前的命令留下的，本次命令是接着处理它。kept 报告记录是否还留着。
+// 否则它是以前的命令留下的，本次命令是接着处理它。left 报告记录的去留。
 //
-// 记录只在交易有了最终结果、而且这个结果已经交给调用者之后才删：已确认，或者
-// 确定不会上链。例外只有一个：本次命令新造、又不要求等待的交易，节点收下就是
-// 调用者要的结果，命令正常结束，记录随之删掉。
+// 记录只在交易有了最终结果、而且这个结果已经交给调用者之后才删：确定不会上链，
+// 或者已确认、并且同一个请求的别的命令也没有指望着它（见 settle）。例外只有一个：
+// 本次命令新造、又不要求等待的交易，节点收下就是调用者要的结果，命令正常结束，
+// 记录随之删掉。
 //
 // 其余情况记录都留着：等待途中出错（连接断了、超时），交易 ID 写在错误里；
 // 接着处理以前留下的交易，而它还没有确认。留着的记录保证之后同样的命令报告的
-// 还是这一笔，不会另发一笔，不论中间执行过别的什么命令。
+// 还是这一笔，不会另发一笔，不论中间执行过别的什么命令，也不论同一个请求的别的
+// 命令这时候有没有拿到结果（见 promise）。
 //
 // 先输出，后删记录。文本回执和 JSON 回执一样，写不出去（标准输出被关掉了、
 // 磁盘满了）就返回错误，记录留着：调用者没有拿到结果，再执行同样的命令
@@ -649,7 +668,7 @@ func (a *app) send(rec *pendingTx, tx *types.Tx, resend bool) (*rpc.Tx, error) {
 // 旧版钱包存的、没有记下创世哈希的记录不在这里删：当前节点上查得到这笔交易，
 // 不说明这个节点就在它当初要去的那条链上（链 ID 相同的另一条链上，同一笔交易
 // 同样查得到）。这样的记录要用户确认之后才去掉，见 resumePending。
-func (a *app) finish(rec *pendingTx, tx *types.Tx, wait, fresh bool, info *rpc.Tx) (kept bool, err error) {
+func (a *app) finish(rec *pendingTx, tx *types.Tx, wait, fresh bool, info *rpc.Tx) (left leftover, err error) {
 	id, extra := tx.ID(), rec.fields()
 	out := map[string]any{
 		"txid":     id,
@@ -662,6 +681,9 @@ func (a *app) finish(rec *pendingTx, tx *types.Tx, wait, fresh bool, info *rpc.T
 	confirmed := info != nil && info.Status == rpc.TxConfirmed
 	// 文本回执分两段写：交易的几项内容在等待确认之前就给出来，状态等到了再给。
 	var text strings.Builder
+	unwritten := func(err error) error {
+		return &submitted{fmt.Errorf("节点已经收下这笔交易，但回执没能写到标准输出: %w\n交易 ID   %s\n%s", err, id, a.leave(rec, false))}
+	}
 	flush := func() error {
 		if a.jsonOut || text.Len() == 0 {
 			return nil
@@ -669,9 +691,7 @@ func (a *app) finish(rec *pendingTx, tx *types.Tx, wait, fresh bool, info *rpc.T
 		_, err := io.WriteString(a.out(), text.String())
 		text.Reset()
 		if err != nil {
-			return &submitted{fmt.Errorf("节点已经收下这笔交易，但回执没能写到标准输出: %w\n"+
-				"交易 ID   %s\n"+
-				"它仍记在钱包里。用 rwa tx %s 查询；重新执行同样的命令报告的还是这一笔，不会另发一笔。", err, id, id)}
+			return unwritten(err)
 		}
 		return nil
 	}
@@ -688,7 +708,7 @@ func (a *app) finish(rec *pendingTx, tx *types.Tx, wait, fresh bool, info *rpc.T
 	gone := false
 	if wait && !confirmed {
 		if err := flush(); err != nil {
-			return true, err
+			return recordWaiting, err
 		}
 		// 等待确认不占着这个请求：记录还在 outbox 里，同样的命令看得见它。
 		a.settleClaim(rec)
@@ -702,9 +722,7 @@ func (a *app) finish(rec *pendingTx, tx *types.Tx, wait, fresh bool, info *rpc.T
 			gone = true
 			waitErr = fmt.Errorf("%w\n交易 ID   %s", err, id)
 		default:
-			waitErr = fmt.Errorf("节点已经收下这笔交易，但没能等到它确认: %w\n"+
-				"交易 ID   %s\n"+
-				"它仍记在钱包里。用 rwa tx %s 查询；重新执行同样的命令会接着查这一笔，不会另发一笔。", err, id, id)
+			waitErr = fmt.Errorf("节点已经收下这笔交易，但没能等到它确认: %w\n交易 ID   %s\n%s", err, id, a.leave(rec, false))
 		}
 	}
 	switch {
@@ -723,15 +741,22 @@ func (a *app) finish(rec *pendingTx, tx *types.Tx, wait, fresh bool, info *rpc.T
 	// 等待出了错也照样给出回执：交易已经被节点收下，脚本需要它的 ID。
 	if a.jsonOut {
 		if err := a.printJSON(out); err != nil {
-			return true, err
+			return recordWaiting, unwritten(err)
 		}
 	} else if err := flush(); err != nil {
-		return true, err
+		return recordWaiting, err
 	}
-	if (confirmed || gone || (fresh && !wait)) && !rec.unbound() {
+	left = recordWaiting
+	switch {
+	case rec.unbound():
+	case gone || (fresh && !wait):
 		a.dropPending(rec)
-	} else {
-		kept = true
+		left = recordGone
+	case confirmed:
+		left = recordGone
+		if a.settle(rec, false) {
+			left = recordOwed
+		}
 	}
 	// 记录删掉之后才放开对请求的占位：等着同一个请求的进程靠占位留下的记录找到
 	// 这一笔，它不必赶在删除之前读 outbox。
@@ -739,9 +764,9 @@ func (a *app) finish(rec *pendingTx, tx *types.Tx, wait, fresh bool, info *rpc.T
 		a.settleClaim(rec)
 	}
 	if waitErr != nil {
-		return kept, &submitted{waitErr}
+		return left, &submitted{waitErr}
 	}
-	return kept, nil
+	return left, nil
 }
 
 // statusDead 是回执里“没有上链、以后也不会上链”的状态。节点的接口只有“在交易池里”
@@ -761,9 +786,12 @@ func algNames(tx *types.Tx) []string {
 	return out
 }
 
+// waitConfirmed 等到一笔交易确认。偶尔问不成（限流、连接断了一下）不算失败，
+// 连着 probeTries 次都问不成才放弃。
 func (a *app) waitConfirmed(id codec.Hash, timeout time.Duration) (*rpc.Tx, error) {
 	deadline := time.Now().Add(timeout)
 	evicted := ""
+	failures := 0
 	for {
 		info, err := a.getTx(id)
 		if err == nil && info.Status == rpc.TxConfirmed {
@@ -772,7 +800,11 @@ func (a *app) waitConfirmed(id codec.Hash, timeout time.Duration) (*rpc.Tx, erro
 		var rpcErr *rpc.Error
 		if err != nil {
 			if !(errors.As(err, &rpcErr) && rpcErr.Code == rpc.CodeNotFound) {
-				return nil, err
+				if failures++; failures >= probeTries || time.Now().After(deadline) {
+					return nil, err
+				}
+				time.Sleep(probeGap)
+				continue
 			}
 			// 节点说它把这笔交易移出了交易池。序号被别的交易用掉的，不会再上链；
 			// 试执行失败的，这个节点不会再打包它，不必再等，但别的节点可能还留着；
@@ -789,6 +821,7 @@ func (a *app) waitConfirmed(id codec.Hash, timeout time.Duration) (*rpc.Tx, erro
 				evicted = d.Dropped
 			}
 		}
+		failures = 0
 		if time.Now().After(deadline) {
 			if evicted != "" {
 				return nil, fmt.Errorf("等待 %s 后交易仍未确认。节点报告它被移出了交易池：%s", timeout, evicted)
