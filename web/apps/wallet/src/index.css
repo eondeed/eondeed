@@ -25,6 +25,13 @@ body,
     user-select: text;
     -webkit-user-select: text;
   }
+  /*
+   * 焦点框只在用 Tab 键走动时画（src/focus.ts）。
+   * 页面和弹窗打开时会自动选中按钮或输入框，系统的 WebKit 把这也当成键盘操作，一打开就画一圈。
+   */
+  :root:not([data-tabbing]) :focus-visible {
+    outline: none;
+  }
 }
 
 @layer components {
@@ -109,6 +116,11 @@ body,
   }
   .input:hover {
     border-color: var(--line-strong);
+  }
+  /* 正在输入的框只把边框提亮，不另画外框。 */
+  .input:focus {
+    outline: none;
+    border-color: var(--text-2);
   }
   /* 下拉选择：用系统的列表，只换外观。 */
   .select {
