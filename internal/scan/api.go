@@ -394,8 +394,11 @@ func (a *API) account(w http.ResponseWriter, r *http.Request) {
 		Simulation: a.simulation().isAccount(addr),
 		Address:    addr, Height: acc.Height, Nonce: acc.Nonce, PendingNonce: acc.PendingNonce,
 		Balance: U64(acc.Balance), Registered: acc.Registered,
-		TxCount: a.Index.AddrTxCount(addr),
 	}
+	// 余额和序号是节点在 acc.Height 上读到的，索引里的三个数也算到这个高度：
+	// 索引慢了就先补上，快了就只算到这里。否则同一个高度会先后给出两种答案。
+	a.Follower.CatchUp(acc.Height)
+	out.TxCount, out.Held, out.Issued = a.Index.AccountAt(addr, acc.Height)
 	if acc.Registered {
 		var keys types.AccountKeys
 		err := a.Src.Call(rpc.MethodAccountKeys, rpc.AddressParam{Address: addr}, &keys)
@@ -407,8 +410,6 @@ func (a *API) account(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	_, _, out.Held = a.Index.Assets(AssetFilter{Holder: &addr, Status: StatusActive}, Page{Before: -1, Limit: 1})
-	_, _, out.Issued = a.Index.Assets(AssetFilter{Issuer: &addr}, Page{Before: -1, Limit: 1})
 	_, vals := a.Index.Params()
 	for _, v := range vals {
 		if v.Operator == addr {
@@ -482,11 +483,12 @@ func (a *API) assets(w http.ResponseWriter, r *http.Request) {
 }
 
 // AssetDetail 是仓单详情：节点给出的链上记录，加上索引里的流转路线。
+// 路线和 Updated 两项只算到节点读这份记录的高度（Height）为止。
 type AssetDetail struct {
 	rpc.Asset
 	Simulation        bool               `json:"simulation,omitempty"`
 	SimulationSummary *SimulationSummary `json:"simulation_summary,omitempty"`
-	// Indexed 为 false 表示索引还没有同步到这张仓单，Steps 为空。
+	// Indexed 为 false 表示索引还没有同步到这张仓单的这个版本，Steps 为空。
 	Indexed       bool        `json:"indexed"`
 	IssuedHeight  uint64      `json:"issued_height"`
 	IssuedTimeMs  int64       `json:"issued_time_ms"`
@@ -513,10 +515,21 @@ func (a *API) asset(w http.ResponseWriter, r *http.Request) {
 	}
 	out.Steps = []AssetStep{}
 	if row, ok := a.Index.Asset(id); ok {
-		out.Indexed = true
-		out.IssuedHeight, out.IssuedTimeMs = row.IssuedHeight, row.IssuedTimeMs
-		out.UpdatedHeight, out.UpdatedTimeMs = row.UpdatedHeight, row.UpdatedTimeMs
-		out.Steps = row.Steps
+		// 节点的记录是 out.Height 上的，路线也只取到这个高度：回看历史高度时不会
+		// 带出之后的转让和核销。
+		//
+		// 路线的最后一步必须正好是节点给的这个版本，发行人和资料承诺也要相同，
+		// 才是同一张仓单在同一时刻的两面。对不上有两种情况：索引还没跟到这个版本；
+		// 或者节点已经换了一条链，索引里是旧链上同一个 ID 的仓单。两种都不能拼在
+		// 一起给出去，按索引里还没有处理。
+		steps := stepsUpTo(row.Steps, out.Height)
+		if n := len(steps); n > 0 && steps[n-1].Version == out.Version &&
+			row.Issuer == out.Issuer && row.Commitment == out.Commitment {
+			out.Indexed = true
+			out.IssuedHeight, out.IssuedTimeMs = row.IssuedHeight, row.IssuedTimeMs
+			out.UpdatedHeight, out.UpdatedTimeMs = steps[n-1].Height, steps[n-1].TimeMs
+			out.Steps = steps
+		}
 	}
 	sim := a.simulation()
 	for i := range out.Steps {
@@ -676,10 +689,21 @@ func (a *API) search(w http.ResponseWriter, r *http.Request) {
 			out.Kind, out.Ref = "asset", q
 			return
 		}
-		// 还在交易池里的交易索引里没有，问一下节点。
+		// 索引里没有的再问一下节点：交易可能还在交易池里；刚上链的交易、区块和
+		// 仓单，索引要过一会儿才有。地址和它们一样长，不问的话就会被当成空账户。
 		var tx rpc.Tx
 		if a.Src.Call(rpc.MethodTx, rpc.TxParam{TxID: id}, &tx) == nil {
 			out.Kind, out.Ref = "tx", q
+			return
+		}
+		var blk rpc.Block
+		if a.Src.Call(rpc.MethodBlock, rpc.BlockParam{ID: &id}, &blk) == nil {
+			out.Kind, out.Ref = "block", strconv.FormatUint(blk.Header.Height, 10)
+			return
+		}
+		var asset rpc.Asset
+		if a.Src.Call(rpc.MethodAsset, rpc.AssetParam{ID: id}, &asset) == nil {
+			out.Kind, out.Ref = "asset", q
 			return
 		}
 		// 其余的完整哈希都当地址：任何地址都查得到，没用过的显示为空账户。

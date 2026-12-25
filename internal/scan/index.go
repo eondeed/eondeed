@@ -11,6 +11,7 @@ package scan
 import (
 	"errors"
 	"fmt"
+	"sort"
 	"strconv"
 	"sync"
 
@@ -244,6 +245,13 @@ func (x *Index) Height() uint64 {
 	x.mu.RLock()
 	defer x.mu.RUnlock()
 	return uint64(len(x.blocks))
+}
+
+// Head 返回已索引到的高度和那一块的 ID。还没有区块时 ID 为零值。
+func (x *Index) Head() (height uint64, id codec.Hash) {
+	x.mu.RLock()
+	defer x.mu.RUnlock()
+	return uint64(len(x.blocks)), x.lastID
 }
 
 // Apply 把下一个区块加进索引。rb 是节点 block_get 带 raw 的结果。
@@ -578,11 +586,54 @@ func (x *Index) Tx(id codec.Hash) (TxRow, bool) {
 	return x.txs[seq], true
 }
 
-// AddrTxCount 返回与一个地址相关的交易笔数。
-func (x *Index) AddrTxCount(a types.Address) int {
+// AccountAt 返回一个地址在高度 height 时的三个数：相关的交易笔数、名下有效的仓单数、
+// 签发过的仓单数。三个数取自同一时刻的索引；索引已经超过 height 时只算到 height
+// 为止，还没到 height 时有多少算多少。
+//
+// 地址页上的余额和序号来自节点，这三个数来自索引。节点说明了它读的是哪个高度，
+// 这里就按那个高度算，两部分才是同一个时刻的。
+func (x *Index) AccountAt(addr types.Address, height uint64) (txs, held, issued int) {
 	x.mu.RLock()
 	defer x.mu.RUnlock()
-	return len(x.byAddr[a])
+	// 交易按链上顺序存放，一个地址的交易序号也就按高度排好了。
+	seqs := x.byAddr[addr]
+	txs = sort.Search(len(seqs), func(i int) bool { return x.txs[seqs[i]].Height > height })
+	for _, a := range x.assets {
+		if a.IssuedHeight > height {
+			break // 仓单按签发先后存放，后面的更晚。
+		}
+		if a.Issuer == addr {
+			issued++
+		}
+		holder, active := a.Holder, a.Status == StatusActive
+		if a.UpdatedHeight > height {
+			holder, active = holderAt(a.Steps, height)
+		}
+		if active && holder == addr {
+			held++
+		}
+	}
+	return txs, held, issued
+}
+
+// stepsUpTo 返回流转路线上高度不超过 height 的那一段。路线按高度从低到高。
+func stepsUpTo(steps []AssetStep, height uint64) []AssetStep {
+	n := sort.Search(len(steps), func(i int) bool { return steps[i].Height > height })
+	return steps[:n]
+}
+
+// holderAt 沿着流转路线走到高度 height，返回那时的持有人和仓单是否还有效。
+func holderAt(steps []AssetStep, height uint64) (holder types.Address, active bool) {
+	active = true
+	for _, st := range stepsUpTo(steps, height) {
+		if st.To != nil {
+			holder = *st.To
+		}
+		if st.Type == types.TxRedeem.String() {
+			active = false
+		}
+	}
+	return holder, active
 }
 
 // AssetFilter 筛选仓单。零值表示不筛。

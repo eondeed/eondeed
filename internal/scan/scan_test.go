@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -179,6 +180,39 @@ func (s *switchSrc) Call(method string, params, result any) error {
 	cur := s.cur
 	s.mu.Unlock()
 	return cur.Call(method, params, result)
+}
+
+// replay 用同一份创世另起一条链：链的数据被清掉、从头再来之后的样子。
+func (e *testChain) replay() *testChain {
+	e.t.Helper()
+	st, err := store.OpenMem()
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	e.t.Cleanup(func() { st.Close() })
+	c, err := chain.Open(st, e.c.Genesis(), chain.DefaultConfig())
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	srv := httptest.NewServer(rpc.NewServer(c, 0, nil))
+	e.t.Cleanup(srv.Close)
+	n := *e
+	n.c, n.now, n.srv, n.client = c, 2_000, srv, rpc.NewClient(srv.URL)
+	return &n
+}
+
+// hookSrc 在节点答复之后插一脚：换到另一条链上，或者改掉答复里的某一项。
+type hookSrc struct {
+	Source
+	after func(method string, result any)
+}
+
+func (h *hookSrc) Call(method string, params, result any) error {
+	err := h.Source.Call(method, params, result)
+	if err == nil {
+		h.after(method, result)
+	}
+	return err
 }
 
 // sync 一直同步到追上链头。
@@ -395,6 +429,160 @@ func TestResetWhenChainChanges(t *testing.T) {
 	}
 	if _, ok := x.Asset(a.short); ok {
 		t.Errorf("旧链的仓单还在索引里")
+	}
+}
+
+// 同一份创世上的链被从头重放，又正好长到索引所在的高度：创世和高度都没变，
+// 只有链头不是同一块。索引必须看得出来，不能当作已经追平。
+func TestResetWhenReplayedToSameHeight(t *testing.T) {
+	issuer, holder := account(t, "issuer"), account(t, "holder")
+	a := newTestChain(t, "rwa-scan-replay", issuer, holder)
+	b := a.replay()
+	a.pay(issuer, holder.Address, 101)
+	a.mine()
+	b.pay(issuer, holder.Address, 202)
+	head := b.mine()
+
+	src := &switchSrc{cur: a.client}
+	x := NewIndex()
+	f := &Follower{Src: src, Index: x}
+	syncAll(t, f)
+	_, _, epoch, _ := x.Chain()
+
+	src.set(b.client)
+	syncAll(t, f)
+	row, _ := x.Block(1)
+	txs := x.BlockTxs(1)
+	_, _, epoch2, _ := x.Chain()
+	if row.ID != head.Header.ID() || len(txs) != 1 || *txs[0].Amount != 202 || epoch2 != epoch+1 {
+		t.Errorf("索引里还是重放之前的区块: %s，应为 %s，epoch %d -> %d", row.ID.Short(), head.Header.ID().Short(), epoch, epoch2)
+	}
+	// 链头没有变的时候不能再清空一次。
+	syncAll(t, f)
+	if _, _, epoch3, _ := x.Chain(); epoch3 != epoch2 {
+		t.Errorf("链没有变，索引却又被清空了: epoch %d -> %d", epoch2, epoch3)
+	}
+}
+
+// 同步的时候节点正好换了链：前一次查询是旧链答的，之后的都落在新链上。
+// 索引里的链名、创世、验证者和区块必须属于同一条链，这一轮也不该报错。
+func TestResetDuringChainSwitch(t *testing.T) {
+	issuer := account(t, "issuer")
+	a := newTestChain(t, "rwa-scan-before", issuer)
+	b := newTestChain(t, "rwa-scan-after", issuer)
+	for range 3 {
+		a.mine()
+	}
+	head := b.mine()
+
+	for name, last := range map[string]string{
+		"链参数是旧链答的": rpc.MethodParams,
+		"链头是旧链答的":  rpc.MethodStatus,
+	} {
+		t.Run(name, func(t *testing.T) {
+			src := &switchSrc{cur: a.client}
+			x := NewIndex()
+			f := &Follower{Index: x, Src: &hookSrc{Source: src, after: func(method string, _ any) {
+				if method == last {
+					src.set(b.client)
+				}
+			}}}
+			syncAll(t, f)
+			chainID, genesis, _, _ := x.Chain()
+			_, vals := x.Params()
+			row, _ := x.Block(1)
+			if chainID != b.chainID || genesis != b.c.GenesisHash() || len(vals) != 1 || vals[0].Operator != b.operator ||
+				x.Height() != 1 || row.ID != head.Header.ID() {
+				t.Errorf("索引把两条链拼在了一起: 链名 %s，创世 %s，验证者 %v，高度 %d，第 1 块 %s",
+					chainID, genesis.Short(), vals, x.Height(), row.ID.Short())
+			}
+		})
+	}
+}
+
+// 旧版本节点的 chain_params 里没有创世哈希。索引照样要跟得上，创世哈希另外问。
+func TestFollowsNodeWithoutGenesisInParams(t *testing.T) {
+	s := runScenario(t, "rwa-scan-old-node")
+	x := NewIndex()
+	f := &Follower{Index: x, Src: &hookSrc{Source: s.chain.client, after: func(_ string, result any) {
+		if p, ok := result.(*rpc.ChainParams); ok {
+			p.GenesisHash = codec.Hash{}
+		}
+	}}}
+	syncAll(t, f)
+	if _, genesis, _, _ := x.Chain(); x.Height() != 5 || genesis != s.chain.c.GenesisHash() {
+		t.Errorf("索引高度 %d，创世 %s", x.Height(), genesis.Short())
+	}
+}
+
+// 接口回答之前只补链头附近的几块，差得多时不等。
+func TestCatchUpOnlyNearHead(t *testing.T) {
+	n := newTestChain(t, "rwa-scan-catchup")
+	for range nearHead + 1 {
+		n.mine()
+	}
+	x := NewIndex()
+	f := &Follower{Src: n.client, Index: x}
+	if f.CatchUp(nearHead+1) || x.Height() != 0 {
+		t.Fatalf("差 %d 块时不应在回答前去追，索引却到了 %d", nearHead+1, x.Height())
+	}
+	syncAll(t, f)
+	n.mine()
+	if !f.CatchUp(nearHead+2) || x.Height() != nearHead+2 {
+		t.Errorf("只差一块时应当补上，索引高度 %d", x.Height())
+	}
+	// 节点还没有的高度补不上。
+	if f.CatchUp(nearHead + 3) {
+		t.Errorf("节点还没出的块不可能补上")
+	}
+}
+
+// 同步一轮一轮地做：后台的轮询和接口同时来补，也不会把同一块加两次、误以为链变了。
+func TestConcurrentSyncDoesNotReset(t *testing.T) {
+	n := newTestChain(t, "rwa-scan-concurrent")
+	x := NewIndex()
+	f := &Follower{Src: n.client, Index: x}
+	syncAll(t, f)
+	_, _, epoch, _ := x.Chain()
+	const blocks = 20
+	for h := uint64(1); h <= blocks; h++ {
+		n.mine()
+		var wg sync.WaitGroup
+		for range 8 {
+			wg.Go(func() { f.CatchUp(h) })
+			wg.Go(func() { _, _ = f.Step() })
+		}
+		wg.Wait()
+	}
+	if _, _, got, _ := x.Chain(); got != epoch || x.Height() != blocks {
+		t.Errorf("索引高度 %d，epoch %d -> %d", x.Height(), epoch, got)
+	}
+}
+
+// AccountAt 按高度算一个地址的三个数。
+func TestAccountAt(t *testing.T) {
+	s := runScenario(t, "rwa-scan-account-at")
+	x := NewIndex()
+	syncAll(t, &Follower{Src: s.chain.client, Index: x})
+	for _, c := range []struct {
+		name              string
+		addr              types.Address
+		height            uint64
+		txs, held, issued int
+	}{
+		{"发行人，第 1 块", s.issuer.Address, 1, 1, 0, 0},
+		{"发行人，第 2 块", s.issuer.Address, 2, 3, 0, 2},
+		{"alice，第 1 块", s.alice.Address, 1, 1, 0, 0},
+		{"alice，第 2 块", s.alice.Address, 2, 3, 2, 0},
+		{"alice，第 3 块", s.alice.Address, 3, 5, 0, 0},
+		{"bob，第 2 块", s.bob.Address, 2, 0, 0, 0},
+		{"bob，第 3 块", s.bob.Address, 3, 2, 2, 0},
+		{"bob，第 4 块", s.bob.Address, 4, 3, 1, 0},
+		{"bob，超过索引的高度", s.bob.Address, 99, 3, 1, 0},
+	} {
+		if txs, held, issued := x.AccountAt(c.addr, c.height); txs != c.txs || held != c.held || issued != c.issued {
+			t.Errorf("%s：交易 %d 笔、持有 %d 张、签发 %d 张，应为 %d、%d、%d", c.name, txs, held, issued, c.txs, c.held, c.issued)
+		}
 	}
 }
 
@@ -635,6 +823,196 @@ func TestAPI(t *testing.T) {
 	if code := get(t, base, "/nothing", nil); code != http.StatusNotFound {
 		t.Errorf("不存在的接口返回了 %d", code)
 	}
+}
+
+// serve 同步到链头，再起一个接口服务。返回跟随器和接口的根地址。
+func serve(t *testing.T, src Source) (*Follower, string) {
+	t.Helper()
+	f := &Follower{Src: src, Index: NewIndex(), Hub: NewHub()}
+	syncAll(t, f)
+	api := &API{Index: f.Index, Follower: f, Hub: f.Hub, Src: src}
+	web := httptest.NewServer(api.Handler())
+	t.Cleanup(web.Close)
+	return f, web.URL + "/api/v1"
+}
+
+// 回看历史高度时，流转路线和最近变更也只到那个高度，不带出之后的转让和核销。
+func TestAssetAtHeight(t *testing.T) {
+	s := runScenario(t, "rwa-scan-history")
+	_, base := serve(t, s.chain.client)
+	path := "/assets/" + s.short.String()
+	for _, c := range []struct {
+		query   string
+		status  string
+		holder  types.Address
+		last    string
+		steps   int
+		updated uint64
+	}{
+		{"?height=2", StatusActive, s.alice.Address, "ISSUE", 1, 2},
+		{"?height=3", StatusActive, s.bob.Address, "TRANSFER", 2, 3},
+		{"?height=4", StatusRedeemed, s.bob.Address, "REDEEM", 3, 4},
+		{"", StatusRedeemed, s.bob.Address, "REDEEM", 3, 4},
+	} {
+		var a AssetDetail
+		if code := get(t, base, path+c.query, &a); code != http.StatusOK {
+			t.Fatalf("%s 返回了 %d", path+c.query, code)
+		}
+		if a.Status != c.status || a.Holder != c.holder || a.Version != uint64(c.steps-1) {
+			t.Fatalf("%s：节点给的记录不对: %+v", c.query, a.Asset)
+		}
+		if !a.Indexed || len(a.Steps) != c.steps || a.Steps[len(a.Steps)-1].Type != c.last {
+			t.Errorf("%s：路线应有 %d 步、最后一步是 %s，得到 %+v", c.query, c.steps, c.last, a.Steps)
+			continue
+		}
+		if a.UpdatedHeight != c.updated || a.UpdatedTimeMs != a.Steps[len(a.Steps)-1].TimeMs || a.IssuedHeight != 2 {
+			t.Errorf("%s：签发于第 %d 块，最近变更在第 %d 块（%d），应为第 2 块和第 %d 块", c.query, a.IssuedHeight, a.UpdatedHeight, a.UpdatedTimeMs, c.updated)
+		}
+	}
+	if code := get(t, base, path+"?height=1", nil); code != http.StatusNotFound {
+		t.Errorf("第 1 块时还没有这张仓单，却返回了 %d", code)
+	}
+}
+
+// 索引比节点慢一块时，仓单详情不能把节点的新记录和索引里的旧路线拼在一起。
+func TestAssetWhenIndexBehind(t *testing.T) {
+	issuer, holder := account(t, "issuer"), account(t, "holder")
+	n := newTestChain(t, "rwa-scan-lag", issuer, holder)
+	id := n.issue(issuer, issuer.Address, 365)
+	n.mine()
+	f, base := serve(t, n.client)
+	n.transfer(issuer, id, holder.Address)
+	n.mine() // 索引还停在第 1 块。
+
+	var now AssetDetail
+	get(t, base, "/assets/"+id.String(), &now)
+	if now.Version != 1 || now.Holder != holder.Address {
+		t.Fatalf("节点应已给出转让之后的记录: %+v", now.Asset)
+	}
+	if now.Indexed || len(now.Steps) != 0 || now.IssuedHeight != 0 || now.UpdatedHeight != 0 {
+		t.Errorf("索引还没有这个版本，却给出了路线: indexed=%t，%d 步，签发于 %d，变更于 %d", now.Indexed, len(now.Steps), now.IssuedHeight, now.UpdatedHeight)
+	}
+	// 第 1 块时的样子索引里是全的，照常给出。
+	var old AssetDetail
+	get(t, base, "/assets/"+id.String()+"?height=1", &old)
+	if !old.Indexed || len(old.Steps) != 1 || old.Version != 0 {
+		t.Errorf("第 1 块时的仓单不对: indexed=%t，%d 步", old.Indexed, len(old.Steps))
+	}
+
+	syncAll(t, f)
+	var synced AssetDetail
+	get(t, base, "/assets/"+id.String(), &synced)
+	if !synced.Indexed || len(synced.Steps) != 2 || synced.UpdatedHeight != 2 {
+		t.Errorf("索引跟上之后的仓单不对: indexed=%t，%d 步，变更于 %d", synced.Indexed, len(synced.Steps), synced.UpdatedHeight)
+	}
+}
+
+// 节点换到了另一条同名的链上，索引还没来得及重置。资产 ID 由链名、发行人和序号算出，
+// 两条链上可以有同一个 ID 的两张仓单，不能给新链的记录配上旧链的路线。
+func TestAssetWhenNodeSwitchedChain(t *testing.T) {
+	issuer, alice, bob := account(t, "issuer"), account(t, "alice"), account(t, "bob")
+	a := newTestChain(t, "rwa-scan-same-name", issuer, alice, bob)
+	b := newTestChain(t, "rwa-scan-same-name", issuer, alice, bob)
+	id := a.issue(issuer, alice.Address, 365)
+	a.mine()
+	if other := b.issue(issuer, bob.Address, 30); other != id {
+		t.Fatal("两条同名的链上，同一发行人的第一张仓单应当是同一个 ID")
+	}
+	b.mine()
+
+	src := &switchSrc{cur: a.client}
+	f, base := serve(t, src)
+	src.set(b.client)
+	var before AssetDetail
+	get(t, base, "/assets/"+id.String(), &before)
+	if before.Holder != bob.Address {
+		t.Fatalf("节点应已给出新链上的记录: %+v", before.Asset)
+	}
+	if before.Indexed || len(before.Steps) != 0 {
+		t.Errorf("给新链的仓单配上了旧链的路线: %+v", before.Steps)
+	}
+
+	syncAll(t, f)
+	var after AssetDetail
+	get(t, base, "/assets/"+id.String(), &after)
+	if !after.Indexed || len(after.Steps) != 1 || *after.Steps[0].To != bob.Address {
+		t.Errorf("索引换到新链之后的仓单不对: indexed=%t，%+v", after.Indexed, after.Steps)
+	}
+}
+
+// 地址页上余额和序号来自节点，三个数来自索引，两部分必须是同一个高度上的。
+func TestAccountCountsAtNodeHeight(t *testing.T) {
+	issuer, holder := account(t, "issuer"), account(t, "holder")
+	n := newTestChain(t, "rwa-scan-account", issuer, holder)
+	id := n.issue(issuer, issuer.Address, 365)
+	n.mine()
+	// stale 不为空时，节点答的是它：读完账户之后链又往前走了的情形。
+	var stale atomic.Pointer[rpc.Account]
+	f, base := serve(t, &hookSrc{Source: n.client, after: func(_ string, result any) {
+		if acc, ok := result.(*rpc.Account); ok && stale.Load() != nil {
+			*acc = *stale.Load()
+		}
+	}})
+	path := "/accounts/" + holder.Address.String()
+
+	// 索引慢一块：回答之前先补上。
+	n.transfer(issuer, id, holder.Address)
+	n.mine()
+	var behind AccountDetail
+	get(t, base, path, &behind)
+	if behind.Height != 2 || behind.Held != 1 || behind.TxCount != 1 {
+		t.Errorf("索引慢一块时: 高度 %d，持有 %d 张，交易 %d 笔，应为 2、1、1", behind.Height, behind.Held, behind.TxCount)
+	}
+
+	// 索引快一块：节点答的是第 2 块时的账户，索引已经有了第 3 块里转回去的那一笔。
+	var at2 rpc.Account
+	if err := n.client.Call(rpc.MethodAccount, rpc.AddressParam{Address: holder.Address}, &at2); err != nil {
+		t.Fatal(err)
+	}
+	n.transfer(holder, id, issuer.Address)
+	n.mine()
+	syncAll(t, f)
+	stale.Store(&at2)
+	var ahead AccountDetail
+	get(t, base, path, &ahead)
+	if ahead.Height != 2 || ahead.Held != 1 || ahead.TxCount != 1 {
+		t.Errorf("索引快一块时: 高度 %d，持有 %d 张，交易 %d 笔，应为 2、1、1", ahead.Height, ahead.Held, ahead.TxCount)
+	}
+	stale.Store(nil)
+	var head AccountDetail
+	get(t, base, path, &head)
+	if head.Height != 3 || head.Held != 0 || head.TxCount != 2 {
+		t.Errorf("链头上: 高度 %d，持有 %d 张，交易 %d 笔，应为 3、0、2", head.Height, head.Held, head.TxCount)
+	}
+}
+
+// 索引还没跟上时，刚上链的仓单、区块和交易要问节点，不能把它们的 ID 当成空地址。
+func TestSearchWhenIndexBehind(t *testing.T) {
+	issuer := account(t, "issuer")
+	n := newTestChain(t, "rwa-scan-search", issuer)
+	f, base := serve(t, n.client) // 索引停在高度 0。
+	id := n.issue(issuer, issuer.Address, 365)
+	payID := n.pay(issuer, account(t, "alice").Address, 1)
+	blk := n.mine()
+
+	check := func(when string) {
+		t.Helper()
+		for q, want := range map[string]SearchResult{
+			id.String():              {Kind: "asset", Ref: id.String()},
+			blk.Header.ID().String(): {Kind: "block", Ref: "1"},
+			payID.String():           {Kind: "tx", Ref: payID.String()},
+			issuer.Address.String():  {Kind: "address", Ref: issuer.Address.String()},
+		} {
+			var r SearchResult
+			get(t, base, "/search?q="+q, &r)
+			if r.Kind != want.Kind || r.Ref != want.Ref {
+				t.Errorf("%s搜索 %s 得到 %s %s，应为 %s %s", when, q[:12], r.Kind, r.Ref, want.Kind, want.Ref)
+			}
+		}
+	}
+	check("索引落后时")
+	syncAll(t, f)
+	check("索引跟上后")
 }
 
 func TestU64JSON(t *testing.T) {
