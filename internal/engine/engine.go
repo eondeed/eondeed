@@ -26,7 +26,7 @@ import (
 type Network interface {
 	// SendProposal 广播本节点的提议。区块正文不随提议广播，由对方来取。
 	SendProposal(p *types.Proposal, pol []*types.Vote)
-	// SendVote 广播本节点的投票。
+	// SendVote 广播一张投票：本节点自己的，或者转发别的验证者的。
 	SendVote(v *types.Vote)
 	// FetchBlock 向其他节点索取一个候选区块的正文，取到后交给 DeliverBlock。
 	// holders 是已知持有它的验证者。

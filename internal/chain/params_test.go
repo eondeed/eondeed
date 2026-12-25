@@ -10,6 +10,7 @@ import (
 
 	"eondeed/internal/codec"
 	"eondeed/internal/state"
+	"eondeed/internal/store"
 	"eondeed/internal/types"
 )
 
@@ -97,5 +98,41 @@ func TestKeysFollowHeight(t *testing.T) {
 	}
 	if keys, err := e.c.View().Keys(types.Address{7}); err != nil || keys != nil {
 		t.Fatalf("不存在的账户不该有公钥（%v）", err)
+	}
+}
+
+// 组块时就要查提议者是不是验证者。组出来的区块记在缓存里，CheckBlock 遇到它不再
+// 重新校验；不在这里查的话，同一个区块 CheckBlock 说可以、独立校验说不行。
+func TestBuildBlockRejectsNonValidator(t *testing.T) {
+	a := newActor(t)
+	e := newEnv(t, nil, []*actor{a})
+	if b, err := e.c.BuildBlock(a.addr, e.now); err == nil {
+		_, _, verr := e.c.ValidateBlock(b)
+		t.Fatalf("不是验证者的账户组出了区块，CheckBlock 的结论是 %v，独立校验的结论是 %v", e.c.CheckBlock(b), verr)
+	}
+	b, err := e.c.BuildBlock(e.proposer, e.now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.c.CheckBlock(b); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := e.c.ValidateBlock(b); err != nil {
+		t.Fatalf("验证者组的区块应当通过独立校验，实际 %v", err)
+	}
+}
+
+// 创世配置在打开链的时候校验：余额大到加一份出块奖励就溢出的，建不起链来。
+func TestOpenRejectsGenesisWithoutRewardRoom(t *testing.T) {
+	e := newEnv(t, nil, nil)
+	g := *e.gen
+	g.Alloc = []types.GenesisAccount{{Address: e.proposer, Balance: math.MaxUint64 - g.Params.BlockReward + 1}}
+	st, err := store.OpenMem()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := Open(st, &g, DefaultConfig()); err == nil {
+		t.Fatal("余额加一份出块奖励就溢出的创世配置应当被拒绝")
 	}
 }

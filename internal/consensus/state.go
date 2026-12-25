@@ -112,6 +112,26 @@ func (vs *voteSet) votesFor(id codec.Hash) []*types.Vote {
 	return out
 }
 
+// all 返回这一阶段收到的全部票，按验证者地址排序。
+func (vs *voteSet) all() []*types.Vote {
+	out := make([]*types.Vote, 0, len(vs.byVal))
+	for _, v := range vs.byVal {
+		out = append(out, v)
+	}
+	sortVotes(out)
+	var extra []*types.Vote
+	for _, list := range vs.extra {
+		extra = append(extra, list...)
+	}
+	sort.SliceStable(extra, func(i, j int) bool {
+		if c := bytes.Compare(extra[i].Validator[:], extra[j].Validator[:]); c != 0 {
+			return c < 0
+		}
+		return bytes.Compare(extra[i].BlockID[:], extra[j].BlockID[:]) < 0
+	})
+	return append(out, extra...)
+}
+
 // quorum 返回得到超过三分之二投票权的区块 ID。全零的 ID 表示空票过了三分之二。
 // 作恶的投票权不到三分之一时，最多只有一个 ID 能达到。
 func (vs *voteSet) quorum(vals *types.ValidatorSet) (codec.Hash, bool) {
@@ -298,6 +318,13 @@ func (s *State) enterHeight(now, prevStart time.Time) {
 	} else {
 		startAt := now
 		if !prevStart.IsZero() {
+			// 上一个高度在它计划的开始时刻之前就结束了：从别的节点取回已确认的
+			// 区块时就是这样。这时从现在起算，不从那个还没到的时刻起算。否则每追
+			// 一个区块，计划时刻就往后推一个出块间隔，追完几十个区块后要白等
+			// 几十个间隔才开始下一个高度。
+			if prevStart.After(now) {
+				prevStart = now
+			}
 			if t := prevStart.Add(s.cfg.BlockInterval); t.After(now) {
 				startAt = t
 			}
@@ -420,6 +447,22 @@ func (s *State) recover() *resumePoint {
 			s.addVote(v, true)
 		}
 	}
+	for _, e := range rec.RoundEnds {
+		if e == nil {
+			continue
+		}
+		// 同样再验一遍。这些预提交是别的验证者投的，装回来之后可以转发给
+		// 还停在那一轮的节点。
+		for _, v := range e.Precommits {
+			if v == nil || v.Type != types.VotePrecommit || v.Height != s.height || v.Round != e.Round {
+				continue
+			}
+			if s.vals.VerifyVote(s.cfg.ChainID, v) != nil {
+				continue
+			}
+			s.addVote(v, false)
+		}
+	}
 	if s.lockedRound >= 0 {
 		// 锁定的那一刻，这个区块也是本节点见过的、得到足够预投票的最近一个区块。
 		s.validRound, s.validID = s.lockedRound, s.lockedID
@@ -527,8 +570,6 @@ func sortVotes(vs []*types.Vote) {
 	})
 }
 
-// sign 调用签名器。签名记录写不进磁盘时再试几次：每次的内容相同，
-// 重复写没有害处。返回 ErrConflict 时不重试。
 // signFailure 说明一条消息为什么没能签出来。
 func signFailure(what string, err error) error {
 	if errors.Is(err, ErrRegress) {
@@ -537,6 +578,8 @@ func signFailure(what string, err error) error {
 	return fmt.Errorf("%s没能写进签名记录: %w", what, err)
 }
 
+// sign 调用签名器。签名记录写不进磁盘时再试几次：每次的内容相同，
+// 重复写没有害处。返回 ErrConflict 或 ErrRegress 时不重试。
 func (s *State) sign(fn func() error) error {
 	var err error
 	for i := 0; i < signAttempts; i++ {
@@ -638,6 +681,11 @@ func (s *State) valid(e *blockEntry) bool {
 		e.valid = s.app.CheckBlock(e.block) == nil
 	}
 	return e.valid
+}
+
+// timely 报告一个区块的时间戳有没有比本机时钟超前太多。
+func (s *State) timely(b *types.Block, now time.Time) bool {
+	return s.cfg.MaxClockDrift <= 0 || b.Header.TimeMs <= now.Add(s.cfg.MaxClockDrift).UnixMilli()
 }
 
 // buffer 暂存一条属于下一个高度的消息。
@@ -771,8 +819,17 @@ func (s *State) acceptVote(v *types.Vote, proof bool, now time.Time) error {
 	return nil
 }
 
-// help 在看到别的验证者还停在更早的一轮时，把自己在那一轮的投票补发出去。
-// 它可能正缺这些票才凑不够数。
+// help 在看到别的验证者还停在更早的一轮时，把它可能缺的票转发过去：
+//
+//   - 本节点手里那一轮的全部预投票和预提交，不只是自己投的。一张票可能只到了
+//     本节点，投它的验证者随后离线；本节点靠它凑够了数、进了后面的轮次，
+//     停在那一轮的节点却还差这一张。
+//   - 本节点上一轮结束的依据，也就是上一轮的预提交。落后的节点看到超过三分之一
+//     的投票权已经在那一轮，会跳过去，再凭这些预提交进入本节点所在的这一轮。
+//     本节点跳过了中间几轮、手里没有那几轮的票时，靠的是这一条。
+//
+// 每张票都带着投票者的签名，收到的节点逐张验证，转发的节点动不了手脚。
+// 对停在同一轮的节点，每个重发间隔至多转发一次。
 func (s *State) help(v *types.Vote, now time.Time) {
 	me, ok := s.me()
 	if !ok || v.Validator == me || v.Round >= s.round {
@@ -786,7 +843,18 @@ func (s *State) help(v *types.Vote, now time.Time) {
 		return
 	}
 	rs.lastHelp = now
-	s.resendVotes(v.Round)
+	for _, set := range []*voteSet{rs.prevotes, rs.precommits} {
+		for _, held := range set.all() {
+			s.emit(SendVote{Vote: held})
+		}
+	}
+	if prev := s.round - 1; prev != v.Round {
+		if prs := s.rounds[prev]; prs != nil && s.vals.HasQuorum(prs.precommits.total) {
+			for _, held := range prs.precommits.all() {
+				s.emit(SendVote{Vote: held})
+			}
+		}
+	}
 }
 
 func (s *State) resendVotes(round uint32) {
@@ -862,7 +930,7 @@ func (s *State) HandleTimeout(t Timer, now time.Time) []Output {
 	case TimerPrecommit:
 		// 第 65 行：预提交过了三分之二，但这一轮没有确认区块。
 		if t.Round == s.round {
-			s.startRound(s.round+1, now)
+			s.endRound(now)
 		}
 	case TimerRebroadcast:
 		s.rebroadcast(now)
@@ -870,6 +938,24 @@ func (s *State) HandleTimeout(t Timer, now time.Time) []Output {
 	}
 	s.advance(now)
 	return s.take()
+}
+
+// endRound 结束没有确认区块的当前轮，进入下一轮。
+//
+// 进入下一轮之前，先把让这一轮结束的预提交写进签名记录。本节点进了下一轮、
+// 在那里签过消息之后就不再回头；重启后内存里别人的票都没了，磁盘上的这一份
+// 是它向还停在这一轮的节点说明“这一轮已经结束”的唯一依据。写不进去就停下：
+// 带着说不清来由的轮次继续走，可能让全网停在两个轮次上谁也等不到谁。
+func (s *State) endRound(now time.Time) {
+	if s.signer != nil {
+		precommits := s.roundState(s.round).precommits.all()
+		err := s.sign(func() error { return s.signer.SaveRoundEnd(s.height, s.round, precommits) })
+		if err != nil {
+			s.fail(fmt.Errorf("高度 %d 第 %d 轮结束的依据没能写进签名记录: %w", s.height, s.round, err))
+			return
+		}
+	}
+	s.startRound(s.round+1, now)
 }
 
 // HandleCommit 处理从别的节点取回的已确认区块和它的提交证书。
@@ -965,7 +1051,7 @@ func (s *State) stepOnce(now time.Time) bool {
 			}
 			if ready {
 				id := codec.Hash{}
-				if unlocked && s.valid(e) {
+				if unlocked && s.timely(e.block, now) && s.valid(e) {
 					id = p.BlockID
 				}
 				s.vote(types.VotePrevote, id, nil)

@@ -5,6 +5,7 @@ package chain
 import (
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 
 	"eondeed/internal/codec"
@@ -259,6 +260,14 @@ func (c *Chain) BuildBlock(proposer types.Address, nowMs int64) (*types.Block, e
 	defer c.commitMu.Unlock()
 
 	head := c.Head()
+	// 这里组出来的区块会记在缓存里，CheckBlock 遇到它不再重新校验。
+	// 所以独立校验会查的区块头条件，这里要先查。
+	if _, ok := c.vals.Get(proposer); !ok {
+		return nil, errors.New("提议者不在验证者集合中")
+	}
+	if head.TimeMs == math.MaxInt64 {
+		return nil, errors.New("链头的时间戳已经是 64 位整数的上限，无法再组出时间戳更大的区块")
+	}
 	var lastCommit []byte
 	if head.Height > 0 {
 		var err error

@@ -178,7 +178,7 @@ type decoded struct {
 }
 
 const (
-	maxGossipBytes = 1 << 20
+	maxGossipBytes = types.MaxGossipBytes
 	maxReqBytes    = 256
 	streamTimeout  = 20 * time.Second
 	dialTimeout    = 3 * time.Second

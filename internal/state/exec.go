@@ -264,7 +264,12 @@ func (e *Executor) apply(o *Overlay, tx *types.Tx, sigsVerified bool) error {
 	if tx.Body.Nonce != acc.Nonce {
 		return &NonceError{Expected: acc.Nonce, Got: tx.Body.Nonce}
 	}
-	if _, carry := bits.Add64(o.fees, fee, 0); carry != 0 {
+	// 这一块的手续费之和连同出块奖励要一起记到提议者名下，加上这一笔之后不能溢出。
+	// 在这里就拦住：等到结算时才发现的话，整个区块都组不出来，这笔交易还留在
+	// 交易池里，下一块照样组不出来。
+	if sum, carry := bits.Add64(o.fees, fee, 0); carry != 0 {
+		return ErrOverflow
+	} else if _, carry := bits.Add64(sum, e.Params.BlockReward, 0); carry != 0 {
 		return ErrOverflow
 	}
 

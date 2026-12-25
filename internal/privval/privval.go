@@ -11,6 +11,9 @@
 // 那些票。预提交发出去之后这个区块就可能被确认，确认需要正文；全部节点同时
 // 重启时，正文只能从磁盘上找回来。
 //
+// 一轮没有确认区块而结束时，让它结束的那些预提交也写进来（SaveRoundEnd）。
+// 它们是别的验证者签的，本节点只是保管：重启之后要靠它们带落后的节点换轮。
+//
 // 签名记录按高度保存。一个高度的区块提交之后，链在同一个写入批次里
 // 把这个高度的记录删掉。
 package privval
@@ -47,6 +50,7 @@ type PV struct {
 	votes     map[string]*types.Vote
 	proposals map[uint32]*savedProposal
 	locks     map[uint32]*savedLock
+	ends      map[uint32]*savedRoundEnd
 	// top 是当前高度签过消息的最靠后一轮，没签过时是 -1。
 	top int64
 }
@@ -59,6 +63,13 @@ type savedLock struct {
 	// Block 是区块的编码。本节点提议过这个区块时为空：正文已经在提议的记录里。
 	Block    []byte
 	Prevotes []types.Vote
+}
+
+// savedRoundEnd 是签名记录里一轮结束的依据。
+type savedRoundEnd struct {
+	_          struct{} `cbor:",toarray"`
+	Round      uint32
+	Precommits []types.Vote
 }
 
 // savedProposal 是签名记录里的一份提议和它的区块。
@@ -91,6 +102,10 @@ func lockName(round uint32) string {
 	return fmt.Sprintf("l/%08x", round)
 }
 
+func roundEndName(round uint32) string {
+	return fmt.Sprintf("e/%08x", round)
+}
+
 // load 把某个高度的签名记录读进内存。
 func (pv *PV) load(height uint64) error {
 	if pv.loaded && pv.height == height {
@@ -103,6 +118,7 @@ func (pv *PV) load(height uint64) error {
 	votes := map[string]*types.Vote{}
 	proposals := map[uint32]*savedProposal{}
 	locks := map[uint32]*savedLock{}
+	ends := map[uint32]*savedRoundEnd{}
 	for i, name := range names {
 		switch {
 		case strings.HasPrefix(name, "v/"):
@@ -123,9 +139,15 @@ func (pv *PV) load(height uint64) error {
 				return fmt.Errorf("签名记录 %s 损坏: %w", name, err)
 			}
 			locks[sl.Round] = &sl
+		case strings.HasPrefix(name, "e/"):
+			var se savedRoundEnd
+			if err := codec.Unmarshal(values[i], &se); err != nil {
+				return fmt.Errorf("签名记录 %s 损坏: %w", name, err)
+			}
+			ends[se.Round] = &se
 		}
 	}
-	pv.height, pv.loaded, pv.votes, pv.proposals, pv.locks = height, true, votes, proposals, locks
+	pv.height, pv.loaded, pv.votes, pv.proposals, pv.locks, pv.ends = height, true, votes, proposals, locks, ends
 	pv.top = -1
 	for _, v := range votes {
 		pv.signedAt(v.Round)
@@ -265,6 +287,31 @@ func (pv *PV) SignProposal(p *types.Proposal, b *types.Block) error {
 	return nil
 }
 
+// SaveRoundEnd 实现 consensus.Signer。
+//
+// 这里不核对这些预提交：它们不是本节点签的，写进来也不构成本节点的任何表态。
+// 读出来用之前由状态机逐张验签。
+func (pv *PV) SaveRoundEnd(height uint64, round uint32, precommits []*types.Vote) error {
+	if err := pv.load(height); err != nil {
+		return err
+	}
+	if _, ok := pv.ends[round]; ok {
+		return nil
+	}
+	se := &savedRoundEnd{Round: round}
+	for _, v := range precommits {
+		if v == nil || v.Type != types.VotePrecommit || v.Height != height || v.Round != round {
+			return errors.New("换轮的依据里有不属于这一轮的票")
+		}
+		se.Precommits = append(se.Precommits, *v)
+	}
+	if err := pv.journal.PutJournal(height, roundEndName(round), codec.MustMarshal(se)); err != nil {
+		return err
+	}
+	pv.ends[round] = se
+	return nil
+}
+
 // Recover 实现 consensus.Signer。
 func (pv *PV) Recover(height uint64) (*consensus.Recovered, error) {
 	if err := pv.load(height); err != nil {
@@ -304,6 +351,14 @@ func (pv *PV) Recover(height uint64) (*consensus.Recovered, error) {
 			lock.Prevotes = append(lock.Prevotes, &vote)
 		}
 		rec.Locks = append(rec.Locks, lock)
+	}
+	for _, se := range pv.ends {
+		end := &consensus.RoundEnd{Round: se.Round}
+		for i := range se.Precommits {
+			vote := se.Precommits[i]
+			end.Precommits = append(end.Precommits, &vote)
+		}
+		rec.RoundEnds = append(rec.RoundEnds, end)
 	}
 	return rec, nil
 }

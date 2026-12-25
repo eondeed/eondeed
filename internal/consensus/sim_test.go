@@ -213,6 +213,8 @@ type sim struct {
 	decided      map[uint64]map[int]codec.Hash
 	commitRound  map[uint64]uint32
 	misbehaviors int
+	// relayed 是各节点转发别的验证者的票的次数。
+	relayed int
 	// onSigned 在节点每签出一条消息时调用，测试用它来在特定时刻制造故障。
 	onSigned func(n *simNode, k signKey, id codec.Hash)
 	// tolerateEquivocation 为 true 时，发现双投只记数，不让测试失败。
@@ -438,6 +440,12 @@ func (s *sim) exec(n *simNode, outs []consensus.Output) {
 				s.broadcast(n.idx, proposalMsg{o.Proposal, o.POL})
 			}
 		case consensus.SendVote:
+			if o.Vote.Validator != n.addr {
+				// 转发别的验证者的票：不是这个节点签的，不计入它签过的消息。
+				s.relayed++
+				s.broadcast(n.idx, voteMsg{o.Vote})
+				break
+			}
 			s.record(n, signKey{n.addr, o.Vote.Height, o.Vote.Round, o.Vote.Type.String()}, o.Vote.BlockID)
 			switch {
 			case n.byzantine && s.byzVote != nil:

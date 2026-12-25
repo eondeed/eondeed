@@ -108,6 +108,30 @@ type Genesis struct {
 	Validators []Validator      `json:"validators"`
 }
 
+// MaxValidators 是验证者集合的人数上限。
+//
+// 重新提议一个区块时，提议要附带它在更早一轮得到的全部预投票，最多每个验证者
+// 一张，而一条广播消息不能超过 MaxGossipBytes。每张票约 3.4 KB（其中 ML-DSA-65
+// 签名 3,309 字节），256 张约 0.87 MB，放得下；480 个验证者时三分之二多数的票
+// 就已经超过 1 MiB，提议发不出去，锁在那个区块上的节点等不到别人跟上。
+// 区块里的提交证书也是每个验证者一张预提交，受同一个上限约束。
+const MaxValidators = 256
+
+// MaxGossipBytes 是一条广播消息（提议、投票、交易）编码后的长度上限。
+const MaxGossipBytes = 1 << 20
+
+// RewardHorizon 是创世时要为出块奖励留足余量的区块数。
+//
+// 每个区块新发行一份出块奖励，总量只增不减，迟早会超过 64 位整数。创世配置
+// 必须保证前 RewardHorizon 个区块之内不会：创世总量加上这么多份奖励不超过
+// 2^64-1。这样在这个范围内，任何账户的余额、一个区块的手续费之和、提议者入账
+// 的金额都不会溢出，不需要逐处再判断。2^32 个区块按 2 秒一块是 272 年。
+const RewardHorizon = 1 << 32
+
+// MaxGenesisTimeMs 是创世时间的上限：公元 9999 年底。区块的时间戳只要求比上一块
+// 大，创世时间贴近 64 位整数上限的话，第 1 块的时间戳就无处可取。
+const MaxGenesisTimeMs = 253402300799999
+
 // Hash 返回创世哈希，第 1 块的 PrevHash 指向它。
 func (g *Genesis) Hash() codec.Hash {
 	return codec.Sum(codec.TagGenesis, codec.MustMarshal(g))
@@ -126,13 +150,16 @@ func (g *Genesis) Validate() error {
 	if err := g.Params.Validate(); err != nil {
 		return err
 	}
+	if g.TimeMs < 0 || g.TimeMs > MaxGenesisTimeMs {
+		return errors.New("创世时间必须在公元 1970 年到 9999 年之间")
+	}
 	if len(g.Validators) == 0 {
 		return errors.New("至少需要一个验证者")
 	}
-	// 创世配置要存进数据库再读回来，列表长度不能超过解码器接受的上限。
-	if len(g.Validators) > codec.MaxArrayElements {
-		return fmt.Errorf("验证者不能超过 %d 个", codec.MaxArrayElements)
+	if len(g.Validators) > MaxValidators {
+		return fmt.Errorf("验证者不能超过 %d 个", MaxValidators)
 	}
+	// 创世配置要存进数据库再读回来，列表长度不能超过解码器接受的上限。
 	if len(g.Alloc) > codec.MaxArrayElements {
 		return fmt.Errorf("创世分配不能超过 %d 条", codec.MaxArrayElements)
 	}
@@ -180,6 +207,11 @@ func (g *Genesis) Validate() error {
 		if carry != 0 {
 			return errors.New("创世总量溢出")
 		}
+	}
+	// 给出块奖励留余量，见 RewardHorizon。
+	hi, minted := bits.Mul64(g.Params.BlockReward, RewardHorizon)
+	if _, carry := bits.Add64(supply, minted, 0); hi != 0 || carry != 0 {
+		return fmt.Errorf("创世总量加上 %d 个区块的出块奖励超过了 64 位整数的上限", uint64(RewardHorizon))
 	}
 	return nil
 }

@@ -10,19 +10,27 @@
 // 由调用方执行。所以同一串输入总是得到同一串输出，可以在内存里的仿真网络上
 // 反复重放各种故障场景，再接到真实网络上。
 //
-// 与论文的三点差别：
+// 与论文的几点差别：
 //   - 提议只带区块 ID，正文另行传输。确认一个区块需要的是它的正文和足够的
 //     预提交，不要求持有提议者的签名。
 //   - 重新提议一个更早轮次里得到过足够预投票的区块时，提议附带那些预投票，
 //     没收到它们的节点也能跟上。
-//   - 论文假设消息终将送达。这里在长时间没有进展时重发自己的消息，
-//     并在看到落后的节点时把它所在那一轮的投票补发给它。
+//   - 提议的区块时间戳比本机时钟超前太多时预投空票，见 Config.MaxClockDrift。
+//   - 论文假设消息终将送达，而且一个诚实节点收到的消息，别的诚实节点迟早也会
+//     收到。广播网络不保证这两点，所以这里在长时间没有进展时重发自己的消息；
+//     看到别的验证者停在更早的一轮时，把自己手里那一轮的全部投票（包括别人投的）
+//     和上一轮结束的依据转发给它。只转发自己的票是不够的：一张票可能只到了
+//     一个节点，投票的验证者随后离线，这个节点靠它进了下一轮，别的节点却永远
+//     凑不够数。
 //
 // 论文没有讨论进程重启。这里的规则是：重启后的节点回到它签过消息的最靠后的
 // 一轮，处在它在那一轮已经走到的阶段，锁是它最近一次对非空区块的预提交。
 // 轮次从不后退，所以节点不会在更早的轮次里再签出任何消息；锁也从不后退到
 // 更早的轮次。这样重启前后签出的全部消息，与一个从未重启、只是停顿了一阵的
 // 节点签出的没有区别。
+//
+// 一轮没有确认区块而结束时，本节点把让它结束的那些预提交写进签名记录，再进入
+// 下一轮。重启之后它在下一轮里，这些预提交是它能带别的节点跟上来的唯一依据。
 package consensus
 
 import (
@@ -79,6 +87,14 @@ type Config struct {
 	TimeoutPrecommitDelta time.Duration
 	// Rebroadcast 是没有进展时重发自己消息的间隔。
 	Rebroadcast time.Duration
+	// MaxClockDrift 是提议的区块时间戳最多可以比本机时钟超前多少。超过的提议，
+	// 本节点预投空票。为 0 时不检查。
+	//
+	// 区块的时间戳由提议者填，协议只要求它比上一块大。不设上限的话，一个作恶的
+	// 提议者填进 64 位整数的最大值，这个区块一旦确认，之后再也组不出时间戳更大
+	// 的区块，链就永久停了。这个检查只在预投票时做，依据各节点自己的时钟，
+	// 不是区块有效性的一部分：已经确认的区块不论时间戳是多少都照常接受。
+	MaxClockDrift time.Duration
 }
 
 // DefaultConfig 返回默认时间参数。
@@ -93,6 +109,7 @@ func DefaultConfig(chainID string, blockInterval time.Duration) Config {
 		TimeoutPrecommit:      time.Second,
 		TimeoutPrecommitDelta: 500 * time.Millisecond,
 		Rebroadcast:           2 * time.Second,
+		MaxClockDrift:         30 * time.Second,
 	}
 }
 
@@ -145,6 +162,10 @@ type Signer interface {
 	// SignProposal 给提议签名并填入 Signature。b 是被提议的区块，
 	// 与提议一起保存：只有一个验证者时，重启后没有别处可以取回它。
 	SignProposal(p *types.Proposal, b *types.Block) error
+	// SaveRoundEnd 把一轮结束的依据写进签名记录：这一轮里投票权之和超过
+	// 三分之二的预提交。返回之前必须已经同步写到磁盘上。同一轮再次保存时
+	// 保留已有的记录。
+	SaveRoundEnd(height uint64, round uint32, precommits []*types.Vote) error
 	// Recover 返回本节点在该高度签过的全部消息，重启后用来恢复状态。
 	Recover(height uint64) (*Recovered, error)
 }
@@ -157,11 +178,19 @@ type Lock struct {
 	Prevotes []*types.Vote
 }
 
-// Recovered 是本节点在一个高度上签过的消息，以及预提交时一并保存的依据。
+// RoundEnd 是一轮没有确认区块而结束的依据。
+type RoundEnd struct {
+	Round uint32
+	// Precommits 是这一轮的预提交，投票权之和超过三分之二。
+	Precommits []*types.Vote
+}
+
+// Recovered 是本节点在一个高度上签过的消息，以及预提交和换轮时一并保存的依据。
 type Recovered struct {
 	Votes     []*types.Vote
 	Proposals []SignedProposal
 	Locks     []*Lock
+	RoundEnds []*RoundEnd
 }
 
 // SignedProposal 是本节点签过的一份提议和它的区块。
@@ -205,7 +234,8 @@ type SendProposal struct {
 	POL      []*types.Vote
 }
 
-// SendVote 要求广播一张投票。
+// SendVote 要求广播一张投票。它通常是本节点自己的票；给落后的节点补票时，
+// 也可能是本节点收到的、别的验证者签的票，原样转发。
 type SendVote struct{ Vote *types.Vote }
 
 // StartTimer 要求在 After 之后把 Timer 交回 HandleTimeout。
