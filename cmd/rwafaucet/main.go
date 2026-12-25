@@ -36,7 +36,8 @@ func usage() {
   --keys DIR           密钥文件所在的目录，默认 keys
   --account NAME       用来发币的账户，默认 faucet
   --password-file FILE 存放账户口令的文件，必填
-  --ledger FILE        领取记录，默认 claims.jsonl。重启后靠它恢复限额
+  --ledger FILE        领取记录，默认 claims.jsonl。重启后靠它恢复限额。同一份记录
+                       只能由一个服务使用，旁边的 FILE.lock 是它的锁
   --listen ADDR        HTTP 监听地址，默认 127.0.0.1:8090
   --amount AMOUNT      每次发多少，默认 10rwc。余额已有这么多的地址不再发
   --per-ip N           同一 IP 24 小时内可以领几次，默认 10

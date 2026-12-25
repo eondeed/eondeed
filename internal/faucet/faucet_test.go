@@ -242,6 +242,54 @@ func TestLimits(t *testing.T) {
 	}
 }
 
+// 同一份领取记录同时只能有一个服务在用。第二个打不开，也不能动到文件：
+// 打开时会把文件换成新的，先打开的那个之后记下的领取就都丢了。
+func TestLedgerIsExclusive(t *testing.T) {
+	e := newEnv(t, 1000*types.UnitsPerRWC, true)
+	f := e.open(nil)
+	want(t, claim(f, addr(1), "A"), "", time.Time{})
+
+	if other, err := New(f.cfg); err == nil {
+		other.Close()
+		t.Fatal("领取记录正在用，第二个服务不应打得开")
+	} else if !strings.Contains(err.Error(), "另一个发放服务") {
+		t.Errorf("报错应说明记录被另一个服务占着，得到: %v", err)
+	}
+	// 第一个服务照常记账，重启后都在。
+	want(t, claim(f, addr(2), "A"), "", time.Time{})
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// 关闭之后锁就放开了。
+	f = e.open(nil)
+	if len(f.ledger.recs) != 2 {
+		t.Errorf("重启后应有 2 条记录，得到 %d 条", len(f.ledger.recs))
+	}
+	want(t, claim(f, addr(2), "B"), "address_limited", e.clock().Add(Window))
+	if _, err := os.Stat(e.ledger + lockSuffix); err != nil {
+		t.Errorf("锁文件应留在领取记录旁边: %v", err)
+	}
+}
+
+// 领取记录读不出来时打开失败，锁也要放开：把文件修好就能再打开，不用等谁退出。
+func TestLedgerLockReleasedWhenOpenFails(t *testing.T) {
+	e := newEnv(t, 1000*types.UnitsPerRWC, true)
+	if err := os.Mkdir(e.ledger, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cfg := e.open(func(c *Config) { c.LedgerPath = filepath.Join(t.TempDir(), "other.jsonl") }).cfg
+	cfg.LedgerPath = e.ledger
+	if f, err := New(cfg); err == nil {
+		f.Close()
+		t.Fatal("领取记录是个目录，不应打得开")
+	}
+	if err := os.Remove(e.ledger); err != nil {
+		t.Fatal(err)
+	}
+	f := e.open(nil)
+	want(t, claim(f, addr(1), "A"), "", time.Time{})
+}
+
 func TestHasBalance(t *testing.T) {
 	e := newEnv(t, 1000*types.UnitsPerRWC, true)
 	f := e.open(nil)
@@ -262,6 +310,32 @@ func TestOutOfFunds(t *testing.T) {
 	}
 	// 没发出去的不占名额。
 	want(t, claim(f, addr(1), "A"), "out_of_funds", time.Time{})
+}
+
+// 交易池里排着的转账还没从余额里扣掉，判断余额时要算上：余额只够两笔时第三笔不受理，
+// 而不是受理了、到打包时才因为余额不足被移出。
+func TestQueuedTransfersCountAgainstBalance(t *testing.T) {
+	e := newEnv(t, 25*types.UnitsPerRWC, true)
+	f := e.open(nil)
+	want(t, claim(f, addr(1), "A"), "", time.Time{})
+	if info, err := f.Info(); err != nil || !info.Available {
+		t.Errorf("还够再发一次: %+v %v", info, err)
+	}
+	want(t, claim(f, addr(2), "A"), "", time.Time{})
+	want(t, claim(f, addr(3), "A"), "out_of_funds", time.Time{})
+	e.advance(infoTTL)
+	if info, err := f.Info(); err != nil || info.Available {
+		t.Errorf("排着的两笔已经把余额用完，不应显示可以领取: %+v %v", info, err)
+	}
+	if n, _ := e.c.Pool().Stats(); n != 2 || len(f.ledger.recs) != 2 {
+		t.Errorf("交易池里有 %d 笔，记了 %d 次领取，都应为 2", n, len(f.ledger.recs))
+	}
+	e.mine()
+	if e.balance(addr(1)) != amount || e.balance(addr(2)) != amount || e.balance(addr(3)) != 0 {
+		t.Error("受理的两笔都应到账，没受理的不应到账")
+	}
+	// 没受理的不占名额：余额补上之后可以再领。这里余额没有补，仍是不足。
+	want(t, claim(f, addr(3), "A"), "out_of_funds", time.Time{})
 }
 
 // 同一个区块里最多排 64 笔，排满后要等下一个区块。
@@ -358,6 +432,191 @@ func TestNodeUnreachable(t *testing.T) {
 	e.mine()
 	if e.balance(addr(1)) != amount || e.balance(addr(2)) != amount {
 		t.Error("两个地址都应正好收到一次")
+	}
+}
+
+// lost 让提交和查询交易都在节点处理完之后丢掉答复。
+func lost(method string) error {
+	if method == rpc.MethodSubmit || method == rpc.MethodTx {
+		return errors.New("connection reset")
+	}
+	return nil
+}
+
+func pending(e *env) int {
+	n, _ := e.c.Pool().Stats()
+	return n
+}
+
+// 提交和随后的查询都没等到答复，节点收到没有说不准。同一个地址再来时重交同一笔，
+// 不用新的 Nonce 另发一笔。
+func TestUnansweredSubmitIsResumed(t *testing.T) {
+	e := newEnv(t, 1000*types.UnitsPerRWC, true)
+	hook := &hookNode{Node: e.client}
+	f := e.open(func(c *Config) { c.Node = hook })
+	none := time.Time{}
+
+	// 交易其实进了节点。还没出块，领取人就重试了。
+	hook.after = lost
+	want(t, claim(f, addr(1), "A"), "node_unreachable", none)
+	if pending(e) != 1 || len(f.ledger.recs) != 0 {
+		t.Fatalf("交易池里应有 1 笔、还没有记账，实际 %d 笔、%d 条", pending(e), len(f.ledger.recs))
+	}
+	hook.after = nil
+	id, err := f.Claim(context.Background(), addr(1), "B")
+	want(t, err, "", none)
+	if pending(e) != 1 {
+		t.Fatalf("重试后交易池里有 %d 笔，应当还是原来那 1 笔", pending(e))
+	}
+	if info, err := e.c.Tx(id); err != nil || info.Tx.Pay().To != addr(1) {
+		t.Errorf("返回的应是原来那笔转账: %v", err)
+	}
+	// 记的是头一次来的那个来源。
+	if len(f.ledger.recs) != 1 || f.ledger.recs[0].Source != "A" || f.ledger.recs[0].TxID != id {
+		t.Errorf("领取记录不对: %+v", f.ledger.recs)
+	}
+	want(t, claim(f, addr(1), "A"), "address_limited", e.clock().Add(Window))
+	e.mine()
+	if got := e.balance(addr(1)); got != amount {
+		t.Errorf("应正好收到一次，余额是 %s", types.FormatAmount(got))
+	}
+
+	// 重试之前已经出块：币到了，这次领取也要补记上，不能回答“余额还够用”了事。
+	hook.after = lost
+	want(t, claim(f, addr(2), "A"), "node_unreachable", none)
+	hook.after = nil
+	e.mine()
+	want(t, claim(f, addr(2), "A"), "", none)
+	want(t, claim(f, addr(2), "A"), "address_limited", e.clock().Add(Window))
+	if pending(e) != 0 || e.balance(addr(2)) != amount || len(f.ledger.recs) != 2 {
+		t.Errorf("已上链的那笔应补记一条、不再发: 交易池 %d 笔，余额 %s，记录 %d 条",
+			pending(e), types.FormatAmount(e.balance(addr(2))), len(f.ledger.recs))
+	}
+	if len(f.unsettled) != 0 {
+		t.Errorf("弄清楚了的转账不应再记着: %d 笔", len(f.unsettled))
+	}
+}
+
+// 旧版本的节点对重复提交一律报错，不管那笔交易是在交易池里还是已经上链。
+// 这时要去查那笔交易，查得到就是发出去了，不能当成节点不收。
+func TestUnansweredSubmitResumedOnNodeRejectingDuplicates(t *testing.T) {
+	e := newEnv(t, 1000*types.UnitsPerRWC, true)
+	hook := &hookNode{Node: e.client}
+	f := e.open(func(c *Config) { c.Node = hook })
+	none := time.Time{}
+	// 第一次提交照常进节点、答复丢失；之后的提交都当作重复的拒绝掉。
+	first := true
+	old := func(method string) error {
+		if method == rpc.MethodSubmit && !first {
+			return &rpc.Error{Code: rpc.CodeTxRejected, Message: "交易已在交易池中"}
+		}
+		return nil
+	}
+	lostOnce := func(method string) error {
+		if first && (method == rpc.MethodSubmit || method == rpc.MethodTx) {
+			first = method != rpc.MethodTx
+			return errors.New("connection reset")
+		}
+		return nil
+	}
+
+	// 还在交易池里。
+	hook.before, hook.after = old, lostOnce
+	want(t, claim(f, addr(1), "A"), "node_unreachable", none)
+	want(t, claim(f, addr(1), "A"), "", none)
+	if pending(e) != 1 || len(f.ledger.recs) != 1 {
+		t.Fatalf("交易池里应当还是原来那 1 笔、记 1 条，实际 %d 笔、%d 条", pending(e), len(f.ledger.recs))
+	}
+	e.mine()
+
+	// 已经上链。
+	first = true
+	want(t, claim(f, addr(2), "A"), "node_unreachable", none)
+	e.mine()
+	want(t, claim(f, addr(2), "A"), "", none)
+	want(t, claim(f, addr(2), "A"), "address_limited", e.clock().Add(Window))
+	if pending(e) != 0 || e.balance(addr(1)) != amount || e.balance(addr(2)) != amount || len(f.ledger.recs) != 2 {
+		t.Errorf("两个地址都应正好收到一次、各记一条: 交易池 %d 笔，%s、%s，记录 %d 条", pending(e),
+			types.FormatAmount(e.balance(addr(1))), types.FormatAmount(e.balance(addr(2))), len(f.ledger.recs))
+	}
+}
+
+// 没等到答复的那笔其实没进节点，它的 Nonce 随后被别人的领取用掉了。
+// 那一笔还排着的时候说不准，不另发；上链之后原来那笔作废，才另发一笔。
+func TestUnansweredSubmitWhoseNonceWasTaken(t *testing.T) {
+	e := newEnv(t, 1000*types.UnitsPerRWC, true)
+	hook := &hookNode{Node: e.client}
+	f := e.open(func(c *Config) { c.Node = hook })
+	none := time.Time{}
+
+	hook.before = func(method string) error {
+		if method == rpc.MethodSubmit {
+			return errors.New("connection refused")
+		}
+		return nil
+	}
+	want(t, claim(f, addr(1), "A"), "node_unreachable", none)
+	hook.before = nil
+	want(t, claim(f, addr(2), "A"), "", none)
+	want(t, claim(f, addr(1), "A"), "busy", none)
+	if pending(e) != 1 {
+		t.Fatalf("交易池里有 %d 笔，应当只有第二个地址的那 1 笔", pending(e))
+	}
+	e.mine()
+	want(t, claim(f, addr(1), "A"), "", none)
+	e.mine()
+	if e.balance(addr(1)) != amount || e.balance(addr(2)) != amount || len(f.ledger.recs) != 2 {
+		t.Errorf("两个地址都应正好收到一次: %s、%s，记录 %d 条",
+			types.FormatAmount(e.balance(addr(1))), types.FormatAmount(e.balance(addr(2))), len(f.ledger.recs))
+	}
+}
+
+// 一笔转账一个周期过去还是弄不清，就不再让它挡着这个地址。
+func TestUnansweredSubmitGivenUpAfterWindow(t *testing.T) {
+	e := newEnv(t, 1000*types.UnitsPerRWC, true)
+	hook := &hookNode{Node: e.client}
+	f := e.open(func(c *Config) { c.Node = hook })
+	none := time.Time{}
+
+	hook.before = func(method string) error {
+		if method == rpc.MethodSubmit {
+			return errors.New("connection refused")
+		}
+		return nil
+	}
+	want(t, claim(f, addr(1), "A"), "node_unreachable", none)
+	hook.before = nil
+	// 第二个地址的转账占着同一个 Nonce，链一直不出块。
+	want(t, claim(f, addr(2), "A"), "", none)
+	e.advance(Window - time.Second)
+	want(t, claim(f, addr(1), "A"), "busy", none)
+	e.advance(time.Second)
+	want(t, claim(f, addr(1), "A"), "", none)
+	e.mine()
+	if e.balance(addr(1)) != amount || e.balance(addr(2)) != amount {
+		t.Error("两个地址都应正好收到一次")
+	}
+}
+
+// 记着的转账有上限，满了先清掉过了一个周期的。
+func TestUnansweredSubmitsAreBounded(t *testing.T) {
+	e := newEnv(t, 1000*types.UnitsPerRWC, true)
+	f := e.open(nil)
+	tx, err := e.account.Pay("rwa-faucet-test", 0, addr(0), amount, wallet.FeeInputs{BaseFee: types.DefaultParams().BaseFee})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range maxUnsettled {
+		f.keep(addr(i), "A", tx)
+	}
+	f.keep(addr(maxUnsettled), "A", tx)
+	if _, kept := f.unsettled[addr(maxUnsettled)]; kept || len(f.unsettled) != maxUnsettled {
+		t.Errorf("满了之后不应再记: %d 笔", len(f.unsettled))
+	}
+	e.advance(Window)
+	f.keep(addr(maxUnsettled), "A", tx)
+	if _, kept := f.unsettled[addr(maxUnsettled)]; !kept || len(f.unsettled) != 1 {
+		t.Errorf("过了一个周期的应被清掉，只剩新记的 1 笔，实际 %d 笔", len(f.unsettled))
 	}
 }
 

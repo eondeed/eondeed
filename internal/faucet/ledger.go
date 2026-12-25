@@ -4,11 +4,13 @@ import (
 	"bufio"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"time"
 
 	"eondeed/internal/codec"
+	"eondeed/internal/filelock"
 	"eondeed/internal/types"
 )
 
@@ -40,11 +42,37 @@ type ledger struct {
 	limits Limits
 	file   *os.File
 	recs   []record // 从旧到新
+	// unlock 释放这份文件的锁，关闭之后为 nil。
+	unlock func()
 }
 
-// openLedger 读出文件里还没过期的记录。过期的在这时从文件里去掉。
-// skipped 是读不懂的行数：写到一半断电会留下半行，丢掉它就好。
+// lockSuffix 接在领取记录的文件名后面，就是它的锁文件。锁文件从不删除。
+const lockSuffix = ".lock"
+
+// openLedger 打开领取记录，从打开到关闭一直独占它。已经有别的进程（或者本进程里
+// 另一个 ledger）在用时立即报错，不等。
+//
+// 必须先拿到锁再碰文件：打开时会把文件整个换成新的，而先打开的那一方手里还是
+// 旧文件，它之后记下的领取都写进一个已经没有名字的文件，重启后就读不到了。
 func openLedger(path string, limits Limits, now time.Time) (l *ledger, skipped int, err error) {
+	unlock, err := filelock.Lock(path+lockSuffix, 0, nil)
+	if errors.Is(err, filelock.ErrTimeout) {
+		return nil, 0, fmt.Errorf("领取记录 %s 正被另一个发放服务使用，同一份记录不能两个服务一起用", path)
+	}
+	if err != nil {
+		return nil, 0, err
+	}
+	if l, skipped, err = loadLedger(path, limits, now); err != nil {
+		unlock()
+		return nil, 0, err
+	}
+	l.unlock = unlock
+	return l, skipped, nil
+}
+
+// loadLedger 读出文件里还没过期的记录。过期的在这时从文件里去掉。
+// skipped 是读不懂的行数：写到一半断电会留下半行，丢掉它就好。
+func loadLedger(path string, limits Limits, now time.Time) (l *ledger, skipped int, err error) {
 	l = &ledger{limits: limits}
 	old, err := os.Open(path)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
@@ -133,4 +161,12 @@ func (l *ledger) add(r record) error {
 	return l.file.Sync()
 }
 
-func (l *ledger) close() error { return l.file.Close() }
+// close 关闭文件并放开锁。可以重复调用。
+func (l *ledger) close() error {
+	err := l.file.Close()
+	if l.unlock != nil {
+		l.unlock()
+		l.unlock = nil
+	}
+	return err
+}
