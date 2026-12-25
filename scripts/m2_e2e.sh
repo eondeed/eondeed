@@ -18,7 +18,7 @@ expect_fail() {
   local want="$1"
   shift
   if "$@" >"$WORK/out.txt" 2>&1; then fail "这条命令本应失败：$*"; fi
-  grep -q "$want" "$WORK/out.txt" || fail "失败原因里没有“$want”：$(cat "$WORK/out.txt")"
+  grep -q "$want" "$WORK/out.txt" || fail "失败原因里没有“${want}”：$(cat "$WORK/out.txt")"
 }
 
 # count_sigs：从 --json 输出里数出交易带了几个签名。
@@ -216,4 +216,4 @@ rwa doc verify --package "$LONG_PKG" --as auditor --height "$ISSUE_HEIGHT" >/dev
 stop_node
 ok "仓单记录、持有索引、历史证据和资料核验都与重启前一致"
 
-printf '\nM2 端到端验收全部通过（%d 步）。\n' "$STEP"
+passed M2

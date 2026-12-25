@@ -7,6 +7,12 @@
 # 所有数据写在临时目录里，结束后自动删除。用到的口令是临时生成的，
 # 只保护这次测试里的一次性密钥。
 #
+# 脚本最后一行调用 passed。没有走到那里就退出的，退出码一律不是 0。
+#
+# 变量名后面紧跟中文或中文标点时写成 ${NAME}。macOS 自带的 bash 3.2 在
+# C.UTF-8 这样的区域设置下会把后面的字节当成变量名的一部分，报“未绑定的变量”，
+# 而且这样退出时退出码是 0。
+#
 # 环境变量：
 #   RWA_E2E_PORT   节点 RPC 端口，默认 18545
 #   RWA_E2E_KEEP   设为 1 时保留临时目录，便于排查
@@ -21,6 +27,8 @@ WORK="$(mktemp -d "${TMPDIR:-/tmp}/rwa-${E2E_NAME:-e2e}.XXXXXX")"
 NODE_HOME="$WORK/node"
 NODE_PID=""
 STEP=0
+E2E_DONE=0
+E2E_RC=0
 
 export RWA_HOME="$WORK/wallet"
 export RWA_RPC="http://127.0.0.1:$PORT"
@@ -37,8 +45,17 @@ cleanup() {
   else
     rm -rf "$WORK"
   fi
+  # 只看退出码的自动化不能把半途退出当成通过。
+  if [[ "$E2E_DONE" != "1" && "$E2E_RC" == "0" ]]; then
+    printf '验收在第 %d 步半途退出，没有执行完，不算通过。\n' "$STEP" >&2
+    E2E_RC=1
+  fi
+  exit "$E2E_RC"
 }
-trap cleanup EXIT
+trap 'E2E_RC=$?; cleanup' EXIT
+
+# passed 在脚本的最后调用：打印成功标志。之后退出才算通过。
+passed() { E2E_DONE=1; printf '\n%s 端到端验收全部通过（%d 步）。\n' "$1" "$STEP"; }
 
 step() { STEP=$((STEP + 1)); printf '\n[%d] %s\n' "$STEP" "$1"; }
 ok()   { printf '    通过：%s\n' "$1"; }

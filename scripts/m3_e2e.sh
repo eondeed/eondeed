@@ -30,13 +30,13 @@ dc() {
 
 m3_cleanup() {
   if [[ "${RWA_E2E_KEEP:-0}" == "1" ]]; then
-    echo "容器保留，项目名 $PROJECT；清理命令：docker compose -p $PROJECT down -v"
+    echo "容器保留，项目名 ${PROJECT}；清理命令：docker compose -p $PROJECT down -v"
   else
     dc down -v --remove-orphans >/dev/null 2>&1 || true
   fi
   cleanup
 }
-trap m3_cleanup EXIT
+trap 'E2E_RC=$?; m3_cleanup' EXIT
 
 fail() {
   printf '    失败：%s\n' "$1" >&2
@@ -87,7 +87,7 @@ same_block() {
   for i in "$@"; do
     id="$(block_id "$i" "$h")"
     [[ -n "$id" ]] || fail "node$i 没有高度 $h 的区块"
-    [[ -z "$ref" || "$id" == "$ref" ]] || fail "高度 $h：node$i 的区块 $id 与其他节点的 $ref 不同"
+    [[ -z "$ref" || "$id" == "$ref" ]] || fail "高度 ${h}：node$i 的区块 $id 与其他节点的 $ref 不同"
     ref="$id"
   done
   echo "$ref"
@@ -104,7 +104,7 @@ mkdir -p "$WORK/image"
 CGO_ENABLED=0 GOOS=linux GOARCH="$ARCH" go build -o "$WORK/image/rwad" ./cmd/rwad
 cp deploy/Dockerfile "$WORK/image/"
 docker build -q -t rwa-node:local "$WORK/image" >/dev/null || fail "镜像构建失败"
-ok "镜像 rwa-node:local（linux/$ARCH，不依赖 CGO）"
+ok "镜像 rwa-node:local（linux/${ARCH}，不依赖 CGO）"
 
 step "生成账户和四个验证者的测试网"
 for name in warehouse alice bob val0 val1 val2 val3; do
@@ -195,7 +195,7 @@ done
 ROOT_REF=""
 for i in "${NODES[@]}"; do
   R="$(rwa_n "$i" --json block "$TR_H" | field state_root)"
-  [[ -z "$ROOT_REF" || "$R" == "$ROOT_REF" ]] || fail "高度 $TR_H：node$i 的状态根与其他节点不同"
+  [[ -z "$ROOT_REF" || "$R" == "$ROOT_REF" ]] || fail "高度 ${TR_H}：node$i 的状态根与其他节点不同"
   ROOT_REF="$R"
 done
 rwa_n 0 asset audit "$ASSET" >"$WORK/out.txt" || fail "node0 上的审计核验没有通过：$(cat "$WORK/out.txt")"
@@ -243,9 +243,9 @@ step "重启被停掉的验证者：从别的节点取回缺的区块"
 dc start node3 >/dev/null 2>&1
 wait_rpc 3
 TARGET="$(max_height 0 1 2)"
-wait_height "$TARGET" 90 3 || fail "node3 重启后 90 秒内没有追到高度 $TARGET（停在 $(height 3)）"
+wait_height "$TARGET" 90 3 || fail "node3 重启后 90 秒内没有追到高度 ${TARGET}（停在 $(height 3)）"
 same_block "$TARGET" "${NODES[@]}" >/dev/null
-ok "node3 停在高度 $STOPPED_AT，重启后追到 $TARGET，区块与其他节点相同"
+ok "node3 停在高度 ${STOPPED_AT}，重启后追到 ${TARGET}，区块与其他节点相同"
 
 step "2 对 2 分区：两边都凑不够三分之二，停止确认"
 for a in 0 1; do
@@ -271,9 +271,9 @@ step "恢复网络：各节点重新连上并收敛"
 for i in "${NODES[@]}"; do dc exec -T "node$i" iptables -F; done
 HEALED=$SECONDS
 TARGET=$(( $(max_height "${NODES[@]}") + 4 ))
-wait_height "$TARGET" 120 "${NODES[@]}" || fail "恢复后 120 秒内四个节点没有都确认到高度 $TARGET（现在 $(height 0) $(height 1) $(height 2) $(height 3)）"
+wait_height "$TARGET" 120 "${NODES[@]}" || fail "恢复后 120 秒内四个节点没有都确认到高度 ${TARGET}（现在 $(height 0) $(height 1) $(height 2) $(height 3)）"
 same_block "$TARGET" "${NODES[@]}" >/dev/null
-ok "恢复后 $((SECONDS - HEALED)) 秒内四个节点都确认到高度 $TARGET，区块相同"
+ok "恢复后 $((SECONDS - HEALED)) 秒内四个节点都确认到高度 ${TARGET}，区块相同"
 
 step "四个节点同时强杀，只回来三个：缺哪一个都继续出块"
 # 全体停机后，正在进行的那个高度只能靠各节点磁盘上的签名记录接着走：自己签过
@@ -291,11 +291,11 @@ for missing in "${NODES[@]}"; do
   for i in "${BACK[@]}"; do wait_rpc "$i"; done
   # 连着四个高度里必有一个轮到缺席的节点提议，要换轮才能过去。
   wait_height $((H + 4)) 120 "${BACK[@]}" ||
-    fail "四个节点同时停下后只启动了 node${BACK[*]}，120 秒内没有确认到高度 $((H + 4))（停机前是 $H）"
+    fail "四个节点同时停下后只启动了 node${BACK[*]}，120 秒内没有确认到高度 $((H + 4))（停机前是 ${H}）"
   dc start "node$missing" >/dev/null 2>&1
   wait_rpc "$missing"
   TARGET="$(max_height "${BACK[@]}")"
-  wait_height "$TARGET" 90 "${NODES[@]}" || fail "node$missing 回来后 90 秒内没有追到高度 $TARGET（停在 $(height "$missing")）"
+  wait_height "$TARGET" 90 "${NODES[@]}" || fail "node$missing 回来后 90 秒内没有追到高度 ${TARGET}（停在 $(height "$missing")）"
   same_block "$TARGET" "${NODES[@]}" >/dev/null
 done
 ok "四次全体强杀，每次缺一个不同的节点：其余三个都从停下的地方接着出块，缺席的节点回来后追上，确认到高度 $TARGET"
@@ -314,7 +314,7 @@ same_block "$TARGET" "${NODES[@]}" >/dev/null
 dc logs --no-log-prefix >"$WORK/all.log" 2>&1
 grep -q "矛盾" "$WORK/all.log" && fail "有节点报告了同一位置的矛盾消息：$(grep "矛盾" "$WORK/all.log" | head -3)"
 grep -q "panic" "$WORK/all.log" && fail "有节点崩溃：$(grep -A3 "panic" "$WORK/all.log" | head -8)"
-ok "四个节点各被强杀一次，重启后都继续参与，确认到高度 $TARGET；全部日志里没有矛盾签名的报告"
+ok "四个节点各被强杀一次，重启后都继续参与，确认到高度 ${TARGET}；全部日志里没有矛盾签名的报告"
 
 step "停止测试网，从创世重放 node3 的链"
 FINAL="$(max_height "${NODES[@]}")"
@@ -325,8 +325,7 @@ dc run --rm --no-deps -T --entrypoint /usr/local/bin/rwad node3 \
   replay --home /node --data /data --out /tmp/replay --verbose >"$WORK/replay.txt" 2>&1 || fail "重放失败：$(tail -5 "$WORK/replay.txt")"
 grep -q "均与源链一致" "$WORK/replay.txt" || fail "重放没有报告一致"
 SHORT_ID="$(awk -v h="$FINAL" '$1 == "高度" && $2 == h {print $6}' "$WORK/replay.txt")"
-[[ -n "$SHORT_ID" && "$FINAL_ID" == "$SHORT_ID"* ]] || fail "重放得到的高度 $FINAL 的区块（$SHORT_ID）与运行时的 $FINAL_ID 不符"
+[[ -n "$SHORT_ID" && "$FINAL_ID" == "$SHORT_ID"* ]] || fail "重放得到的高度 $FINAL 的区块（${SHORT_ID}）与运行时的 $FINAL_ID 不符"
 ok "$(grep '重放完成' "$WORK/replay.txt" | sed 's/  */ /g')；每块的提交证书重新验过，高度 $FINAL 的区块与运行时一致"
 
-echo
-echo "M3 端到端验收全部通过（$STEP 步）。"
+passed M3

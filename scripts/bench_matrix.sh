@@ -82,7 +82,7 @@ fi
   echo "Docker：$(docker version --format '{{.Server.Version}}' 2>/dev/null)，$(docker info --format '虚拟机 {{.NCPU}} 核、{{.MemTotal}} 字节内存，内核 {{.KernelVersion}}' 2>/dev/null)"
   echo "磁盘剩余：用户目录所在的盘 $(df -Pk "$HOME" | awk 'NR == 2 {printf "%d", $4 / 1048576}') GiB，仓库所在的盘 $(df -Pk "$ROOT" | awk 'NR == 2 {printf "%d", $4 / 1048576}') GiB"
   echo "每个节点容器的限制：CPU ${RWA_NODE_CPUS:-4} 核，内存 ${RWA_NODE_MEM:-4g}（默认值写在 deploy/docker-compose.yml 里）"
-  echo "矩阵：轮数 $ROUNDS，固定到达率 $RATE 笔每秒，限速网络 $NETEM，测量窗口 $DURATION 秒，A 组和 B 组占比 $AB_SHARE，C 组占比 $C_SHARES"
+  echo "矩阵：轮数 ${ROUNDS}，固定到达率 $RATE 笔每秒，限速网络 ${NETEM}，测量窗口 $DURATION 秒，A 组和 B 组占比 ${AB_SHARE}，C 组占比 $C_SHARES"
   echo "固定到达率：$FIXED_LANES 条序列，预热 $FIXED_WARMUP 秒。不限速发送：$OPEN_LANES 条序列，预热 $OPEN_WARMUP 秒。最多排空 $DRAIN 秒"
   echo
 } >> "$OUT/environment.txt"

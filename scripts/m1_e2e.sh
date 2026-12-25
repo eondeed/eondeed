@@ -53,17 +53,17 @@ PAY_TXID="$(echo "$PAY" | field txid)"
 [[ "$(echo "$PAY" | field status)" == "confirmed" ]] || fail "转账交易未确认"
 BOB_BAL="$(rwa --json account bob | field balance)"
 ALICE_BAL="$(rwa --json account alice | field balance)"
-[[ "$BOB_BAL" == "25000000" ]] || fail "bob 余额为 $BOB_BAL，应为 25000000"
+[[ "$BOB_BAL" == "25000000" ]] || fail "bob 余额为 ${BOB_BAL}，应为 25000000"
 WANT=$((1000000000 - 25000000 - REG_FEE - PAY_FEE))
-[[ "$ALICE_BAL" == "$WANT" ]] || fail "alice 余额为 $ALICE_BAL，应为 $WANT"
-ok "转账交易 $(echo "$PAY" | field size) 字节，手续费 $PAY_FEE；两边余额与手续费逐单位吻合"
+[[ "$ALICE_BAL" == "$WANT" ]] || fail "alice 余额为 ${ALICE_BAL}，应为 $WANT"
+ok "转账交易 $(echo "$PAY" | field size) 字节，手续费 ${PAY_FEE}；两边余额与手续费逐单位吻合"
 
 step "查询回执"
 TX="$(rwa --json tx "$PAY_TXID")"
 [[ "$(echo "$TX" | field status)" == "confirmed" ]] || fail "回执状态不是已确认"
 PAY_HEIGHT="$(echo "$TX" | field height)"
 rwa --json block "$PAY_HEIGHT" | grep -q "$PAY_TXID" || fail "区块 $PAY_HEIGHT 里找不到这笔交易"
-ok "交易在高度 $PAY_HEIGHT，区块的交易列表里有它"
+ok "交易在高度 ${PAY_HEIGHT}，区块的交易列表里有它"
 
 step "无效操作被节点拒绝"
 if rwa pay --from bob --to alice --amount 1rwc >"$WORK/out.txt" 2>&1; then fail "未登记的账户转账成功了"; fi
@@ -126,6 +126,6 @@ done
 [[ "$(rwa --json tx "$PAY_TXID" | field status)" == "confirmed" ]] || fail "重启后查不到已确认的交易"
 rwa proof verify --file "$WORK/bob.proof.json" >/dev/null || fail "重启后旧高度的证明不再通过"
 stop_node
-ok "原链头不变，重启后继续出块到高度 $AFTER_HEIGHT；余额、回执和旧高度的证明都还在"
+ok "原链头不变，重启后继续出块到高度 ${AFTER_HEIGHT}；余额、回执和旧高度的证明都还在"
 
-printf '\nM1 端到端验收全部通过（%d 步）。\n' "$STEP"
+passed M1

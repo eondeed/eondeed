@@ -152,6 +152,11 @@ check_env() {
   done
 }
 
+# BENCH_DONE 在脚本走到最后时置 1。没有走到那里就退出的，退出码一律不是 0：
+# macOS 自带的 bash 3.2 因“未绑定的变量”退出时退出码是 0，只看退出码的调用者
+# （bench_matrix.sh）会把半途退出当成这一批跑完了。
+BENCH_DONE=0
+BENCH_RC=0
 cleanup() {
   if [[ -n "$NET" ]] && docker_alive; then dc down -v --remove-orphans >/dev/null 2>&1 || true; fi
   if [[ "${BENCH_KEEP:-0}" == "1" ]]; then
@@ -159,8 +164,13 @@ cleanup() {
   else
     rm -rf "$WORK"
   fi
+  if [[ "$BENCH_DONE" != "1" && "$BENCH_RC" == "0" ]]; then
+    printf '错误：压测脚本半途退出，没有执行完\n' >&2
+    BENCH_RC=1
+  fi
+  exit "$BENCH_RC"
 }
-trap cleanup EXIT
+trap 'BENCH_RC=$?; cleanup' EXIT
 
 die() { printf '错误：%s\n' "$1" >&2; exit 1; }
 say() { printf '%s %s\n' "$(date +%H:%M:%S)" "$1"; }
@@ -272,7 +282,7 @@ done
 COMMIT="$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 if [[ -n "$(git -C "$ROOT" status --porcelain -- . ':(exclude)bench/results' 2>/dev/null)" ]]; then COMMIT="$COMMIT-dirty"; fi
 
-say "编译并构建节点镜像（代码版本 $COMMIT）"
+say "编译并构建节点镜像（代码版本 ${COMMIT}）"
 go build -o bin/ ./cmd/...
 ARCH="$(docker version --format '{{.Server.Arch}}')"
 mkdir -p "$WORK/image" "$OUT" "$WORKLOADS"
@@ -344,7 +354,7 @@ print(max(int(math.ceil(need)), $LANES * 3))")"
           fi
           attempt=1
           while :; do
-            if (( attempt == 1 )); then say "[$done_runs/$total] $run"; else say "[$done_runs/$total] $run（第 $attempt 遍）"; fi
+            if (( attempt == 1 )); then say "[$done_runs/$total] $run"; else say "[$done_runs/$total] ${run}（第 $attempt 遍）"; fi
             rm -rf "$OUT/$run"
             check_env || exit 4
             dc down -v --remove-orphans >/dev/null 2>&1 || true
@@ -374,7 +384,7 @@ print(max(int(math.ceil(need)), $LANES * 3))")"
               if [[ "${BENCH_LOGS:-0}" == "1" ]]; then save_logs "$OUT/$run"; fi
               if disturbed "$OUT/$run"; then
                 if (( attempt < ATTEMPTS )); then
-                  say "    受干扰：共识验签平均每次 $(probe_us "$OUT/$run") 微秒，超过 $PROBE_MAX_US。这一遍移到 _disturbed/，重跑"
+                  say "    受干扰：共识验签平均每次 $(probe_us "$OUT/$run") 微秒，超过 ${PROBE_MAX_US}。这一遍移到 _disturbed/，重跑"
                   set_aside "$run"
                   attempt=$((attempt + 1)); redone=$((redone + 1))
                   continue
@@ -400,4 +410,5 @@ done
 
 say "运行结束：共 $total 次，其中已有结果跳过 $skipped 次，失败 $failed 次；因受干扰重跑 $redone 遍，仍受干扰 $still 次"
 python3 "$ROOT/bench/analyze.py" "$OUT" "$PROBE_MAX_US"
+BENCH_DONE=1
 (( failed == 0 ))
