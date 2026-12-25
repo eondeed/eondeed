@@ -7,8 +7,12 @@
 // 永远补不上空缺的交易把池子占满，别人正常的交易就进不来了。
 //
 // 交易进了池子之后也可能被移出而没有上链：打包时执行失败、序号被别的交易
-// 用掉、池满时被挤掉。最近被移出的交易和原因记在 Dropped 里，查询交易时
-// 可以告诉提交者，不让它无声无息地消失。
+// 用掉、池满时被挤掉、区块确认之后不再成立。最近被移出的交易和原因记在
+// Dropped 里，查询交易时可以告诉提交者，不让它无声无息地消失。
+//
+// 只有出块的节点在打包时试执行交易。不出块的节点如果只等着交易上链或者序号被
+// 用掉，一笔已经不成立的交易就会一直排在它的池里，占着发送者的序号。所以每确认
+// 一个区块，各节点都按新的状态把受影响的交易重新检查一遍，见 recheck。
 package mempool
 
 import (
@@ -38,12 +42,16 @@ var (
 type DropKind int
 
 const (
-	// DropFailed：打包时执行失败，或者同一账户排在它前面的交易执行失败。
+	// DropFailed：打包时执行失败，或者区块确认后发送者付不起它，或者同一账户排在
+	// 它前面的交易因为这两种原因被移出。
 	DropFailed DropKind = iota + 1
 	// DropReplaced：它的 Nonce 已经被另一笔上链的交易用掉。
 	DropReplaced
 	// DropEvicted：池满时给能立即打包的交易让位。别的节点可能还留着它。
 	DropEvicted
+	// DropObsolete：它要操作的仓单已经变了（版本走过了它签署的那一个、已经核销、
+	// 换了持有人），它不可能再生效。
+	DropObsolete
 )
 
 // Dropped 是一笔被移出交易池的交易的记录。
@@ -51,12 +59,19 @@ type Dropped struct {
 	Kind   DropKind
 	Reason string
 	seq    uint64
+	// 这笔交易的发送者和 Nonce。查询时用来核对这个 Nonce 后来有没有被用掉。
+	sender types.Address
+	nonce  uint64
 }
 
-// Final 报告这笔交易是否在哪个节点上都不会再上链。只有序号已被别的交易用掉时
-// 才能这样说：试执行失败和池满挤出都只是本节点的事，别的节点可能还留着它，
-// 条件变了（账户收到了钱，排在前面的序号被另一笔补上）它仍能上链。
-func (d Dropped) Final() bool { return d.Kind == DropReplaced }
+// Final 报告这笔交易是否在哪个节点上都不会再上链。序号已被别的交易用掉、要操作的
+// 仓单已经变了，才能这样说：这两样看的都是已确认的状态，各个节点是一样的。
+// 试执行失败和池满挤出只是本节点的事，别的节点可能还留着它，条件变了（账户收到
+// 了钱，排在前面的序号被另一笔补上）它仍能上链。
+func (d Dropped) Final() bool { return d.Kind == DropReplaced || d.Kind == DropObsolete }
+
+// reasonReplaced 是序号被用掉时记下的原因。
+const reasonReplaced = "它的 Nonce 已被另一笔上链的交易使用"
 
 // droppedKept 是保留多少条被移出的记录。
 const droppedKept = 4096
@@ -94,6 +109,7 @@ type entry struct {
 	missed   uint32 // 那之后又错过了几个区块
 	patience uint32 // 错过这么多个就该重新广播
 	due      bool   // 已经排在 overdue 里
+	resent   uint32 // 已经被取去重新广播了几次
 }
 
 type queue struct {
@@ -128,6 +144,9 @@ type Pool struct {
 	gappedBytes int
 	gappedQs    map[*queue]struct{}
 
+	// byAsset 是池里转移、核销各张仓单的交易。仓单变了的时候靠它找出要重新检查的。
+	byAsset map[codec.Hash]map[*entry]struct{}
+
 	// 最近被移出的交易。dropRing 按先后循环覆盖。
 	dropped  map[codec.Hash]Dropped
 	dropRing []codec.Hash
@@ -143,6 +162,7 @@ func New(cfg Config, exec *state.Executor, reader func() StateReader) *Pool {
 		byID:     map[codec.Hash]*entry{},
 		senders:  map[types.Address]*queue{},
 		gappedQs: map[*queue]struct{}{},
+		byAsset:  map[codec.Hash]map[*entry]struct{}{},
 		dropped:  map[codec.Hash]Dropped{},
 	}
 }
@@ -212,13 +232,14 @@ func (p *Pool) evictGapped(keep *queue) bool {
 		}
 	}
 	p.remove(victim, worst)
-	p.noteDropped(worst.tx.ID(), DropEvicted, "交易池已满，它前面的 Nonce 还空着，被能立即打包的交易挤出")
+	p.noteDropped(worst.tx, DropEvicted, "交易池已满，它前面的 Nonce 还空着，被能立即打包的交易挤出")
 	p.refresh(victim)
 	return true
 }
 
 // noteDropped 记下一笔被移出的交易。
-func (p *Pool) noteDropped(id codec.Hash, kind DropKind, reason string) {
+func (p *Pool) noteDropped(tx *types.Tx, kind DropKind, reason string) {
+	id := tx.ID()
 	p.dropSeq++
 	// 第 n 条记录放在第 (n-1) mod droppedKept 个位置，它顶替的是第 n-droppedKept 条。
 	slot := int((p.dropSeq - 1) % droppedKept)
@@ -232,14 +253,28 @@ func (p *Pool) noteDropped(id codec.Hash, kind DropKind, reason string) {
 		}
 		p.dropRing[slot] = id
 	}
-	p.dropped[id] = Dropped{Kind: kind, Reason: reason, seq: p.dropSeq}
+	p.dropped[id] = Dropped{Kind: kind, Reason: reason, seq: p.dropSeq, sender: tx.Body.Sender, nonce: tx.Body.Nonce}
 }
 
 // Dropped 返回一笔交易被移出交易池的记录。只保留最近的一批，节点重启后清空。
+//
+// 记录是移出那一刻写的，之后的事它不知道：一笔因为余额不足被移出的交易，它的
+// Nonce 后来被另一笔交易用掉了，它就不会再上链，可记录还写着“别的节点可能还
+// 留着”。所以这里对照已确认的 Nonce 再看一眼，用掉了就改成 DropReplaced。
+//
+// 调用方要先确认这笔交易自己没有上链，并且在这之后再查一次：它自己上了链的话，
+// 它的 Nonce 同样已经用掉，这里分不出来。
 func (p *Pool) Dropped(id codec.Hash) (Dropped, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	d, ok := p.dropped[id]
+	if !ok || d.Final() {
+		return d, ok
+	}
+	if acc, err := p.reader().Account(d.sender); err == nil && acc.Nonce > d.nonce {
+		d.Kind, d.Reason = DropReplaced, reasonReplaced
+		p.dropped[id] = d
+	}
 	return d, ok
 }
 
@@ -309,6 +344,12 @@ func (p *Pool) Add(tx *types.Tx) error {
 	q.byNonce[tx.Body.Nonce] = e
 	p.byID[tx.ID()] = e
 	p.bytes += tx.Size()
+	if id, ok := assetUsed(tx); ok {
+		if p.byAsset[id] == nil {
+			p.byAsset[id] = map[*entry]struct{}{}
+		}
+		p.byAsset[id][e] = struct{}{}
+	}
 	p.refresh(q)
 	delete(p.dropped, tx.ID()) // 被移出过的交易重新提交进来了
 	return nil
@@ -371,15 +412,7 @@ func (p *Pool) precheck(tx *types.Tx) (*types.AccountKeys, error) {
 		return nil, state.ErrNotRegistered
 	}
 
-	cost := tx.Body.Fee
-	if pay := tx.Pay(); pay != nil {
-		var carry uint64
-		cost, carry = bits.Add64(cost, pay.Amount, 0)
-		if carry != 0 {
-			return nil, state.ErrInsufficientBalance
-		}
-	}
-	if acc.Balance < cost {
+	if !affordable(tx, acc.Balance) {
 		return nil, state.ErrInsufficientBalance
 	}
 	if err := p.exec.Precheck(view, tx); err != nil {
@@ -399,6 +432,26 @@ func (p *Pool) precheck(tx *types.Tx) (*types.AccountKeys, error) {
 	}
 	// 队列在验签通过后才创建，验签失败的交易不会在池里留下任何东西。
 	return keys, nil
+}
+
+// affordable 报告余额够不够付这笔交易的手续费和它转出的金额。
+func affordable(tx *types.Tx, balance uint64) bool {
+	cost := tx.Body.Fee
+	if pay := tx.Pay(); pay != nil {
+		var carry uint64
+		if cost, carry = bits.Add64(cost, pay.Amount, 0); carry != 0 {
+			return false
+		}
+	}
+	return balance >= cost
+}
+
+// assetUsed 返回一笔转移或核销交易作用的仓单。签发不算：它是新建一张仓单。
+func assetUsed(tx *types.Tx) (codec.Hash, bool) {
+	if tx.Body.Type != types.TxTransfer && tx.Body.Type != types.TxRedeem {
+		return codec.Hash{}, false
+	}
+	return tx.AssetID()
 }
 
 // higherPriority 报告 a 是否应排在 b 前面。
@@ -460,7 +513,7 @@ func (p *Pool) Select(maxBytes uint64, accept func(*types.Tx) error) []*types.Tx
 		sender := e.tx.Body.Sender
 		q := p.senders[sender]
 		if err := accept(e.tx); err != nil {
-			p.dropFrom(q, e.tx, err)
+			p.dropFrom(q, e.tx, "打包时执行失败："+err.Error())
 			continue
 		}
 		used += e.size
@@ -472,7 +525,8 @@ func (p *Pool) Select(maxBytes uint64, accept func(*types.Tx) error) []*types.Tx
 	return out
 }
 
-// Committed 在区块提交后调用，移除已上链的交易和因此过期的交易。
+// Committed 在区块提交后调用，移除已上链的交易和因此过期的交易，再按新的状态
+// 重新检查受这个区块影响的交易（见 recheck）。调用时链头必须已经是这个区块。
 // room 是这个区块的交易字节数离上限还差多少，见 noteMissed。
 func (p *Pool) Committed(txs []*types.Tx, room uint64) {
 	p.mu.Lock()
@@ -480,16 +534,69 @@ func (p *Pool) Committed(txs []*types.Tx, room uint64) {
 	defer p.noteMissed(room)
 	next := map[types.Address]uint64{}
 	onChain := make(map[codec.Hash]struct{}, len(txs))
+	var assets []codec.Hash
 	for _, tx := range txs {
 		if n := tx.Body.Nonce + 1; n > next[tx.Body.Sender] {
 			next[tx.Body.Sender] = n
 		}
 		onChain[tx.ID()] = struct{}{}
+		if id, ok := tx.AssetID(); ok && len(p.byAsset[id]) > 0 {
+			assets = append(assets, id)
+		}
 	}
 	for sender, n := range next {
 		if q := p.senders[sender]; q != nil {
 			p.advance(q, n, onChain)
 		}
+	}
+	p.recheck(next, assets)
+}
+
+// recheck 在一个区块确认之后，按新的已确认状态重新检查受它影响的交易，把不再
+// 成立的移出。senders 是这个区块里有交易的发送者，assets 是这个区块动过的仓单。
+//
+// 查两样，都是进池时查过、而这个区块可能改变了结论的：
+//
+//   - 仓单。转移、核销交易签署的是仓单的某一个版本。仓单变了之后，它可能永远不会
+//     再生效：版本已经走过了它签署的那一个，仓单已经核销，或者到了它签署的版本
+//     而持有人不是它的发送者。这样的交易只移出它自己，记为 DropObsolete。同一账户
+//     排在它后面的交易留着：补上这个 Nonce，它们照样能上链。
+//   - 余额。发送者刚有交易上链，余额少了，现在排在最前面的那一笔可能付不起了。
+//     出块的节点在打包时试执行，付不起就把它和后面的一起移出；这里照样处理。
+//     这不是定论（账户以后可能收到钱），所以记为 DropFailed。
+//
+// 别的账户的交易不受影响：余额只会因为自己的交易减少，登记不能撤销。
+func (p *Pool) recheck(senders map[types.Address]uint64, assets []codec.Hash) {
+	if len(p.byID) == 0 {
+		return
+	}
+	view := p.reader()
+	for _, id := range assets {
+		for e := range p.byAsset[id] {
+			err := p.exec.Precheck(view, e.tx)
+			if err == nil {
+				continue
+			}
+			q := p.senders[e.tx.Body.Sender]
+			p.remove(q, e)
+			p.noteDropped(e.tx, DropObsolete, "区块确认后，它要操作的仓单已经变了，这笔交易不会再生效："+err.Error())
+			p.refresh(q)
+		}
+	}
+	for sender := range senders {
+		q := p.senders[sender]
+		if q == nil {
+			continue
+		}
+		e := q.byNonce[q.next]
+		if e == nil {
+			continue
+		}
+		acc, err := view.Account(sender)
+		if err != nil || affordable(e.tx, acc.Balance) {
+			continue
+		}
+		p.dropFrom(q, e.tx, "区块确认后发送者的余额不够付这笔交易："+state.ErrInsufficientBalance.Error())
 	}
 }
 
@@ -520,12 +627,14 @@ const (
 //
 // 头一次看到一笔交易排得上，只记下来，不算错过：那个区块可能在它到来之前就
 // 提议了。
+//
+// 累计的次序见 missedHeap：重新广播过的排在没有广播过的后面。
 func (p *Pool) noteMissed(room uint64) {
 	p.blocks++
 	if room == 0 || len(p.byID) == 0 {
 		return
 	}
-	h := make(entryHeap, 0, len(p.senders))
+	h := make(missedHeap, 0, len(p.senders))
 	for _, q := range p.senders {
 		if e := q.byNonce[q.next]; e != nil {
 			h = append(h, e)
@@ -555,25 +664,80 @@ func (p *Pool) noteMissed(room uint64) {
 	}
 }
 
+// missedHeap 是 noteMissed 累计“位置”时的次序：重新广播次数少的在前，次数相同的
+// 按打包的次序。
+//
+// 广播过仍然没有上链的交易，多半是出块的节点不认它：比如它试执行通不过，而本节点
+// 看不出来。它如果一直排在前面，每个区块的空位都先算给它，排在后面的交易就永远
+// 不算错过，得不到重新广播。让它每广播一次就往后排，后面的交易才轮得到。
+type missedHeap []*entry
+
+func (h missedHeap) Len() int { return len(h) }
+func (h missedHeap) Less(i, j int) bool {
+	if h[i].resent != h[j].resent {
+		return h[i].resent < h[j].resent
+	}
+	return higherPriority(h[i], h[j])
+}
+func (h missedHeap) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
+func (h *missedHeap) Push(x any)   { *h = append(*h, x.(*entry)) }
+func (h *missedHeap) Pop() any {
+	old := *h
+	n := len(old)
+	e := old[n-1]
+	*h = old[:n-1]
+	return e
+}
+
 // Overdue 取出该重新广播的交易的原始字节，最多 limit 笔，见 noteMissed。
-// 同一发送者的按 Nonce 从小到大。取出的交易要再错过加倍的区块数才会再被取出。
+// 取出的交易要再错过加倍的区块数才会再被取出。
+//
+// 同一发送者的按 Nonce 从小到大，分几次取也是这样：对方的池子满了的时候只收马上
+// 能打包的，Nonce 靠后的先到会被拒绝。发送者之间保持到期的先后。
 func (p *Pool) Overdue(limit int) [][]byte {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	var out [][]byte
-	n := 0
-	for ; n < len(p.overdue) && len(out) < limit; n++ {
-		e := p.byID[p.overdue[n]]
+	var due []*entry
+	first := map[types.Address]int{} // 各发送者头一次出现的位置
+	seen := map[*entry]struct{}{}
+	for _, id := range p.overdue {
+		e := p.byID[id]
 		if e == nil || !e.due {
 			continue // 已经上链，或者被移出了（之后又进来的是另一条记录）
 		}
+		if _, dup := seen[e]; dup {
+			continue
+		}
+		seen[e] = struct{}{}
+		if _, ok := first[e.tx.Body.Sender]; !ok {
+			first[e.tx.Body.Sender] = len(due)
+		}
+		due = append(due, e)
+	}
+	sort.SliceStable(due, func(i, j int) bool {
+		a, b := due[i].tx.Body, due[j].tx.Body
+		if a.Sender == b.Sender {
+			return a.Nonce < b.Nonce
+		}
+		return first[a.Sender] < first[b.Sender]
+	})
+	n := len(due)
+	if n > limit {
+		n = max(limit, 0)
+	}
+	out := make([][]byte, 0, n)
+	for _, e := range due[:n] {
 		e.due, e.missed = false, 0
+		e.resent++
 		if e.patience < missedMax {
 			e.patience *= 2
 		}
 		out = append(out, e.tx.Raw())
 	}
-	p.overdue = append(p.overdue[:0], p.overdue[n:]...)
+	p.overdue = p.overdue[:0]
+	for _, e := range due[n:] {
+		p.overdue = append(p.overdue, e.tx.ID())
+	}
 	return out
 }
 
@@ -590,23 +754,24 @@ func (p *Pool) advance(q *queue, n uint64, onChain map[codec.Hash]struct{}) {
 		}
 		p.remove(q, e)
 		if _, ok := onChain[e.tx.ID()]; !ok {
-			p.noteDropped(e.tx.ID(), DropReplaced, "它的 Nonce 已被另一笔上链的交易使用")
+			p.noteDropped(e.tx, DropReplaced, reasonReplaced)
 		}
 	}
 	q.next = n
 	p.refresh(q)
 }
 
-// dropFrom 移除执行失败的交易 failed，以及同一发送者排在它后面的全部交易。
-func (p *Pool) dropFrom(q *queue, failed *types.Tx, cause error) {
+// dropFrom 移除通不过的交易 failed，以及同一发送者排在它后面的全部交易。
+// reason 是 failed 被移出的原因。
+func (p *Pool) dropFrom(q *queue, failed *types.Tx, reason string) {
 	nonce := failed.Body.Nonce
 	for n, e := range q.byNonce {
 		switch {
 		case n == nonce:
-			p.noteDropped(e.tx.ID(), DropFailed, "打包时执行失败："+cause.Error())
+			p.noteDropped(e.tx, DropFailed, reason)
 		case n > nonce:
-			p.noteDropped(e.tx.ID(), DropFailed,
-				"同一账户排在它前面的交易 "+failed.ID().Short()+" 执行失败（"+cause.Error()+"），后面的交易一并移出")
+			p.noteDropped(e.tx, DropFailed,
+				"同一账户排在它前面的交易 "+failed.ID().Short()+" 被移出（"+reason+"），后面的交易一并移出")
 		default:
 			continue
 		}
@@ -619,6 +784,13 @@ func (p *Pool) remove(q *queue, e *entry) {
 	delete(q.byNonce, e.tx.Body.Nonce)
 	delete(p.byID, e.tx.ID())
 	p.bytes -= e.tx.Size()
+	if id, ok := assetUsed(e.tx); ok {
+		if set := p.byAsset[id]; set != nil {
+			if delete(set, e); len(set) == 0 {
+				delete(p.byAsset, id)
+			}
+		}
+	}
 }
 
 // Get 返回池中的交易，不存在时返回 nil。

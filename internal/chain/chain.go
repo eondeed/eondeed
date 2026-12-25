@@ -219,7 +219,8 @@ func (c *Chain) Snapshot() (store.Head, *state.View) {
 type DroppedError struct {
 	Kind   mempool.DropKind
 	Reason string
-	// Final 为 true 表示这笔交易的序号已被别的交易用掉，在哪个节点上都不会再上链。
+	// Final 为 true 表示这笔交易在哪个节点上都不会再上链：它的序号已被别的交易
+	// 用掉，或者它要操作的仓单已经变了。
 	Final bool
 }
 
@@ -576,10 +577,19 @@ func (c *Chain) Tx(id codec.Hash) (*TxInfo, error) {
 		}
 	}
 	if !ok {
-		if d, was := c.pool.Dropped(id); was {
+		d, was := c.pool.Dropped(id)
+		if !was {
+			return nil, ErrNotFound
+		}
+		// 移出记录对照的是此刻已确认的序号。这笔交易自己在别的节点打包、刚刚上了链
+		// 的话，它的序号同样已经用掉，记录会说“被另一笔交易用掉”。索引是先于链头
+		// 写的，所以看过记录之后再查一次索引，就不会把已确认的交易说成不会上链。
+		if loc, ok, err = c.st.TxLocation(id); err != nil {
+			return nil, err
+		}
+		if !ok {
 			return nil, &DroppedError{Kind: d.Kind, Reason: d.Reason, Final: d.Final()}
 		}
-		return nil, ErrNotFound
 	}
 	b, err := c.BlockAt(loc.Height)
 	if err != nil {

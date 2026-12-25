@@ -3,12 +3,25 @@ package rpc
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"sync/atomic"
 	"time"
 )
+
+// idText 把答复里的 id 写成报错用的文字。
+func idText(raw json.RawMessage) string {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return "空的"
+	}
+	if len(raw) > 40 {
+		return string(raw[:40]) + "…"
+	}
+	return string(raw)
+}
 
 // Client 是 JSON-RPC 客户端。
 type Client struct {
@@ -32,8 +45,15 @@ func NewClient(url string) *Client {
 }
 
 // Call 调用一个方法并把结果解到 result。节点返回的错误以 *Error 形式返回。
+//
+// 只有两种答复算数：一个错误对象，或者一份对得上这次请求的结果。别的都按
+// “没有得到答复”处理，返回普通的错误：HTTP 状态不是 2xx 却带着结果，答复的 id
+// 不是这次请求的，要结果而结果是空的。节点自己不会这样答；会这样答的是出了故障
+// 的网关或代理，那时请求有没有到节点是不知道的。调用方对“不知道”都有相应的
+// 处理（钱包把交易留着再查），把这样的答复当成成功就绕过了它。
 func (c *Client) Call(method string, params, result any) error {
-	reqBody := map[string]any{"jsonrpc": "2.0", "id": c.id.Add(1), "method": method}
+	id := c.id.Add(1)
+	reqBody := map[string]any{"jsonrpc": "2.0", "id": id, "method": method}
 	if params != nil {
 		reqBody["params"] = params
 	}
@@ -51,17 +71,29 @@ func (c *Client) Call(method string, params, result any) error {
 		return err
 	}
 	var env struct {
+		ID     json.RawMessage `json:"id"`
 		Result json.RawMessage `json:"result"`
 		Error  *Error          `json:"error"`
 	}
 	if err := json.Unmarshal(body, &env); err != nil {
 		return fmt.Errorf("节点返回了无法解析的响应（HTTP %d）", resp.StatusCode)
 	}
+	// 错误对象照实返回，不看 HTTP 状态和 id：限流的答复是节点前面的 nginx 直接给的，
+	// 状态是 429，也不知道请求的 id。它算不算“明确拒绝”由调用方按错误码判断。
 	if env.Error != nil {
 		return env.Error
 	}
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return fmt.Errorf("节点返回了 HTTP %d，没有按约定答复", resp.StatusCode)
+	}
+	if got, err := strconv.ParseUint(string(bytes.TrimSpace(env.ID)), 10, 64); err != nil || got != id {
+		return fmt.Errorf("节点的答复对不上这次请求（请求的 id 是 %d，答复的是 %s）", id, idText(env.ID))
+	}
 	if result == nil {
 		return nil
+	}
+	if r := bytes.TrimSpace(env.Result); len(r) == 0 || bytes.Equal(r, []byte("null")) {
+		return errors.New("节点的答复里没有结果")
 	}
 	// 结果里没有固定类型的部分（例如交易的载荷）按原样保留数字。默认的做法是
 	// 把它们解成浮点数，超过 2^53 的金额再输出时末位会变。

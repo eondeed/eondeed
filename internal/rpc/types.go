@@ -61,19 +61,22 @@ type ErrorData struct {
 	Dropped string `json:"dropped,omitempty"`
 	// Kind 是移出的种类，见下面的常量。
 	Kind string `json:"kind,omitempty"`
-	// Final 为 true 表示这笔交易的序号已经被别的交易用掉，它在哪个节点上都不会再上链。
-	// 为 false 时只是本节点不再保留它，别的节点可能还留着。
+	// Final 为 true 表示这笔交易在哪个节点上都不会再上链：它的序号已经被别的交易
+	// 用掉，或者它要操作的仓单已经变了。为 false 时只是本节点不再保留它，别的节点
+	// 可能还留着。调用方按这一项判断，不必认识 Kind 的每一种取值。
 	Final bool `json:"final,omitempty"`
 }
 
 // 交易被移出交易池的种类。
 const (
-	// DroppedFailed：本节点打包时试执行没有通过。
+	// DroppedFailed：本节点打包时试执行没有通过，或者区块确认后发送者付不起它。
 	DroppedFailed = "failed"
 	// DroppedReplaced：它的序号已被另一笔上链的交易使用。
 	DroppedReplaced = "replaced"
 	// DroppedEvicted：池满时被挤出。
 	DroppedEvicted = "evicted"
+	// DroppedObsolete：它要操作的仓单已经变了，它不会再生效。
+	DroppedObsolete = "obsolete"
 )
 
 func (e *Error) Error() string { return e.Message }

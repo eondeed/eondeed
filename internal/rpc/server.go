@@ -117,18 +117,25 @@ func decodeParams(raw json.RawMessage, v any) *Error {
 	return nil
 }
 
+// droppedKind 把交易池的移出种类换成接口里的写法。
+func droppedKind(k mempool.DropKind) string {
+	switch k {
+	case mempool.DropFailed:
+		return DroppedFailed
+	case mempool.DropReplaced:
+		return DroppedReplaced
+	case mempool.DropObsolete:
+		return DroppedObsolete
+	default:
+		return DroppedEvicted
+	}
+}
+
 func (s *Server) internal(err error) *Error {
 	var dropped *chain.DroppedError
 	if errors.As(err, &dropped) {
-		kind := DroppedEvicted
-		switch dropped.Kind {
-		case mempool.DropFailed:
-			kind = DroppedFailed
-		case mempool.DropReplaced:
-			kind = DroppedReplaced
-		}
 		return &Error{Code: CodeNotFound, Message: dropped.Error(),
-			Data: &ErrorData{Dropped: dropped.Reason, Kind: kind, Final: dropped.Final}}
+			Data: &ErrorData{Dropped: dropped.Reason, Kind: droppedKind(dropped.Kind), Final: dropped.Final}}
 	}
 	if errors.Is(err, chain.ErrNotFound) {
 		return &Error{Code: CodeNotFound, Message: "未找到"}
