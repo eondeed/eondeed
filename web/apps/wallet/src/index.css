@@ -17,8 +17,7 @@
 
 :root {
   --side: 15rem;
-  /* 欢迎页和新建账户左边那一栏。 */
-  --split: 24rem;
+  --split: clamp(26rem, 43vw, 40rem);
   --pad: clamp(1.75rem, 3.4vw, 5.5rem);
   /* 整条换的底色，和色块的底色。色块放在换过底色的地方时，反过来用深一层的。 */
   --band: var(--surface);
@@ -248,7 +247,7 @@ body,
   }
 }
 
-/* 左边一列导航。当前项和官网、浏览器顶栏的一样，用一道 3px 的线标出来，压在分界线上。 */
+/* 左侧栏固定，分组、当前项和账户菜单的样式在 desktop.css。 */
 .side {
   display: flex;
   width: var(--side);
@@ -257,29 +256,16 @@ body,
   border-right: 1px solid var(--line-strong);
 }
 .side-link {
-  position: relative;
   display: flex;
   width: 100%;
   align-items: center;
-  gap: 0.9rem;
-  padding: 0.6rem 1.5rem;
   color: var(--text-2);
   font-weight: 500;
   text-align: left;
-  transition: color 120ms;
 }
 .side-link:hover,
 .side-link[aria-current="page"] {
   color: var(--text);
-}
-.side-link[aria-current="page"]::after {
-  content: "";
-  position: absolute;
-  top: 0.4rem;
-  right: -2px;
-  bottom: 0.4rem;
-  width: 3px;
-  background: var(--text);
 }
 .side-link:focus-visible,
 .side-account:focus-visible {
@@ -414,6 +400,7 @@ body,
 /* 列表，一行一条线，和浏览器的表格一样。带 onClick 的整行都能点，行里的按钮给键盘用。 */
 .list-wrap {
   container-type: inline-size;
+  overflow-x: auto;
 }
 .list {
   width: 100%;
@@ -519,8 +506,8 @@ body,
   padding: 1.25rem var(--pad) clamp(1.5rem, 3.5svh, 3rem);
 }
 .hero-amount {
-  margin: 0.5rem 0 0.9rem -0.04em;
-  font-size: min(5.25rem, 13svh, (100vw - var(--side) - 2 * var(--pad)) / (var(--chars) * 0.62));
+  margin: 0.35rem 0 0.7rem -0.04em;
+  font-size: min(4.5rem, 11svh, 100cqi / (var(--chars) * 0.64));
   letter-spacing: -0.045em;
   line-height: 1;
 }
@@ -528,23 +515,6 @@ body,
   color: var(--text-2);
   font-size: 0.42em;
   letter-spacing: 0;
-}
-
-/* 一张仓单。底边是每笔要带的签名，按字节分段：双签多出来的那一段是朱红。 */
-.receipt-tile {
-  position: relative;
-  display: grid;
-  width: 100%;
-  gap: 1rem;
-  overflow: hidden;
-  padding-bottom: 1.6rem;
-}
-.receipt-tile-bytes {
-  position: absolute;
-  inset: auto 0 0;
-  display: flex;
-  height: 6px;
-  background: var(--line);
 }
 
 @keyframes drawer-in {
@@ -566,6 +536,111 @@ body,
   animation: modal-in 160ms cubic-bezier(0.2, 0.8, 0.2, 1);
 }
 
+/* 解锁、欢迎和新建账户。窗口缩矮时让表单自己滚动，保留标题栏和窗口按钮。 */
+.gate {
+  display: grid;
+  grid-template-rows: clamp(4.25rem, 10svh, 5.5rem) minmax(0, 1fr);
+  height: 100%;
+}
+.gate-bar {
+  display: flex;
+  align-items: center;
+  gap: 1.5rem;
+  padding-inline: var(--pad);
+  border-bottom: 1px solid var(--line-strong);
+}
+.gate-bar[data-mac] {
+  padding-left: max(106px, var(--pad));
+}
+.gate-main {
+  --gate-pad: clamp(2rem, 4.8vw, 6rem);
+  display: grid;
+  grid-template-columns: var(--split) minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr) auto;
+}
+/* 署名单独占左下角一行，右侧的仓单动画和建户表单仍可用满窗口高度。 */
+.gate-main > :nth-child(2) {
+  grid-area: 1 / 2 / -1 / 3;
+}
+.gate-credit {
+  grid-area: 2 / 1;
+  padding: 0 var(--gate-pad) clamp(1.25rem, 4svh, 3rem);
+}
+.gate-panel {
+  display: flex;
+  min-height: 0;
+  padding: clamp(1.25rem, 4svh, 3rem) var(--gate-pad);
+  overflow-y: auto;
+}
+.gate-credit .course-identity,
+.gate-content {
+  width: 100%;
+  max-width: 25rem;
+  min-width: 0;
+  margin: auto;
+}
+.gate-title {
+  font-size: clamp(2.2rem, 3.55vw, 3.75rem);
+}
+.gate-account {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 0.85rem;
+  margin-block: clamp(1.5rem, 4svh, 2.5rem) 1rem;
+  line-height: 1.45;
+}
+.gate-picker {
+  padding: 0.8rem 1rem;
+  background: var(--surface);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-control);
+  transition: border-color 120ms;
+}
+.gate-picker:hover,
+.gate-picker:focus-within {
+  border-color: var(--text-2);
+}
+.gate-hint {
+  min-height: 2.85rem;
+  padding: 0.5rem 0 0.7rem;
+  font-size: 0.9rem;
+  color: var(--text-2);
+}
+.gate-hint [role="alert"] {
+  margin: 0;
+}
+.gate-new {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  margin: 1rem auto 0;
+  padding: 0.55rem 1rem;
+  color: var(--text-2);
+  font-weight: 500;
+  border-radius: var(--radius-control);
+}
+.gate-new:hover {
+  color: var(--text);
+  background: var(--line);
+}
+.gate-scene {
+  position: relative;
+  min-height: 0;
+  border-left: 1px solid var(--line);
+}
+.gate-network {
+  position: absolute;
+  inset: auto var(--pad) 5%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.75rem;
+  color: var(--text-2);
+  font-size: 0.85rem;
+}
+
 /*
  * 欢迎页的仓单动画（src/stack.tsx）。尺寸全用 em，字号跟着右侧区域缩放。
  * 正投影，不用透视：每张纸平行，叠起来像一摞账。
@@ -581,8 +656,11 @@ body,
   height: 100%;
   place-items: center;
   overflow: hidden;
-  background: var(--sunken);
-  font-size: min(calc((100vw - var(--split)) / 50), calc(100vh / 46));
+  background:
+    radial-gradient(ellipse at center, transparent 28%, var(--sunken) 78%),
+    radial-gradient(circle, var(--line-strong) 0.8px, transparent 1px) center / 1.35em 1.35em,
+    var(--sunken);
+  font-size: min(calc((100vw - var(--split)) / 41), calc(100svh / 45));
 }
 [data-theme="light"] .receipt-scene {
   --shade: 0.13;
@@ -593,14 +671,13 @@ body,
   position: relative;
   width: 19em;
   height: 25em;
-  margin-top: -4em;
-  transform: rotateX(54deg) rotateZ(-38deg);
-  transform-style: preserve-3d;
+  margin-top: -6.5em;
 }
 .receipt-layer {
   position: absolute;
   inset: 0;
-  transform: translateZ(calc(var(--depth) * -1 * var(--gap)));
+  /* WebKit 会把组内的负 Z 轴位移压平。逐张旋转，先在屏幕方向上投影层距。 */
+  transform: translateY(calc(var(--depth) * var(--gap) * sin(54deg))) rotateX(54deg) rotateZ(-38deg);
   transform-style: preserve-3d;
   transition:
     transform 1300ms cubic-bezier(0.45, 0, 0.15, 1),

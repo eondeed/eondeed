@@ -1,8 +1,9 @@
 import { DEFAULT_LANG, setLang, type Lang } from "@eondeed/sdk";
+import { ErrorState, Logo, Skeleton } from "@eondeed/ui";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { errorText } from "./errors";
-import { currentMessages } from "./i18n";
+import { currentMessages, useM } from "./i18n";
 import type { Transport } from "./transport";
 import type { AppInfo, Events, HeadEvent, KeyEntry, Settings } from "./types";
 
@@ -60,6 +61,7 @@ const ACTIVE_KEY = "eondeed.wallet.active";
 const HIDDEN_KEY = "eondeed.wallet.hidden";
 
 export function WalletProvider({ t, info, children }: { t: Transport; info: AppInfo; children: ReactNode }) {
+  const m = useM();
   const qc = useQueryClient();
   const [settings, setSettings] = useState(info.settings);
   const [head, setHead] = useState<HeadEvent | null>(null);
@@ -90,10 +92,16 @@ export function WalletProvider({ t, info, children }: { t: Transport; info: AppI
     setActiveName(name);
   }, []);
 
+  // 锁定结果来自后台。立即撤下受保护的页面，无需等待第二次读取账户。
+  const markLocked = useCallback((names: string[]) => {
+    qc.setQueryData<KeyEntry[]>(["keys"], (list) =>
+      list?.map((a) => names.includes(a.name) ? { ...a, unlocked: false } : a),
+    );
+  }, [qc]);
   const lockAll = useCallback(async () => {
-    await t.call("session.lock", {});
-    await refreshAccounts();
-  }, [t, refreshAccounts]);
+    const { names } = await t.call("session.lock", {});
+    markLocked(names);
+  }, [t, markLocked]);
 
   // 连着改两项设置时，第二次要在第一次的结果上改，所以最新的值另存一份。
   const latest = useRef(info.settings);
@@ -132,7 +140,7 @@ export function WalletProvider({ t, info, children }: { t: Transport; info: AppI
             }
             break;
           case "session.locked":
-            void refreshAccounts();
+            markLocked((data as Events["session.locked"]).names);
             toast("info", currentMessages().nav.autoLocked);
             break;
           case "backend.exit":
@@ -140,7 +148,7 @@ export function WalletProvider({ t, info, children }: { t: Transport; info: AppI
             break;
         }
       }),
-    [t, qc, refreshAccounts, toast],
+    [t, qc, markLocked, toast],
   );
 
   // 有操作就告诉后台，推迟自动上锁。一分钟最多说一次。
@@ -183,6 +191,20 @@ export function WalletProvider({ t, info, children }: { t: Transport; info: AppI
     t, info, settings, saveSettings, changeLang, accounts, active, setActive, refreshAccounts, lockAll,
     head, hidden, toggleHidden, toast, toasts, on, dead,
   };
-  if (!keys.data) return null;
+  if (!keys.data) {
+    return (
+      <main className="grid h-full place-items-center p-8">
+        <div data-tauri-drag-region className="absolute inset-x-0 top-0 h-11" />
+        <div className="flex max-w-lg flex-col items-center">
+          <Logo height={38} />
+          {keys.isError ? (
+            <ErrorState title={m.gate.accountsError} detail={errorText(keys.error)} onRetry={() => void keys.refetch()} />
+          ) : (
+            <Skeleton className="mt-5 h-1 w-40" />
+          )}
+        </div>
+      </main>
+    );
+  }
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
 }

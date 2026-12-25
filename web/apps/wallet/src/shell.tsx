@@ -20,7 +20,7 @@ import {
   ShieldCheck,
   Wallet,
 } from "lucide-react";
-import { useEffect, useRef, useState, type ComponentType, type ReactNode } from "react";
+import { useEffect, useId, useRef, useState, type ComponentType, type KeyboardEvent, type ReactNode } from "react";
 import { NavLink, Outlet, useLocation } from "react-router";
 import { ActivityDrawer } from "./activity";
 import { AssetDrawer } from "./flows/asset";
@@ -28,26 +28,33 @@ import { ReceiveModal } from "./flows/receive";
 import { RedeemFlow, RegisterFlow, SendFlow, TransferFlow } from "./flows/tx";
 import { useM } from "./i18n";
 import type { Messages } from "./i18n/zh";
-import { DragStrip, Modal, Toasts } from "./kit";
+import { DragStrip, errorText, Modal } from "./kit";
 import { useOverlay, type ModalState } from "./overlay";
 import { ContactModal } from "./pages/Book";
 import { AuditModal, GrantModal, ProofCheckModal } from "./pages/Docs";
 import { CreateAccount, UnlockForm } from "./pages/Gate";
 import { useActive, useWallet } from "./store";
+import "./desktop.css";
 
 type Icon = ComponentType<{ size?: number; className?: string }>;
 
-/** 侧栏一列到底：有的是页面，有的直接打开一个操作。 */
+/** 依次是查看、交易和工具。 */
 type Entry = { label: keyof Messages["nav"]; icon: Icon } & ({ to: string } | { modal: ModalState });
-const NAV: Entry[] = [
-  { to: "/", label: "overview", icon: LayoutGrid },
-  { to: "/accounts", label: "accounts", icon: Wallet },
-  { to: "/assets", label: "assets", icon: Files },
-  { modal: { kind: "send" }, label: "send", icon: ArrowUpRight },
-  { modal: { kind: "receive" }, label: "receive", icon: ArrowDownLeft },
-  { to: "/issue", label: "issue", icon: FilePlus2 },
-  { to: "/docs", label: "docs", icon: ShieldCheck },
-  { to: "/book", label: "book", icon: BookUser },
+const NAV: Entry[][] = [
+  [
+    { to: "/", label: "overview", icon: LayoutGrid },
+    { to: "/accounts", label: "accounts", icon: Wallet },
+    { to: "/assets", label: "assets", icon: Files },
+  ],
+  [
+    { modal: { kind: "send" }, label: "send", icon: ArrowUpRight },
+    { modal: { kind: "receive" }, label: "receive", icon: ArrowDownLeft },
+    { to: "/issue", label: "issue", icon: FilePlus2 },
+  ],
+  [
+    { to: "/docs", label: "docs", icon: ShieldCheck },
+    { to: "/book", label: "book", icon: BookUser },
+  ],
 ];
 
 const WINDOWS = navigator.userAgent.includes("Windows");
@@ -56,28 +63,23 @@ function NavList() {
   const m = useM();
   const { openModal } = useOverlay();
   return (
-    <div>
-      {NAV.map((n) => {
-        const text = m.nav[n.label] as string;
-        if ("modal" in n) {
-          return (
-            <button key={n.label} type="button" onClick={() => openModal(n.modal)} className="side-link">
-              <n.icon size={19} />
-              {text}
-            </button>
-          );
-        }
-        return (
-          <NavLink key={n.label} to={n.to} end={n.to === "/"} className="side-link">
-            {({ isActive }) => (
-              <>
-                <n.icon size={19} className={isActive ? "text-brand" : undefined} />
-                {text}
-              </>
-            )}
-          </NavLink>
-        );
-      })}
+    <div className="side-nav">
+      {NAV.map((group) => (
+        <div key={group[0]?.label} className="side-group">
+          {group.map((n) => {
+            const label = <><n.icon aria-hidden size={19} />{m.nav[n.label] as string}</>;
+            return "modal" in n ? (
+              <button key={n.label} type="button" onClick={() => openModal(n.modal)} className="side-link">
+                {label}
+              </button>
+            ) : (
+              <NavLink key={n.label} to={n.to} end={n.to === "/"} className="side-link">
+                {label}
+              </NavLink>
+            );
+          })}
+        </div>
+      ))}
     </div>
   );
 }
@@ -90,61 +92,60 @@ function AccountSwitcher() {
   const { openModal } = useOverlay();
   const [open, setOpen] = useState(false);
   const box = useRef<HTMLDivElement>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const menu = useRef<HTMLDivElement>(null);
+  const menuId = useId();
+
   useEffect(() => {
     if (!open) return;
-    const close = (e: MouseEvent) => !box.current?.contains(e.target as Node) && setOpen(false);
-    const esc = (e: KeyboardEvent) => e.key === "Escape" && setOpen(false);
-    document.addEventListener("mousedown", close);
-    document.addEventListener("keydown", esc);
+    const selected = menu.current?.querySelector<HTMLButtonElement>('[aria-checked="true"]');
+    selected?.focus();
+    const outside = (e: Event) => {
+      if (!box.current?.contains(e.target as Node)) setOpen(false);
+    };
+    document.addEventListener("pointerdown", outside);
+    document.addEventListener("focusin", outside);
     return () => {
-      document.removeEventListener("mousedown", close);
-      document.removeEventListener("keydown", esc);
+      document.removeEventListener("pointerdown", outside);
+      document.removeEventListener("focusin", outside);
     };
   }, [open]);
+
+  function close() {
+    setOpen(false);
+    trigger.current?.focus();
+  }
+
+  function onKey(e: KeyboardEvent<HTMLDivElement>) {
+    if (e.nativeEvent.isComposing || e.defaultPrevented) return;
+    if (open && (e.key === "Escape" || e.key === "Tab")) {
+      if (e.key === "Escape") e.preventDefault();
+      close();
+      return;
+    }
+    if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(e.key)) return;
+    if (!open && (e.key === "Home" || e.key === "End")) return;
+    e.preventDefault();
+    if (!open) return setOpen(true);
+    const items = Array.from(menu.current!.querySelectorAll("button"));
+    const at = items.indexOf(document.activeElement as HTMLButtonElement);
+    const next = e.key === "Home" ? 0 : e.key === "End" ? items.length - 1 : at + (e.key === "ArrowUp" ? -1 : 1);
+    items[(next + items.length) % items.length]?.focus();
+  }
+
   return (
-    <div ref={box} className="relative border-t border-line-strong">
-      {open && (
-        <div role="menu" className="animate-fade-in absolute right-3 bottom-full left-3 mb-2 overflow-hidden rounded-control border border-line-strong bg-raised shadow-panel">
-          <ul className="max-h-64 overflow-y-auto py-1">
-            {accounts.map((a) => (
-              <li key={a.name}>
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    setOpen(false);
-                    if (a.name === me.name) return;
-                    if (a.unlocked) setActive(a.name);
-                    else openModal({ kind: "unlock", name: a.name });
-                  }}
-                  className="flex w-full items-center gap-3 px-4 py-2.5 text-left hover:bg-line"
-                >
-                  <Identicon value={a.address} />
-                  <span className="min-w-0 flex-1 truncate">{a.name}</span>
-                  {a.name === me.name ? <Check size={16} className="text-fg-2" aria-label={m.nav.current} /> : !a.unlocked ? <Lock size={15} className="text-fg-3" aria-label={m.nav.locked} /> : null}
-                </button>
-              </li>
-            ))}
-          </ul>
-          <button
-            type="button"
-            role="menuitem"
-            onClick={() => (setOpen(false), openModal({ kind: "create" }))}
-            className="flex w-full items-center gap-3 border-t border-line-strong px-4 py-3 text-left text-fg-2 hover:bg-line hover:text-fg"
-          >
-            <Plus size={18} />
-            {m.nav.newAccount}
-          </button>
-        </div>
-      )}
+    <div ref={box} className="relative border-t border-line-strong" onKeyDown={onKey}>
       <button
+        ref={trigger}
         type="button"
         aria-haspopup="menu"
+        aria-controls={open ? menuId : undefined}
         aria-expanded={open}
         onClick={() => setOpen(!open)}
         className="side-account"
+        title={me.name}
       >
-        <Identicon value={me.address} size={30} />
+        <Identicon value={me.address} size={32} />
         <span className="min-w-0 flex-1">
           <span className="block truncate leading-snug font-semibold">{me.name}</span>
           <span className="block font-mono text-[0.8rem] text-fg-2">
@@ -153,6 +154,56 @@ function AccountSwitcher() {
         </span>
         <ChevronsUpDown size={16} className="shrink-0 text-fg-2" />
       </button>
+      {open && (
+        <div
+          ref={menu}
+          id={menuId}
+          role="menu"
+          aria-label={m.nav.accounts}
+          className="account-menu animate-fade-in absolute bottom-full left-3 z-10 mb-2 overflow-hidden rounded-control border border-line-strong bg-raised shadow-panel"
+        >
+          <div className="max-h-64 overflow-y-auto py-1">
+            {accounts.map((a) => (
+              <button
+                key={a.name}
+                type="button"
+                role="menuitemradio"
+                aria-checked={a.name === me.name}
+                tabIndex={-1}
+                title={a.name}
+                onClick={() => {
+                  close();
+                  if (a.name === me.name) return;
+                  if (a.unlocked) setActive(a.name);
+                  else openModal({ kind: "unlock", name: a.name });
+                }}
+              >
+                <Identicon value={a.address} size={26} />
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate font-medium">{a.name}</span>
+                  <span className="block font-mono text-[0.8rem] text-fg-2">
+                    {a.address.slice(0, 6)}…{a.address.slice(-4)}
+                  </span>
+                </span>
+                {a.name === me.name ? <Check size={16} aria-label={m.nav.current} /> : !a.unlocked && <Lock size={15} className="text-fg-2" aria-label={m.nav.locked} />}
+              </button>
+            ))}
+          </div>
+          <button
+            type="button"
+            role="menuitem"
+            tabIndex={-1}
+            onClick={() => {
+              close();
+              openModal({ kind: "create" });
+            }}
+            className="border-t border-line-strong"
+          >
+            <Plus size={18} />
+            {m.nav.newAccount}
+          </button>
+        </div>
+      )}
     </div>
   );
 }
@@ -163,7 +214,7 @@ function NodeStatus() {
   const { head, settings } = useWallet();
   const status = head?.connected ? head.status : undefined;
   return (
-    <span className="mr-3 inline-flex items-center gap-2 text-fg-2" title={m.nav.node(settings.rpc_url)}>
+    <span className="mx-1.5 inline-flex items-center gap-2 text-fg-2" title={m.nav.node(settings.rpc_url)}>
       <span aria-hidden className={cx("size-2 rounded-full", status ? "bg-ok" : head ? "bg-bad" : "bg-off")} />
       {status ? (
         <span>
@@ -188,13 +239,13 @@ function BarButton({ label, onClick, children }: { label: string; onClick: () =>
 
 export function Shell() {
   const m = useM();
-  const { t, hidden, toggleHidden, lockAll, head, settings } = useWallet();
+  const { t, hidden, toggleHidden, lockAll, head, settings, toast, active } = useWallet();
   const { busy } = useOverlay();
   const location = useLocation();
   const main = useRef<HTMLElement>(null);
   useEffect(() => {
-    main.current?.scrollTo(0, 0);
-  }, [location.pathname]);
+    if (location.hash !== "#activity") main.current?.scrollTo(0, 0);
+  }, [location.pathname, location.hash, active?.name]);
 
   return (
     <div className="relative flex h-full">
@@ -204,15 +255,15 @@ export function Shell() {
         {/* logo 的画布四周有留白，往左挪一点，图形才和下面的图标对齐。 */}
         <Logo height={32} className="mb-5 ml-[calc(1.5rem-4px)] shrink-0" />
         <NavList />
-        <div className="mt-auto pt-4">
+        <div className="mt-auto shrink-0">
           <AccountSwitcher />
         </div>
       </nav>
 
       <div className="flex min-w-0 flex-1 flex-col">
-        <header data-tauri-drag-region inert={busy} className="z-[1] flex h-16 shrink-0 items-center justify-end gap-2 px-(--pad)">
+        <header data-tauri-drag-region inert={busy} className="wallet-bar z-[1] flex shrink-0 items-center justify-end gap-2 border-b border-line px-(--pad)">
           {t.kind === "mock" && (
-            <span title={m.nav.demoHint} className="mr-4 rounded-chip bg-warn/15 px-2 py-0.5 text-warn">
+            <span title={m.nav.demoHint} className="rounded-chip bg-warn/15 px-2 py-0.5 text-warn">
               {m.nav.demo}
             </span>
           )}
@@ -223,7 +274,7 @@ export function Shell() {
           <NavLink to="/settings" aria-label={m.nav.settings} title={m.nav.settings} className="icon-btn">
             <Settings size={18} />
           </NavLink>
-          <BarButton label={m.nav.lock} onClick={() => void lockAll()}>
+          <BarButton label={m.nav.lock} onClick={() => void lockAll().catch((e) => toast("bad", errorText(e)))}>
             <LockKeyhole size={18} />
           </BarButton>
         </header>
@@ -240,7 +291,6 @@ export function Shell() {
         </main>
       </div>
       <Overlays />
-      <Toasts />
     </div>
   );
 }
@@ -250,6 +300,7 @@ function Overlays() {
   const text = useM();
   const { modal: m, drawer: d, closeModal, closeDrawer } = useOverlay();
   const me = useActive();
+  const [accountBusy, setAccountBusy] = useState(false);
   return (
     <>
       {d?.kind === "asset" && <AssetDrawer key={d.id} id={d.id} onClose={closeDrawer} />}
@@ -269,13 +320,13 @@ function Overlays() {
         </div>
       )}
       {m?.kind === "unlock" && (
-        <Modal title={`${text.nav.unlockAccount} ${m.name}`} onClose={closeModal}>
-          <UnlockForm name={m.name} onDone={closeModal} />
+        <Modal title={`${text.nav.unlockAccount} ${m.name}`} locked={accountBusy} onClose={closeModal}>
+          <UnlockForm name={m.name} onDone={closeModal} onBusyChange={setAccountBusy} />
         </Modal>
       )}
       {m?.kind === "create" && (
-        <Modal title={text.nav.newAccount} onClose={closeModal}>
-          <CreateAccount inModal onDone={closeModal} onCancel={closeModal} />
+        <Modal title={text.nav.newAccount} locked={accountBusy} onClose={closeModal}>
+          <CreateAccount inModal onDone={closeModal} onCancel={closeModal} onBusyChange={setAccountBusy} />
         </Modal>
       )}
     </>

@@ -1,12 +1,12 @@
-import { formatAmount, retentionLabel, sigAlg } from "@eondeed/sdk";
-import { CopyButton, Skeleton, TierBadge } from "@eondeed/ui";
+import { formatAmount, retentionLabel, shortHash, sigAlg } from "@eondeed/sdk";
+import { CopyButton, Identicon, Skeleton, TierBadge } from "@eondeed/ui";
 import { useQuery } from "@tanstack/react-query";
-import { ArrowDownLeft, ArrowUpRight, FilePlus2 } from "lucide-react";
+import { ArrowDownLeft, ArrowRight, ArrowUpRight, ChevronRight, FilePlus2 } from "lucide-react";
 import type { CSSProperties } from "react";
 import { Link, useNavigate } from "react-router";
 import { ActivityList } from "../activity";
 import { useM } from "../i18n";
-import { Empty, ListSkeleton, Notice, Section } from "../kit";
+import { Empty, Failed, ListSkeleton, Notice, Section, Who } from "../kit";
 import { useOverlay } from "../overlay";
 import { useActive, useWallet } from "../store";
 import type { WalletAsset } from "../types";
@@ -42,29 +42,39 @@ export function OverviewPage() {
 
   return (
     <>
-      <section className="hero">
+      <section className="hero overview">
         <h1 className="sr-only">{m.nav.overview}</h1>
-        <p className="text-fg-2">{m.overview.balance}</p>
-        {acct.data ? <Balance value={acct.data.balance} /> : acct.isError ? <p className="heading t-2 my-4">{m.overview.balanceError}</p> : <Skeleton className="my-4 h-16 w-72" />}
-        <p className="flex items-center gap-1.5 text-fg-2">
-          <span className="font-mono text-[0.92em]">
-            {me.address.slice(0, 10)}…{me.address.slice(-8)}
-          </span>
-          <CopyButton value={me.address} label={m.common.copyAddress} />
-        </p>
-        <div className="mt-7 flex flex-wrap gap-3">
-          <button type="button" className="btn btn-primary btn-lg" disabled={!registered} onClick={() => openModal({ kind: "send" })}>
-            <ArrowUpRight size={20} />
-            {m.nav.send}
-          </button>
-          <button type="button" className="btn btn-lg" onClick={() => openModal({ kind: "receive" })}>
-            <ArrowDownLeft size={20} />
-            {m.nav.receive}
-          </button>
-          <button type="button" className="btn btn-lg" disabled={!registered} onClick={() => void navigate("/issue")}>
-            <FilePlus2 size={20} />
-            {m.assets.issue}
-          </button>
+        <div className="overview-head">
+          <div className="overview-funds">
+            <p className="text-fg-2">{m.overview.balance}</p>
+            {acct.data ? (
+              <Balance value={acct.data.balance} />
+            ) : acct.isError ? (
+              <Failed title={m.overview.balanceError} error={acct.error} onRetry={() => void acct.refetch()} />
+            ) : (
+              <Skeleton className="my-4 h-16 w-64" />
+            )}
+            <p className="flex items-center gap-2">
+              <Identicon value={me.address} size={22} />
+              <Link to="/accounts" title={me.name} className="truncate font-medium hover:underline">{me.name}</Link>
+              <span className="shrink-0 font-mono text-[0.86em] text-fg-2" title={me.address}>{shortHash(me.address, 8, 6)}</span>
+              <CopyButton value={me.address} label={m.common.copyAddress} />
+            </p>
+          </div>
+          <div className="overview-actions">
+            <button type="button" className="btn btn-primary" disabled={!registered} onClick={() => openModal({ kind: "send" })}>
+              <ArrowUpRight size={24} />
+              {m.nav.send}
+            </button>
+            <button type="button" className="btn" onClick={() => openModal({ kind: "receive" })}>
+              <ArrowDownLeft size={24} />
+              {m.nav.receive}
+            </button>
+            <button type="button" className="btn" disabled={!registered} onClick={() => void navigate("/issue")}>
+              <FilePlus2 size={22} />
+              {m.assets.issue}
+            </button>
+          </div>
         </div>
         {acct.data && !registered && (
           <div className="mt-6">
@@ -86,19 +96,22 @@ export function OverviewPage() {
         band
         title={m.overview.assets}
         aside={
-          held.length > 3 && (
-            <Link to="/assets" className="link">
-              {m.overview.allAssets(held.length)}
+          assets.data && (
+            <Link to="/assets" className="link inline-flex items-center gap-2">
+              {m.overview.allAssets(assets.data.held.length)}
+              <ArrowRight aria-hidden size={16} />
             </Link>
           )
         }
       >
-        {!assets.data ? (
+        {assets.isError ? (
+          <Failed title={m.assets.loadError} error={assets.error} onRetry={() => void assets.refetch()} />
+        ) : !assets.data ? (
           <ListSkeleton />
         ) : held.length === 0 ? (
           <Empty title={m.overview.noAssets} />
         ) : (
-          <ul className="grid grid-cols-[repeat(auto-fill,minmax(17rem,1fr))] gap-3">
+          <ul className="grid gap-2">
             {held.slice(0, 3).map((a) => (
               <li key={a.id}>
                 <ReceiptTile a={a} onOpen={() => openDrawer({ kind: "asset", id: a.id })} />
@@ -111,12 +124,15 @@ export function OverviewPage() {
       <Section
         title={m.overview.activity}
         aside={
-          <Link to="/accounts" className="link">
+          <Link to="/accounts#activity" className="link inline-flex items-center gap-2">
             {m.overview.allActivity}
+            <ArrowRight aria-hidden size={16} />
           </Link>
         }
       >
-        {activity.data ? <ActivityList items={activity.data} now={now} /> : <ListSkeleton />}
+        {activity.isError ? (
+          <Failed title={m.accounts.activityError} error={activity.error} onRetry={() => void activity.refetch()} />
+        ) : activity.data ? <ActivityList items={activity.data} now={now} /> : <ListSkeleton />}
       </Section>
     </>
   );
@@ -126,28 +142,33 @@ const FILL: Record<string, string> = { "ML-DSA-44": "bg-mldsa", "SLH-DSA-SHA2-12
 const ALL_SIGS = Object.keys(FILL).reduce((n, alg) => n + sigAlg(alg).sigBytes, 0);
 
 /**
- * 一张仓单，和官网、浏览器首屏的区块同一种画法。存证期限是它最要紧的属性，字最大：期限决定了签名等级。
- * 底边是每笔交易要带的签名，按字节画，双签填满一整条。
+ * 一行一张仓单。期限决定签名等级，下面的线段按签名字节数画，双签填满一整条。
  */
 function ReceiptTile({ a, onOpen }: { a: WalletAsset; onOpen: () => void }) {
   const m = useM();
   return (
     <button type="button" onClick={onOpen} className="tile receipt-tile">
-      <span className="flex items-start justify-between gap-3">
-        <span>
-          <span className="num heading t-2 block">{retentionLabel(a.retention_days)}</span>
-          <span className="mt-1 block text-fg-2">{m.assets.retention}</span>
-        </span>
+      <span>
+        <span className="block text-sm text-fg-2">{m.assets.retention}</span>
+        <span className="num heading t-3">{retentionLabel(a.retention_days)}</span>
+      </span>
+      <span>
+        <span className="block text-sm text-fg-2">{m.asset.id}</span>
+        <span className="font-mono text-[0.86em]" title={a.id}>{shortHash(a.id, 10, 8)}</span>
+      </span>
+      <span className="min-w-0">
+        <span className="block text-sm text-fg-2">{m.assets.issuer}</span>
+        <Who address={a.issuer} brief className="max-w-full align-middle" />
+      </span>
+      <span className="grid justify-items-start gap-2">
         <TierBadge tier={a.tier} />
+        <span aria-hidden className="flex h-1.5 w-full overflow-hidden rounded-full bg-line-strong">
+          {a.required_sigs.map((alg) => (
+            <span key={alg} className={FILL[alg] ?? "bg-fg-3"} style={{ width: `${(sigAlg(alg).sigBytes / ALL_SIGS) * 100}%` }} />
+          ))}
+        </span>
       </span>
-      <span className="font-mono text-[0.86em] text-fg-2">
-        {a.id.slice(0, 10)}…{a.id.slice(-8)}
-      </span>
-      <span aria-hidden className="receipt-tile-bytes">
-        {a.required_sigs.map((alg) => (
-          <span key={alg} className={FILL[alg] ?? "bg-fg-3"} style={{ width: `${(sigAlg(alg).sigBytes / ALL_SIGS) * 100}%` }} />
-        ))}
-      </span>
+      <ChevronRight aria-hidden className="text-fg-2" size={18} />
     </button>
   );
 }

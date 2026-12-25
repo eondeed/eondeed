@@ -1,7 +1,7 @@
 // 钱包界面的通用部件：弹窗、步骤条、侧边抽屉、表单项、金额。
 import { formatAmount, isHash, shortHash, splitHash } from "@eondeed/sdk";
 import { cx, Identicon, Skeleton } from "@eondeed/ui";
-import { BadgeCheck, CircleAlert, X } from "lucide-react";
+import { BadgeCheck, CircleAlert, Search, X } from "lucide-react";
 import { useEffect, useId, useRef, type ReactNode, type RefObject } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { errorText } from "./errors";
@@ -67,6 +67,41 @@ export function Field({ label, children, hint }: { label: string; children: Reac
 /** 没有内容时的说明。 */
 export function Empty({ title }: { title: string }) {
   return <p className="py-3 text-fg-2">{title}</p>;
+}
+
+/** 只在本机筛选列表。Esc 清空后继续输入。 */
+export function ListFilter({ label, value, onChange }: { label: string; value: string; onChange: (v: string) => void }) {
+  const m = useM();
+  const input = useRef<HTMLInputElement>(null);
+  return (
+    <div className="relative mb-6 max-w-md">
+      <Search aria-hidden size={17} className="pointer-events-none absolute top-1/2 left-3.5 -translate-y-1/2 text-fg-2" />
+      <input
+        ref={input}
+        role="searchbox"
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === "Escape" && !e.nativeEvent.isComposing) onChange("");
+        }}
+        aria-label={label}
+        placeholder={label}
+        spellCheck={false}
+        autoComplete="off"
+        className="input px-11"
+      />
+      {value && (
+        <button
+          type="button"
+          aria-label={m.common.clearSearch}
+          className="absolute top-1/2 right-1 grid size-9 -translate-y-1/2 place-items-center rounded-control text-fg-2 hover:bg-line hover:text-fg"
+          onClick={() => { onChange(""); input.current?.focus(); }}
+        >
+          <X size={17} />
+        </button>
+      )}
+    </div>
+  );
 }
 
 export function Failed({ title, error, onRetry }: { title: string; error: unknown; onRetry: () => void }) {

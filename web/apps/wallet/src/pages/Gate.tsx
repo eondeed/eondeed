@@ -1,9 +1,10 @@
 // 进主界面之前的两道门：第一次用时新建账户，之后每次用口令解锁。
-import { cx, CopyButton, Identicon, LangSwitch, Logo, Mark } from "@eondeed/ui";
-import { ArrowLeft, ArrowRight, Check, LoaderCircle } from "lucide-react";
-import { useRef, useState, type FormEvent, type ReactNode } from "react";
+import { formatInt, shortHash } from "@eondeed/sdk";
+import { cx, CopyButton, CourseIdentity, Identicon, LangSwitch, Logo, ThemeToggle } from "@eondeed/ui";
+import { ArrowLeft, ArrowRight, Check, ChevronsUpDown, Eye, EyeOff, LoaderCircle, LockKeyhole, Plus } from "lucide-react";
+import { useId, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { useM } from "../i18n";
-import { AddressBlock, DragStrip, errorText, FieldError, FormField, Notice } from "../kit";
+import { AddressBlock, errorText, FieldError, FormField, Notice } from "../kit";
 import { MOCK_PASSWORD } from "../mock";
 import { ReceiptStack } from "../stack";
 import { useWallet } from "../store";
@@ -14,12 +15,14 @@ export function CreateAccount({
   onDone,
   onCancel,
   onCreated,
+  onBusyChange,
   inModal = false,
 }: {
   onDone: (name: string) => void;
   onCancel?: () => void;
   /** 账户建好、进入备份那一步时通知外面。 */
   onCreated?: () => void;
+  onBusyChange?: (busy: boolean) => void;
   /** 放在弹窗里时，标题由弹窗显示，这里不再重复。 */
   inModal?: boolean;
 }) {
@@ -38,10 +41,17 @@ export function CreateAccount({
   const taken = accounts.some((a) => a.name === name);
   const pwOk = pw.length >= info.min_password_len;
   const same = pw === pw2;
+  const valid = nameOk && !taken && pwOk && same && !!pw2 && ack;
+
+  function pending(value: boolean) {
+    setBusy(value);
+    onBusyChange?.(value);
+  }
 
   async function create(e: FormEvent) {
     e.preventDefault();
-    setBusy(true);
+    if (!valid || busy) return;
+    pending(true);
     setError(null);
     try {
       const k = await t.call("keys.create", { name, password: pw });
@@ -50,29 +60,46 @@ export function CreateAccount({
       setCreated(k);
       onCreated?.();
       await refreshAccounts();
-      setActive(k.name);
     } catch (err) {
       setError(err);
     } finally {
-      setBusy(false);
+      pending(false);
+    }
+  }
+
+  // 在锁屏新建账户时，过早切换账户会导致整个备份步骤被卸载。
+  async function finish() {
+    if (!created || busy) return;
+    pending(true);
+    try {
+      if (!accounts.some((a) => a.name === created.name)) await refreshAccounts();
+      setActive(created.name);
+      onDone(created.name);
+    } catch (err) {
+      setError(err);
+    } finally {
+      pending(false);
     }
   }
 
   async function exportKey() {
-    if (!created) return;
+    if (!created || busy) return;
+    pending(true);
     setError(null);
     try {
       const dest = await t.pickSavePath(`${created.name}.key.json`);
       if (dest) setBackup((await t.call("keys.export", { name: created.name, dest })).file);
     } catch (err) {
       setError(err);
+    } finally {
+      pending(false);
     }
   }
 
   if (created) {
     return (
       <div className="grid gap-6">
-        {!inModal && <h2 className="heading t-1">{m.gate.backupTitle}</h2>}
+        <h2 className={cx("heading", inModal ? "t-3" : "t-1")}>{m.gate.backupTitle}</h2>
         <div>
           <p className="mb-1.5 font-semibold">{created.name}</p>
           <div className="flex items-start gap-2">
@@ -93,15 +120,15 @@ export function CreateAccount({
         {error !== null && <Notice tone="bad">{errorText(error)}</Notice>}
         <div className="grid gap-3">
           {backup ? (
-            <button type="button" className="btn btn-primary btn-lg" onClick={() => onDone(created.name)}>
+            <button type="button" className="btn btn-primary btn-lg" disabled={busy} onClick={() => void finish()}>
               {inModal ? m.common.done : m.gate.enter}
             </button>
           ) : (
-            <button type="button" className="btn btn-primary btn-lg" onClick={() => void exportKey()}>
+            <button type="button" className="btn btn-primary btn-lg" disabled={busy} onClick={() => void exportKey()}>
               {m.gate.backupSave}
             </button>
           )}
-          <button type="button" className="btn btn-lg border-transparent text-fg-2" onClick={() => (backup ? void exportKey() : onDone(created.name))}>
+          <button type="button" className="btn btn-lg border-transparent text-fg-2" disabled={busy} onClick={() => void (backup ? exportKey() : finish())}>
             {backup ? m.gate.backupAgain : m.gate.backupLater}
           </button>
         </div>
@@ -111,14 +138,14 @@ export function CreateAccount({
 
   const field = cx("input", !inModal && "input-lg");
   return (
-    <form onSubmit={(e) => void create(e)} className="grid gap-5">
+    <form onSubmit={(e) => void create(e)} aria-busy={busy} inert={busy} className="grid gap-5">
       {!inModal && <h2 className="heading t-1 mb-2">{m.gate.createTitle}</h2>}
       <FormField label={m.gate.name} error={name && !nameOk ? m.gate.nameInvalid : taken ? m.gate.nameTaken : undefined}>
         <input
           value={name}
           onChange={(e) => setName(e.target.value.trim())}
           aria-invalid={!!name && (!nameOk || taken)}
-          autoFocus
+          autoFocus={!inModal}
           spellCheck={false}
           autoComplete="off"
           placeholder={m.gate.namePlaceholder}
@@ -126,7 +153,7 @@ export function CreateAccount({
         />
       </FormField>
       <FormField label={m.gate.password} error={pw && !pwOk ? m.gate.passwordMin(info.min_password_len) : undefined}>
-        <input type="password" value={pw} onChange={(e) => setPw(e.target.value)} aria-invalid={!!pw && !pwOk} autoComplete="new-password" className={field} />
+        <input type="password" value={pw} onChange={(e) => setPw(e.target.value)} aria-invalid={!!pw && !pwOk} placeholder={m.gate.passwordMin(info.min_password_len)} autoComplete="new-password" className={field} />
       </FormField>
       <FormField label={m.gate.passwordAgain} error={pw2 && !same ? m.gate.passwordMismatch : undefined}>
         <input type="password" value={pw2} onChange={(e) => setPw2(e.target.value)} aria-invalid={!!pw2 && !same} autoComplete="new-password" className={field} />
@@ -142,7 +169,7 @@ export function CreateAccount({
             {m.common.cancel}
           </button>
         )}
-        <button type="submit" className={cx("btn btn-primary", !inModal && "btn-lg")} disabled={!nameOk || taken || !pwOk || !same || !pw2 || !ack || busy}>
+        <button type="submit" className={cx("btn btn-primary", !inModal && "btn-lg")} disabled={!valid || busy}>
           {busy ? m.gate.creating : m.gate.create}
         </button>
       </div>
@@ -150,20 +177,30 @@ export function CreateAccount({
   );
 }
 
-/** 用口令解锁一个账户：口令框和方形箭头按钮并排，回车也行。 */
-export function UnlockForm({ name, onDone }: { name: string; onDone?: () => void }) {
+/** 锁屏和切换账户时共用，账户变化会重建表单，清除口令。 */
+export function UnlockForm({
+  name, onDone, onBusyChange,
+}: {
+  name: string;
+  onDone?: () => void;
+  onBusyChange?: (busy: boolean) => void;
+}) {
   const m = useM();
   const { t, refreshAccounts, setActive } = useWallet();
   const [pw, setPw] = useState("");
+  const [visible, setVisible] = useState(false);
+  const [caps, setCaps] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<unknown>(null);
-
   const input = useRef<HTMLInputElement>(null);
+  const hintId = useId();
 
   async function unlock(e: FormEvent) {
     e.preventDefault();
     if (!pw || busy) return;
     setBusy(true);
+    onBusyChange?.(true);
+    setVisible(false);
     setError(null);
     try {
       await t.call("session.unlock", { name, password: pw });
@@ -173,107 +210,152 @@ export function UnlockForm({ name, onDone }: { name: string; onDone?: () => void
       onDone?.();
     } catch (err) {
       setError(err);
-      setBusy(false);
-      // 选中输错的口令，直接重输就能盖掉。
+      input.current?.focus();
       input.current?.select();
+    } finally {
+      setBusy(false);
+      onBusyChange?.(false);
     }
   }
 
+  const toggle = visible ? m.gate.hidePassword : m.gate.showPassword;
   return (
-    <form onSubmit={(e) => void unlock(e)} className="w-full">
-      <div className="flex gap-2.5">
+    <form onSubmit={(e) => void unlock(e)} aria-busy={busy} className="w-full">
+      <div className="relative">
+        <LockKeyhole aria-hidden size={18} className="pointer-events-none absolute top-1/2 left-4 -translate-y-1/2 text-fg-2" />
         <input
           ref={input}
-          type="password"
+          type={visible ? "text" : "password"}
           value={pw}
+          readOnly={busy}
           onChange={(e) => {
             setPw(e.target.value);
             setError(null);
           }}
+          onKeyUp={(e) => setCaps(e.getModifierState("CapsLock"))}
+          onBlur={() => setCaps(false)}
           aria-label={m.gate.password}
+          aria-describedby={hintId}
           aria-invalid={error !== null}
           placeholder={m.gate.password}
           autoComplete="current-password"
-          autoFocus
-          className="input input-lg flex-1"
+          spellCheck={false}
+          autoCapitalize="none"
+          autoCorrect="off"
+          autoFocus={!onDone}
+          className="input input-lg px-12"
         />
         <button
-          type="submit"
-          aria-label={busy ? m.gate.unlocking : m.gate.unlock}
-          title={m.gate.unlock}
-          disabled={!pw || busy}
-          className="btn btn-primary size-[3.4rem] shrink-0 p-0"
+          type="button"
+          disabled={busy}
+          aria-label={toggle}
+          title={toggle}
+          className="absolute top-1/2 right-2 grid size-10 -translate-y-1/2 place-items-center rounded-control text-fg-2 hover:bg-line hover:text-fg"
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={() => setVisible((v) => !v)}
         >
-          {busy ? <LoaderCircle size={22} className="animate-spin" /> : <ArrowRight size={22} />}
+          {visible ? <EyeOff size={19} /> : <Eye size={19} />}
         </button>
       </div>
-      {error !== null ? (
-        <FieldError>{errorText(error)}</FieldError>
-      ) : (
-        import.meta.env.VITE_MOCK === "1" && <span className="mt-2 block text-fg-2">{m.gate.mockPassword(MOCK_PASSWORD)}</span>
-      )}
+      <div id={hintId} className="gate-hint">
+        {error !== null ? (
+          <FieldError>{errorText(error)}</FieldError>
+        ) : caps ? (
+          <span role="status" className="text-warn">{m.gate.capsLock}</span>
+        ) : (
+          import.meta.env.VITE_MOCK === "1" && <span>{m.gate.mockPassword(MOCK_PASSWORD)}</span>
+        )}
+      </div>
+      <button type="submit" disabled={!pw || busy} className="btn btn-primary btn-lg w-full">
+        {busy ? m.gate.unlocking : m.gate.unlock}
+        {busy ? <LoaderCircle size={19} aria-hidden className="animate-spin" /> : <ArrowRight size={19} aria-hidden />}
+      </button>
     </form>
   );
 }
 
-/** 右上角的语言切换。 */
-function LangCorner() {
-  const { changeLang } = useWallet();
+/** 欢迎、解锁、建户共用标题栏。左上角给 macOS 的系统窗口按钮留位置。 */
+function GateLayout({ children }: { children: ReactNode }) {
+  const { t, changeLang, settings, saveSettings, toast } = useWallet();
   return (
-    <div className="absolute top-5 right-5 z-10">
-      <LangSwitch onChange={changeLang} />
+    <div className="gate">
+      <header className="gate-bar" data-tauri-drag-region data-mac={t.kind === "tauri" && navigator.userAgent.includes("Macintosh") || undefined}>
+        <Logo height={33} className="pointer-events-none" />
+        <div className="ml-auto flex items-center gap-3">
+          <LangSwitch onChange={changeLang} />
+          <ThemeToggle
+            theme={settings.theme}
+            onChange={(theme) => void saveSettings({ theme }).catch((e) => toast("bad", errorText(e)))}
+          />
+        </div>
+      </header>
+      <main className="gate-main">
+        {children}
+        <footer className="gate-credit">
+          <CourseIdentity />
+        </footer>
+      </main>
     </div>
   );
 }
 
-/** 左边一栏、右边一块。欢迎页和新建账户共用。 */
-function Split({ left, children }: { left: ReactNode; children: ReactNode }) {
+function Scene() {
+  const m = useM();
+  const { head, t } = useWallet();
+  const status = head?.connected && head.status;
   return (
-    <div className="relative flex h-full">
-      <DragStrip />
-      <div className="flex w-(--split) shrink-0 flex-col border-r border-line-strong p-10 pt-20">{left}</div>
-      <div className="relative min-w-0 flex-1">{children}</div>
+    <div className="gate-scene">
+      <ReceiptStack />
+      <div className="gate-network">
+        <span aria-hidden className={cx("size-2 shrink-0 rounded-full", status ? "bg-ok" : head ? "bg-bad" : "bg-off")} />
+        {status ? (
+          <>
+            <span className="truncate font-mono">{status.chain_id}</span>
+            <span className="num shrink-0 border-l border-line-strong pl-3">{m.nav.height} {formatInt(status.height)}</span>
+          </>
+        ) : head ? m.nav.offline : m.nav.connecting}
+        {t.kind === "mock" && <span className="shrink-0 text-warn" title={m.nav.demoHint}>{m.nav.demo}</span>}
+      </div>
     </div>
   );
 }
 
-/** 新建账户的整页版本：左边是两步的进度，右边是表单。 */
 function CreateStage({ onDone, onBack }: { onDone: () => void; onBack: () => void }) {
   const m = useM();
   const [step, setStep] = useState(0);
+  const [busy, setBusy] = useState(false);
   return (
-    <Split
-      left={
-        <>
-          <Logo height={42} className="-ml-1 self-start" />
-          <ol className="mt-12 border-b border-line-strong">
+    <GateLayout>
+      <div className="gate-panel">
+        <div className="gate-content">
+          <ol className="mb-8 border-b border-line-strong">
             {m.gate.steps.map((s, i) => (
               <li
                 key={s}
                 aria-current={i === step ? "step" : undefined}
-                className={cx("flex items-center justify-between gap-4 border-t border-line-strong py-4", i === step ? "heading t-3" : "text-fg-2")}
+                className={cx("flex items-center gap-4 border-t border-line-strong py-5", i === step ? "heading t-3" : "text-fg-2")}
               >
+                <span className={cx("grid size-8 shrink-0 place-items-center rounded-full text-base", i === step ? "bg-fg text-ink" : "bg-line")}>
+                  {i < step ? <Check aria-hidden size={18} className="text-ok" /> : i + 1}
+                </span>
                 {s}
-                {i < step && <Check aria-hidden size={19} className="text-ok" />}
               </li>
             ))}
           </ol>
           {step === 0 && (
-            <button type="button" className="btn mt-auto w-fit" onClick={onBack}>
+            <button type="button" className="btn" disabled={busy} onClick={onBack}>
               <ArrowLeft size={18} />
               {m.gate.back}
             </button>
           )}
-        </>
-      }
-    >
-      <LangCorner />
-      <div className="grid h-full overflow-y-auto px-8 py-16">
-        <div className="m-auto w-full max-w-md">
-          <CreateAccount onDone={onDone} onCreated={() => setStep(1)} />
         </div>
       </div>
-    </Split>
+      <div className="gate-panel bg-(--band)">
+        <div className="m-auto w-full max-w-md">
+          <CreateAccount onDone={onDone} onCreated={() => setStep(1)} onBusyChange={setBusy} />
+        </div>
+      </div>
+    </GateLayout>
   );
 }
 
@@ -283,70 +365,65 @@ export function Onboarding({ onDone }: { onDone: () => void }) {
   const [started, setStarted] = useState(false);
   if (started) return <CreateStage onDone={onDone} onBack={() => setStarted(false)} />;
   return (
-    <Split
-      left={
-        <>
-          <Logo height={42} className="-ml-1 self-start" />
-          <h1 className="heading mt-12 text-[2.4rem] text-balance whitespace-pre-line">{m.gate.welcomeTitle}</h1>
+    <GateLayout>
+      <div className="gate-panel">
+        <div className="gate-content">
+          <h1 className="heading gate-title text-balance whitespace-pre-line">{m.gate.welcomeTitle}</h1>
           <p className="lede mt-5 whitespace-pre-line">{m.gate.welcomeText}</p>
-          <button type="button" autoFocus className="btn btn-primary btn-lg mt-auto w-full" onClick={() => setStarted(true)}>
+          <button type="button" autoFocus className="btn btn-primary btn-lg mt-10 w-full" onClick={() => setStarted(true)}>
             {m.gate.start}
+            <ArrowRight aria-hidden size={19} />
           </button>
-        </>
-      }
-    >
-      <LangCorner />
-      <ReceiptStack />
-    </Split>
+        </div>
+      </div>
+      <Scene />
+    </GateLayout>
   );
 }
 
-/** 锁屏：整窗居中一列。选账户，输入口令。 */
 export function Unlock() {
   const m = useM();
   const { accounts } = useWallet();
-  const remembered = localStorage.getItem("eondeed.wallet.active");
-  const [name, setName] = useState(accounts.find((a) => a.name === remembered)?.name ?? accounts[0]?.name ?? "");
+  const [name, setName] = useState(() => localStorage.getItem("eondeed.wallet.active"));
   const [creating, setCreating] = useState(false);
+  const [busy, setBusy] = useState(false);
   if (creating) return <CreateStage onDone={() => setCreating(false)} onBack={() => setCreating(false)} />;
-  const current = accounts.find((a) => a.name === name);
+  const current = accounts.find((a) => a.name === name) ?? accounts[0]!;
+  const multiple = accounts.length > 1;
   return (
-    <div className="relative grid h-full overflow-y-auto">
-      <DragStrip />
-      <LangCorner />
-      <main className="z-[1] m-auto flex w-[23rem] flex-col items-center py-16">
-        <Mark size={76} />
-        <h1 className="heading t-1 mt-5">{m.gate.welcomeBack}</h1>
-        {accounts.length > 1 ? (
-          <div className="relative mt-8 w-full">
-            {current && (
-              <span className="pointer-events-none absolute top-1/2 left-4 -translate-y-1/2">
-                <Identicon value={current.address} size={26} />
-              </span>
+    <GateLayout>
+      <div className="gate-panel">
+        <div className="gate-content">
+          <h1 className="heading gate-title">{m.gate.unlockTitle}</h1>
+          <div className={cx("gate-account", multiple && "gate-picker")}>
+            <Identicon value={current.address} size={37} />
+            <div className="min-w-0 flex-1">
+              <p className="truncate font-semibold">{current.name}</p>
+              <p className="truncate font-mono text-sm text-fg-2">{shortHash(current.address, 10, 8)}</p>
+            </div>
+            {multiple && (
+              <>
+                <ChevronsUpDown aria-hidden size={18} className="shrink-0 text-fg-2" />
+                <select
+                  aria-label={m.gate.account}
+                  value={current.name}
+                  onChange={(e) => setName(e.target.value)}
+                  disabled={busy}
+                  className="absolute inset-0 size-full cursor-pointer opacity-0"
+                >
+                  {accounts.map((a) => <option key={a.name} value={a.name}>{a.name}</option>)}
+                </select>
+              </>
             )}
-            <select aria-label={m.gate.account} value={name} onChange={(e) => setName(e.target.value)} className="input input-lg select pl-14 font-semibold">
-              {accounts.map((a) => (
-                <option key={a.name} value={a.name}>
-                  {a.name}
-                </option>
-              ))}
-            </select>
           </div>
-        ) : (
-          current && (
-            <p className="mt-3 flex items-center gap-2 text-fg-2">
-              <Identicon value={current.address} size={20} />
-              {current.name}
-            </p>
-          )
-        )}
-        <div className={cx("w-full", accounts.length > 1 ? "mt-3" : "mt-8")}>
-          <UnlockForm key={name} name={name} />
+          <UnlockForm key={current.name} name={current.name} onBusyChange={setBusy} />
+          <button type="button" className="gate-new" disabled={busy} onClick={() => setCreating(true)}>
+            <Plus size={17} aria-hidden />
+            {m.gate.newAccount}
+          </button>
         </div>
-        <button type="button" className="link mt-9 text-fg-2 hover:text-fg" onClick={() => setCreating(true)}>
-          {m.gate.newAccount}
-        </button>
-      </main>
-    </div>
+      </div>
+      <Scene />
+    </GateLayout>
   );
 }

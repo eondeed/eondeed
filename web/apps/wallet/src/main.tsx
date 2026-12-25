@@ -9,7 +9,7 @@ import { HashRouter } from "react-router";
 import { App, Fatal } from "./App";
 import { trackTabbing } from "./focus";
 import { currentMessages } from "./i18n";
-import { errorText } from "./kit";
+import { errorText, Toasts } from "./kit";
 import { WalletProvider } from "./store";
 import { createTauriTransport, isTauri, type Transport } from "./transport";
 import type { AppInfo } from "./types";
@@ -61,6 +61,7 @@ async function boot() {
         <HashRouter>
           <WalletProvider t={t} info={info}>
             <App />
+            <Toasts />
           </WalletProvider>
         </HashRouter>
       </QueryClientProvider>

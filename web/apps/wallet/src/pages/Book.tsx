@@ -4,7 +4,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowUpRight, BadgeCheck, Pencil, Plus, Trash2 } from "lucide-react";
 import { useState, type ReactNode } from "react";
 import { useM } from "../i18n";
-import { Empty, errorText, FormField, ListSkeleton, Modal, Notice, PageHead } from "../kit";
+import { Empty, errorText, Failed, FormField, ListFilter, ListSkeleton, Modal, Notice, PageHead } from "../kit";
 import { useOverlay } from "../overlay";
 import { useWallet } from "../store";
 import type { Contact } from "../types";
@@ -16,14 +16,24 @@ export function BookPage() {
   const { openModal } = useOverlay();
   const book = useQuery({ queryKey: ["book"], queryFn: () => t.call("book.list") });
   const [removing, setRemoving] = useState<Contact | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [search, setSearch] = useState("");
+  const term = search.trim().toLowerCase();
+  const contacts = book.data?.filter((c) =>
+    !term || c.label.toLowerCase().includes(term) || c.address.includes(term.replace(/\s/g, "")) || c.note?.toLowerCase().includes(term),
+  );
 
   async function remove(c: Contact) {
+    if (busy) return;
+    setBusy(true);
     try {
       await t.call("book.remove", { address: c.address });
       await qc.invalidateQueries({ queryKey: ["book"] });
       toast("info", m.book.removed(c.label));
     } catch (e) {
       toast("bad", errorText(e));
+    } finally {
+      setBusy(false);
     }
     setRemoving(null);
   }
@@ -37,10 +47,13 @@ export function BookPage() {
         </button>
       </PageHead>
       <section className="section">
-        {!book.data ? (
+        {!!book.data?.length && <ListFilter label={m.book.search} value={search} onChange={setSearch} />}
+        {book.isError ? (
+          <Failed title={m.book.loadError} error={book.error} onRetry={() => void book.refetch()} />
+        ) : !contacts ? (
           <ListSkeleton />
-        ) : book.data.length === 0 ? (
-          <Empty title={m.book.empty} />
+        ) : contacts.length === 0 ? (
+          <Empty title={book.data?.length ? m.common.noMatches : m.book.empty} />
         ) : (
           <div className="list-wrap">
             <table className="list">
@@ -57,7 +70,7 @@ export function BookPage() {
                 </tr>
               </thead>
               <tbody>
-                {book.data.map((c) => (
+                {contacts.map((c) => (
                   <tr key={c.address}>
                     <td>
                       <span className="inline-flex max-w-72 items-center gap-3">
@@ -114,13 +127,14 @@ export function BookPage() {
       {removing && (
         <Modal
           title={m.book.removeTitle}
+          locked={busy}
           onClose={() => setRemoving(null)}
           footer={
             <>
-              <button type="button" className="btn" data-autofocus onClick={() => setRemoving(null)}>
+              <button type="button" className="btn" data-autofocus disabled={busy} onClick={() => setRemoving(null)}>
                 {m.common.cancel}
               </button>
-              <button type="button" className="btn btn-danger" onClick={() => void remove(removing)}>
+              <button type="button" className="btn btn-danger" disabled={busy} onClick={() => void remove(removing)}>
                 {m.book.remove}
               </button>
             </>
@@ -171,10 +185,11 @@ export function ContactModal({ contact, address: initial, onClose }: { contact?:
   return (
     <Modal
       title={contact ? m.book.edit : m.book.add}
+      locked={busy}
       onClose={onClose}
       footer={
         <>
-          <button type="button" className="btn" onClick={onClose}>
+          <button type="button" className="btn" disabled={busy} onClick={onClose}>
             {m.common.cancel}
           </button>
           <button type="button" className="btn btn-primary" disabled={!isHash(addr) || !label.trim() || !!own || busy} onClick={() => void save()}>
@@ -183,7 +198,7 @@ export function ContactModal({ contact, address: initial, onClose }: { contact?:
         </>
       }
     >
-      <div className="grid gap-5">
+      <div className="grid gap-5" inert={busy}>
         <FormField label={m.book.address} error={addr && !isHash(addr) ? m.common.addressFormat : own ? m.book.ownAddress(own.name) : undefined}>
           <textarea
             value={address}

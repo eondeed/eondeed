@@ -20,7 +20,9 @@ apps/wallet       钱包界面（Vite + React）和 src-tauri/ 里的 Tauri 外�
 
 logo 用 `@eondeed/ui` 的 `Mark`（只有图形）和 `Logo`（横版，中文界面带“恒契链”），不要另外画。保持等比，四周至少留图形高度的四分之一，不加阴影和描边，小尺寸只用 `Mark`。
 
-钱包欢迎页右侧是一段动画（`apps/wallet/src/stack.tsx`，样式在 `src/index.css` 的 `.receipt-*`）：新仓单落到一叠上，签字用墨蓝灰，朱印的左右两半合拢后压下，再整叠下沉一层。系统设了减少动态效果时不动。
+钱包在欢迎、解锁和建户页左下角显示课程设计署名，登录后隐藏。组件为 `@eondeed/ui` 的 `CourseIdentity`，课程名与署名在 `packages/ui/src/i18n/course.ts`。校徽取自[复旦大学标识系统](https://www.fudan.edu.cn/bsxt/)，原图随前端打包在 `packages/ui/brand/fudan-emblems.png`，页面只显示左侧蓝色校徽。
+
+钱包欢迎页和解锁页右侧的仓单动画在 `apps/wallet/src/stack.tsx`，样式在 `src/index.css` 的 `.receipt-*`。新仓单落到一叠上，签字用墨蓝灰，朱印的左右两半合拢后压下，再整叠下沉一层。系统设了减少动态效果时不动。
 
 钱包图标改 `apps/wallet/src-tauri/icons/source.svg`，再用 `pnpm --filter @eondeed/wallet exec tauri icon src-tauri/icons/source.svg` 重新生成。它会多生成手机和 Windows 商店用的尺寸，仓库里只留 `tauri.conf.json` 列出的几个。
 
@@ -105,6 +107,8 @@ go run ./cmd/rwascan --rpc http://127.0.0.1:8545 --static web/apps/explorer/dist
 ```bash
 pnpm dev:wallet:mock
 ```
+
+在演示地址后加 `?lang=zh` 可直接进入中文解锁页，`?fresh&lang=zh` 可查看首次建户和备份流程。登录后从侧栏底部切换账户。仓单和地址簿的搜索仅筛选已加载的数据，按 Esc 清空筛选。
 
 真的钱包（会先编出钱包后台，再编外壳；第一次编外壳要几分钟）：
 

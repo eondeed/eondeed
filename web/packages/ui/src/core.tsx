@@ -2,11 +2,11 @@ import { clsx, type ClassValue } from "clsx";
 import { Check, CircleX, Copy, Moon, Sun } from "lucide-react";
 import {
   createContext,
-  useCallback,
   useContext,
   useEffect,
   useState,
   type ComponentType,
+  type KeyboardEvent,
   type ReactNode,
 } from "react";
 import { useMessages } from "./i18n";
@@ -95,33 +95,36 @@ export async function copyText(value: string): Promise<void> {
   box.style.position = "fixed";
   box.style.opacity = "0";
   document.body.appendChild(box);
-  box.select();
-  const ok = document.execCommand("copy");
-  box.remove();
-  if (!ok) throw new Error("copy failed");
+  const before = document.activeElement;
+  try {
+    box.select();
+    if (!document.execCommand("copy")) throw new Error("copy failed");
+  } finally {
+    box.remove();
+    if (before instanceof HTMLElement) before.focus({ preventScroll: true });
+  }
 }
 
 export function CopyButton({ value, label }: { value: string; label?: string }) {
   const m = useMessages(uiText);
-  const [done, setDone] = useState(false);
-  const copy = useCallback(() => {
-    void copyText(value).then(
-      () => {
-        setDone(true);
-        setTimeout(() => setDone(false), 1200);
-      },
-      () => undefined,
-    );
-  }, [value]);
+  const [result, setResult] = useState<{ value: string; ok: boolean } | null>(null);
+  useEffect(() => {
+    if (!result) return;
+    const timeout = setTimeout(() => setResult(null), result.ok ? 1400 : 3200);
+    return () => clearTimeout(timeout);
+  }, [result]);
+  const feedback = result?.value === value ? (result.ok ? m.copied : m.copyFailed) : "";
+  const title = feedback || label || m.copy;
   return (
     <button
       type="button"
-      onClick={copy}
-      aria-label={done ? m.copied : (label ?? m.copy)}
-      title={done ? m.copied : (label ?? m.copy)}
-      className="inline-grid size-6 shrink-0 place-items-center rounded-chip text-fg-3 transition-colors hover:bg-line hover:text-fg"
+      onClick={() => void copyText(value).then(() => setResult({ value, ok: true }), () => setResult({ value, ok: false }))}
+      aria-label={title}
+      title={title}
+      className="inline-grid size-7 shrink-0 place-items-center rounded-chip text-fg-2 transition-colors hover:bg-line hover:text-fg"
     >
-      {done ? <Check size={13} className="text-ok" /> : <Copy size={13} />}
+      {feedback ? (result?.ok ? <Check size={15} className="text-ok" /> : <CircleX size={15} className="text-bad" />) : <Copy size={14} />}
+      <span className="sr-only" role="status">{feedback}</span>
     </button>
   );
 }
@@ -218,6 +221,20 @@ export function StatusPill({ tone, children }: { tone: Tone; children: ReactNode
   );
 }
 
+/** 单选组只有当前项参与 Tab 顺序，方向键在组内轮换。 */
+export function moveRadio(e: KeyboardEvent<HTMLDivElement>) {
+  if (e.altKey || e.metaKey || e.ctrlKey || e.nativeEvent.isComposing) return;
+  if (!["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"].includes(e.key)) return;
+  const options = Array.from(e.currentTarget.querySelectorAll<HTMLButtonElement>('button[role="radio"]:enabled'));
+  const index = options.findIndex((button) => button === e.target);
+  if (index < 0) return;
+  e.preventDefault();
+  const delta = e.key === "ArrowLeft" || e.key === "ArrowUp" ? -1 : 1;
+  const next = e.key === "Home" ? 0 : e.key === "End" ? options.length - 1 : (index + options.length + delta) % options.length;
+  options[next]?.focus();
+  if (index !== next) options[next]?.click();
+}
+
 export function Segmented<T extends string>({
   options,
   value,
@@ -230,13 +247,14 @@ export function Segmented<T extends string>({
   label: string;
 }) {
   return (
-    <div role="radiogroup" aria-label={label} className="inline-flex rounded-control border border-line bg-sunken p-0.5">
+    <div role="radiogroup" aria-label={label} onKeyDown={moveRadio} className="inline-flex rounded-control border border-line bg-sunken p-0.5">
       {options.map((o) => (
         <button
           key={o.value}
           type="button"
           role="radio"
           aria-checked={o.value === value}
+          tabIndex={o.value === value ? 0 : -1}
           onClick={() => onChange(o.value)}
           className={cx(
             "rounded-[8px] px-3 py-1 text-sm whitespace-nowrap transition-colors",

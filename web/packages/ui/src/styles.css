@@ -5,7 +5,7 @@
  * 设计令牌，由正式 logo 推出：朱印红 #E4412A、墨蓝 #132337（浅底），
  * 亮朱红 #FF6047、暖白 #FAF8F3（深底）。
  *
- * 朱红只用在四处：logo、双签、当前导航项的图标、焦点框。
+ * 朱红只用在 logo、双签和当前导航项的图标。
  * 单签只有墨蓝灰，双签多一份 SLH-DSA 签名，就像多盖了一枚朱印。
  * 主按钮用正文色做底，不用朱红；错误色偏玫红，并且总带图标，免得和朱红混淆。
  */
@@ -140,6 +140,13 @@
     text-decoration: none;
   }
 
+  :is(a[href], button:enabled, select:enabled, input[type="checkbox"]:enabled, input[type="range"]:enabled) {
+    cursor: pointer;
+  }
+  button:disabled {
+    cursor: not-allowed;
+  }
+
   /* 焦点框用正文色。不用朱红：红框看着像出错。 */
   :focus-visible {
     outline: 2px solid var(--text);
@@ -162,6 +169,24 @@
 }
 
 @layer components {
+  .course-identity {
+    display: flex;
+    align-items: center;
+    gap: 0.8em;
+    font-size: clamp(13px, 0.8rem, 15px);
+    line-height: 1.32;
+    white-space: nowrap;
+    text-align: left;
+  }
+  /* https://www.fudan.edu.cn/bsxt/ 的蓝红双版原图。左边蓝色校徽位于 (40,5) 起的 188px 正方形内。 */
+  .course-emblem {
+    flex: none;
+    width: 3em;
+    aspect-ratio: 1;
+    border-radius: 50%;
+    background: white url("../brand/fudan-emblems.png") 13.38% 20% / 259.04% auto no-repeat;
+  }
+
   .link {
     text-decoration: underline;
     text-decoration-color: var(--line-strong);

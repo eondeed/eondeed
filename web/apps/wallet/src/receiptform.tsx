@@ -12,8 +12,11 @@ import { useWallet } from "./store";
 export function focusField(id: string): void {
   setTimeout(() => {
     const el = document.querySelector<HTMLElement>(`[data-field="${CSS.escape(id)}"]`);
-    el?.scrollIntoView({ block: "center" });
-    el?.focus({ preventScroll: true });
+    const main = el?.closest("main");
+    if (!el || !main) return;
+    // 只移动表单的滚动区，避免矮窗口的标题栏一起滚动。
+    main.scrollTop += el.getBoundingClientRect().top - main.getBoundingClientRect().top - (main.clientHeight - el.offsetHeight) / 2;
+    el.focus({ preventScroll: true });
   });
 }
 

@@ -5,7 +5,7 @@ import { FilePlus2 } from "lucide-react";
 import { useState } from "react";
 import { Link } from "react-router";
 import { useM } from "../i18n";
-import { Empty, Failed, ListSkeleton, Notice, PageHead, Who } from "../kit";
+import { Empty, Failed, ListFilter, ListSkeleton, Notice, PageHead, useNames, Who } from "../kit";
 import { useOverlay } from "../overlay";
 import { useActive, useWallet } from "../store";
 
@@ -17,9 +17,16 @@ export function AssetsPage() {
   const { t } = useWallet();
   const { openDrawer } = useOverlay();
   const [tab, setTab] = useState<Tab>("held");
+  const [search, setSearch] = useState("");
+  const name = useNames();
   const q = useQuery({ queryKey: ["assets", me.address], queryFn: () => t.call("asset.list", { account: me.address }) });
   // 有效的排前面，已核销的放最后。
-  const list = [...(q.data?.[tab] ?? [])].sort((a, b) => Number(a.status !== "active") - Number(b.status !== "active"));
+  const term = search.trim().toLowerCase();
+  const id = term.replace(/\s/g, "");
+  const list = (q.data?.[tab] ?? []).filter((a) => {
+    const other = tab === "held" ? a.issuer : a.holder;
+    return !term || a.id.includes(id) || other.includes(id) || name(other)?.label.toLowerCase().includes(term);
+  }).sort((a, b) => Number(a.status !== "active") - Number(b.status !== "active"));
 
   return (
     <>
@@ -36,6 +43,7 @@ export function AssetsPage() {
         </Link>
       </PageHead>
       <section className="section">
+        {(search || !!q.data?.[tab].length) && <ListFilter label={m.assets.search} value={search} onChange={setSearch} />}
         {q.data?.truncated && (
           <div className="mb-6">
             <Notice tone="warn">{m.assets.truncated}</Notice>
@@ -46,7 +54,7 @@ export function AssetsPage() {
         ) : !q.data ? (
           <ListSkeleton />
         ) : list.length === 0 ? (
-          <Empty title={tab === "held" ? m.assets.noHeld : m.assets.noIssued} />
+          <Empty title={term ? m.common.noMatches : tab === "held" ? m.assets.noHeld : m.assets.noIssued} />
         ) : (
           <div className="list-wrap">
             <table className="list">

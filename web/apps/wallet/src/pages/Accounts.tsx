@@ -2,15 +2,21 @@ import { formatBytes } from "@eondeed/sdk";
 import { cx, HashText, Identicon, Skeleton, StatusPill } from "@eondeed/ui";
 import { useQuery } from "@tanstack/react-query";
 import { Lock, LockOpen, Plus } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { useLocation } from "react-router";
 import { ActivityList } from "../activity";
 import { useM } from "../i18n";
-import { errorText, Field, Fields, ListSkeleton, Money, PageHead, Section } from "../kit";
+import { errorText, Failed, Field, Fields, ListSkeleton, Money, PageHead, Section } from "../kit";
 import { useOverlay } from "../overlay";
 import { useActive, useWallet } from "../store";
 import type { KeyEntry } from "../types";
 
 export function AccountsPage() {
+  // 侧栏切换当前账户后，详情和活动也应切换过去。
+  return <AccountBrowser key={useActive().name} />;
+}
+
+function AccountBrowser() {
   const m = useM();
   const me = useActive();
   const { accounts } = useWallet();
@@ -27,13 +33,13 @@ export function AccountsPage() {
         </button>
       </PageHead>
       <section className="section">
-        <ul className="grid grid-cols-[repeat(auto-fill,minmax(16.5rem,1fr))] gap-3">
+        <ul className="account-list grid grid-cols-[repeat(auto-fill,minmax(16.5rem,1fr))] gap-3">
           {accounts.map((a) => (
             <li key={a.name}>
-              <button type="button" onClick={() => setPicked(a.name)} aria-current={a.name === current.name} className="tile flex w-full items-center gap-3.5">
+              <button type="button" title={a.name} onClick={() => setPicked(a.name)} aria-current={a.name === current.name} className="tile flex w-full items-center gap-3">
                 <Identicon value={a.address} size={32} />
                 <span className="min-w-0 flex-1">
-                  <span className="flex items-center gap-2">
+                  <span className="flex items-center gap-1.5">
                     <span className="truncate font-semibold">{a.name}</span>
                     {a.name === me.name && <span className="shrink-0 rounded-chip bg-line px-1.5 py-px text-xs text-fg-2">{m.nav.current}</span>}
                   </span>
@@ -60,21 +66,44 @@ function AccountDetail({ a, isActive }: { a: KeyEntry; isActive: boolean }) {
   const keys = useQuery({ queryKey: ["keys.show", a.name], queryFn: () => t.call("keys.show", { name: a.name }), staleTime: Infinity });
   const activity = useQuery({ queryKey: ["activity", a.name, "all"], queryFn: () => t.call("activity.list", { account: a.name, limit: 100 }) });
   const now = head?.status?.time_ms ?? Date.now();
+  const [pending, setPending] = useState(false);
+  const { hash } = useLocation();
+  const activitySection = useRef<HTMLDivElement>(null);
+  // 从总览的“全部活动”进来时，等上面的字段有了实际高度再定位。
+  const loading = acct.isPending || keys.isPending || activity.isPending;
+  useEffect(() => {
+    const section = activitySection.current;
+    const main = section?.closest("main");
+    if (hash !== "#activity" || loading || !isActive || !section || !main) return;
+    section.focus({ preventScroll: true });
+    // 只动内容栏。scrollIntoView 在矮窗口会连同标题栏和侧栏一起滚走。
+    main.scrollTop += section.getBoundingClientRect().top - main.getBoundingClientRect().top;
+  }, [hash, loading, isActive]);
 
   async function exportKey() {
-    const dest = await t.pickSavePath(`${a.name}.key.json`);
-    if (!dest) return;
+    setPending(true);
     try {
+      const dest = await t.pickSavePath(`${a.name}.key.json`);
+      if (!dest) return;
       const r = await t.call("keys.export", { name: a.name, dest });
       toast("ok", m.accounts.exported(r.file));
     } catch (e) {
       toast("bad", errorText(e));
+    } finally {
+      setPending(false);
     }
   }
 
   async function lock() {
-    await t.call("session.lock", { name: a.name });
-    await refreshAccounts();
+    setPending(true);
+    try {
+      await t.call("session.lock", { name: a.name });
+      await refreshAccounts();
+    } catch (e) {
+      toast("bad", errorText(e));
+    } finally {
+      setPending(false);
+    }
   }
 
   return (
@@ -83,7 +112,7 @@ function AccountDetail({ a, isActive }: { a: KeyEntry; isActive: boolean }) {
         band
         title={a.name}
         aside={
-          <>
+          <fieldset className="flex flex-wrap gap-2" disabled={pending}>
             {!a.unlocked ? (
               <button type="button" className="btn btn-sm btn-primary" onClick={() => openModal({ kind: "unlock", name: a.name })}>
                 {m.accounts.unlockAndUse}
@@ -101,15 +130,19 @@ function AccountDetail({ a, isActive }: { a: KeyEntry; isActive: boolean }) {
             <button type="button" className="btn btn-sm" onClick={() => void exportKey()}>
               {m.accounts.export}
             </button>
-          </>
+          </fieldset>
         }
       >
-        <Fields>
+        <Fields className="account-fields">
           <Field label={m.accounts.address}>
             <HashText value={a.address} full className="text-fg" />
           </Field>
-          <Field label={m.accounts.balance}>{acct.data ? <Money value={acct.data.balance} className="heading t-3" /> : <Skeleton className="h-6 w-32" />}</Field>
-          <Field label={m.accounts.registration}>
+          <Field label={m.accounts.balance}>
+            {acct.data ? <Money value={acct.data.balance} className="heading t-3" /> : acct.isError ? (
+              <Failed title={m.overview.balanceError} error={acct.error} onRetry={() => void acct.refetch()} />
+            ) : <Skeleton className="h-6 w-32" />}
+          </Field>
+          {(!acct.isError || acct.data) && <Field label={m.accounts.registration}>
             {acct.data ? (
               acct.data.registered ? (
                 <span className="inline-flex flex-wrap items-center gap-x-4">
@@ -129,7 +162,7 @@ function AccountDetail({ a, isActive }: { a: KeyEntry; isActive: boolean }) {
             ) : (
               <Skeleton className="h-5 w-24" />
             )}
-          </Field>
+          </Field>}
           <Field label={m.accounts.keys}>
             {keys.data ? (
               <ul className="grid gap-1.5">
@@ -146,18 +179,26 @@ function AccountDetail({ a, isActive }: { a: KeyEntry; isActive: boolean }) {
                   </li>
                 ))}
               </ul>
+            ) : keys.isError ? (
+              <Failed title={m.accounts.keysError} error={keys.error} onRetry={() => void keys.refetch()} />
             ) : (
               <Skeleton className="h-16 w-72" />
             )}
           </Field>
-          <Field label={m.accounts.file}>
-            <span className="selectable font-mono text-[0.86em] break-all">{keys.data?.file ?? "…"}</span>
-          </Field>
+          {keys.data && (
+            <Field label={m.accounts.file}>
+              <span className="selectable font-mono text-[0.86em] break-all">{keys.data.file}</span>
+            </Field>
+          )}
         </Fields>
       </Section>
-      <Section title={m.accounts.activity}>
-        {activity.data ? <ActivityList items={activity.data} now={now} empty={m.accounts.noActivity} /> : <ListSkeleton />}
-      </Section>
+      <div id="activity" ref={activitySection} tabIndex={-1} className="outline-none">
+        <Section title={m.accounts.activity}>
+          {activity.isError ? (
+            <Failed title={m.accounts.activityError} error={activity.error} onRetry={() => void activity.refetch()} />
+          ) : activity.data ? <ActivityList items={activity.data} now={now} empty={m.accounts.noActivity} /> : <ListSkeleton />}
+        </Section>
+      </div>
     </>
   );
 }

@@ -57,7 +57,9 @@ export function TxWizard({
   const qc = useQueryClient();
   const [formAt, setFormAt] = useState(0);
   const [phase, setPhase] = useState<Phase>(formSteps.length ? "form" : "summary");
-  const [preview, setPreview] = useState<Preview | null>(null);
+  // 摘要和产生它的请求成对保存。签名前不再从可能已变化的表单或设置组装请求。
+  const [reviewed, setReviewed] = useState<{ input: TxRequest; preview: Preview } | null>(null);
+  const preview = reviewed?.preview;
   /** 用户看过之前断线的那几笔，仍要再发。 */
   const [ack, setAck] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -73,10 +75,13 @@ export function TxWizard({
 
   async function review() {
     setBusy(true);
+    setReviewed(null);
     setError(null);
     setAck(false);
     try {
-      setPreview(await t.call("tx.preview", request()));
+      const input = request();
+      const preview = await t.call("tx.preview", input);
+      setReviewed({ input, preview });
       setPhase("summary");
     } catch (e) {
       setError(e as WalletError);
@@ -120,12 +125,13 @@ export function TxWizard({
   }, [hold, holdNav]);
 
   async function sign() {
+    if (!reviewed) return;
     setPhase("signing");
     setStage("signing");
     setSignMs(null);
     setError(null);
     try {
-      const res = await t.call("tx.send", { ...request(), doc_hash: preview?.doc_hash }, { onRequestId: (id) => (requestId.current = id) });
+      const res = await t.call("tx.send", { ...reviewed.input, doc_hash: reviewed.preview.doc_hash }, { onRequestId: (id) => (requestId.current = id) });
       onSent?.();
       setSent(res);
       setPhase("done");
@@ -169,7 +175,7 @@ export function TxWizard({
       if (cur.ready && !busy) next();
     };
     body = (
-      <div className="grid gap-5" onKeyDown={page ? undefined : onEnter}>
+      <div className="grid gap-5" inert={busy} aria-busy={busy} onKeyDown={page ? undefined : onEnter}>
         {cur.body}
         {error && <Notice tone="bad">{errorText(error)}</Notice>}
       </div>
@@ -177,7 +183,7 @@ export function TxWizard({
     footer = (
       <>
         {formAt > 0 && (
-          <button type="button" className="btn" onClick={() => (setError(null), setFormAt(formAt - 1))}>
+          <button type="button" className="btn" disabled={busy} onClick={() => (setError(null), setFormAt(formAt - 1))}>
             {m.common.back}
           </button>
         )}
@@ -189,7 +195,7 @@ export function TxWizard({
         >
           {busy ? m.flow.checking : m.common.next}
         </button>
-        {cur.aside && <span className="ml-auto">{cur.aside}</span>}
+        {cur.aside && <span inert={busy} className="ml-auto">{cur.aside}</span>}
       </>
     );
   } else if (phase === "summary") {
@@ -218,7 +224,7 @@ export function TxWizard({
     footer = (
       <>
         {formSteps.length > 0 ? (
-          <button type="button" className="btn" onClick={() => setPhase("form")}>
+          <button type="button" className="btn" disabled={busy} onClick={() => (setError(null), setPhase("form"))}>
             {m.common.back}
           </button>
         ) : (
@@ -226,9 +232,13 @@ export function TxWizard({
             {m.common.cancel}
           </button>
         )}
-        <button type="button" className="btn btn-primary" disabled={blocked} onClick={() => void sign()}>
-          {m.flow.signAndSubmit}
-        </button>
+        {error ? (
+          <button type="button" className="btn btn-primary" onClick={() => void review()}>{m.common.reload}</button>
+        ) : (
+          <button type="button" className="btn btn-primary" disabled={blocked} onClick={() => void sign()}>
+            {m.flow.signAndSubmit}
+          </button>
+        )}
         {/* 整页的摘要很长，按钮为什么是灰的，原因在最上面。 */}
         {page && preview && blocked && (
           <button type="button" className="link text-fg-2" onClick={() => document.querySelector("main")?.scrollTo({ top: 0, behavior: "smooth" })}>
@@ -298,7 +308,7 @@ export function TxWizard({
       <>
         {error?.code !== "uncertain" && (
           // 摘要重新取：没签成，可能正是因为序号、余额或附件在这期间变了。
-          <button type="button" className="btn" onClick={() => (setPreview(null), setPhase("summary"), void review())}>
+          <button type="button" className="btn" onClick={() => (setPhase("summary"), void review())}>
             {m.flow.revise}
           </button>
         )}
