@@ -112,15 +112,19 @@ func runInit(args []string) error {
 	if err != nil {
 		return fmt.Errorf("--operator: %w", err)
 	}
+	// 节点目录里已有的创世文件和共识密钥都不动：共识密钥换掉了就找不回来，
+	// 验证者集合在创世时固定，丢了密钥的验证者再也回不到链上。
 	genPath := filepath.Join(*home, genesisFile)
-	if _, err := os.Stat(genPath); err == nil {
-		return fmt.Errorf("%s 已存在，不会覆盖", genPath)
-	}
-	if err := os.MkdirAll(*home, 0o755); err != nil {
-		return err
+	keyPath := filepath.Join(*home, validatorKeyFile)
+	for _, path := range []string{genPath, keyPath} {
+		if err := refuseExisting(path); err != nil {
+			return err
+		}
 	}
 
-	cons, err := newValidatorKey(*home)
+	// 密钥和创世配置先在内存里备好并校验，全部通过才动磁盘：
+	// 参数写错时节点目录里什么都不留。
+	cons, vk, err := generateValidatorKey()
 	if err != nil {
 		return err
 	}
@@ -128,7 +132,15 @@ func runInit(args []string) error {
 	if err != nil {
 		return err
 	}
+	if err := os.MkdirAll(*home, 0o755); err != nil {
+		return err
+	}
+	if err := writeNewJSON(keyPath, vk, 0o600); err != nil {
+		return err
+	}
 	if err := gen.Save(genPath); err != nil {
+		// 密钥是这一次刚建的，创世文件没写成就一起撤掉，下一次执行不会被它挡住。
+		_ = os.Remove(keyPath)
 		return err
 	}
 	fmt.Printf("节点目录    %s\n", *home)
@@ -206,29 +218,55 @@ func (g *genesisFlags) genesis(chainID string, vals []types.Validator) (*types.G
 	return gen, nil
 }
 
-// newValidatorKey 生成一把共识密钥并写进节点目录。
-func newValidatorKey(home string) (*crypto.Signer, error) {
+// generateValidatorKey 生成一把共识密钥，以及它要写进节点目录的内容。只在内存里，不碰磁盘。
+func generateValidatorKey() (*crypto.Signer, validatorKey, error) {
 	cons, err := crypto.GenerateSigner(crypto.AlgMLDSA65)
 	if err != nil {
-		return nil, err
+		return nil, validatorKey{}, err
 	}
-	vk := validatorKey{
+	return cons, validatorKey{
 		Algorithm: crypto.AlgMLDSA65.String(),
 		Seed:      hex.EncodeToString(cons.Secret()),
 		PublicKey: hex.EncodeToString(cons.Public()),
-	}
-	if err := writeJSON(filepath.Join(home, validatorKeyFile), vk, 0o600); err != nil {
-		return nil, err
-	}
-	return cons, nil
+	}, nil
 }
 
-func writeJSON(path string, v any, perm os.FileMode) error {
+// refuseExisting 在 path 已经存在时返回错误。别的原因查不出它在不在的，也返回错误。
+func refuseExisting(path string) error {
+	_, err := os.Lstat(path)
+	switch {
+	case err == nil:
+		return fmt.Errorf("%s 已存在，不会覆盖", path)
+	case errors.Is(err, os.ErrNotExist):
+		return nil
+	default:
+		return err
+	}
+}
+
+// writeNewJSON 把 v 写成一个新文件。文件已经存在时不动它，返回错误：
+// 两个进程同时初始化同一个目录，后到的那个不会把先到的密钥换掉。
+func writeNewJSON(path string, v any, perm os.FileMode) error {
 	data, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, append(data, '\n'), perm)
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+	if errors.Is(err, os.ErrExist) {
+		return fmt.Errorf("%s 已存在，不会覆盖", path)
+	}
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(append(data, '\n'))
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		// 没写全的文件不留下：它是这一次新建的，删掉不会碰到别人的东西。
+		_ = os.Remove(path)
+	}
+	return err
 }
 
 func loadValidatorKey(home string) (*crypto.Signer, error) {

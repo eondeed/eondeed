@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"math/bits"
 	"os"
+	"reflect"
 	"sort"
+	"strings"
 
 	"eondeed/internal/codec"
 	"eondeed/internal/crypto"
@@ -217,6 +219,12 @@ func (g *Genesis) Validate() error {
 }
 
 // LoadGenesis 读取并检查创世文件。
+//
+// params 里的协议参数必须全部写明。JSON 里没写的字段解码后是 0，而 0 对其中几项
+// 是有意义的取值：dual_sig_min_days 为 0 表示从不双签，手续费和出块奖励为 0 也能
+// 通过校验。所以“没写”不能当成“写了 0”：手写的创世文件漏掉一项，整条链就会
+// 悄悄按另一套参数运行，而创世之后参数改不了。也不替它补上默认值：同一份文件
+// 该算出哪个创世哈希，不应当取决于读它的程序是哪个版本。
 func LoadGenesis(path string) (*Genesis, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -228,10 +236,47 @@ func LoadGenesis(path string) (*Genesis, error) {
 	if err := dec.Decode(&g); err != nil {
 		return nil, fmt.Errorf("创世文件格式错误: %w", err)
 	}
+	missing, err := missingParams(data)
+	if err != nil {
+		return nil, fmt.Errorf("创世文件格式错误: %w", err)
+	}
+	if len(missing) > 0 {
+		return nil, fmt.Errorf("创世文件的 params 缺少 %s：协议参数要全部写明，没写的不会取默认值", strings.Join(missing, "、"))
+	}
 	if err := g.Validate(); err != nil {
 		return nil, fmt.Errorf("创世配置无效: %w", err)
 	}
 	return &g, nil
+}
+
+// paramNames 返回各协议参数在创世文件里的键名，按 Params 里定义的顺序。
+func paramNames() []string {
+	t := reflect.TypeOf(Params{})
+	var names []string
+	for i := 0; i < t.NumField(); i++ {
+		if name, _, _ := strings.Cut(t.Field(i).Tag.Get("json"), ","); name != "" && name != "-" {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
+// missingParams 返回创世文件的 params 里没有写的协议参数。写成 null 的也算没写：
+// 它解码后同样是 0。键名要与规定的逐字相同。
+func missingParams(data []byte) ([]string, error) {
+	var raw struct {
+		Params map[string]json.RawMessage `json:"params"`
+	}
+	if err := json.NewDecoder(bytes.NewReader(data)).Decode(&raw); err != nil {
+		return nil, err
+	}
+	var missing []string
+	for _, name := range paramNames() {
+		if v, ok := raw.Params[name]; !ok || bytes.Equal(bytes.TrimSpace(v), []byte("null")) {
+			missing = append(missing, name)
+		}
+	}
+	return missing, nil
 }
 
 // Save 把创世配置写成带缩进的 JSON。

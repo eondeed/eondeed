@@ -1,8 +1,12 @@
 package types
 
 import (
+	"encoding/json"
 	"fmt"
 	"math"
+	"os"
+	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -83,6 +87,131 @@ func TestGenesisTimeRange(t *testing.T) {
 		if err := g.Validate(); (err == nil) != tc.ok {
 			t.Errorf("创世时间 %d：应当通过=%t，实际 %v", tc.timeMs, tc.ok, err)
 		}
+	}
+}
+
+// writeGenesisJSON 把创世配置存成文件，存之前让 edit 改动这份 JSON 的各个字段。
+func writeGenesisJSON(t *testing.T, g *Genesis, edit func(doc map[string]json.RawMessage)) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "genesis.json")
+	if err := g.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	if edit == nil {
+		return path
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	edit(doc)
+	if raw, err = json.Marshal(doc); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// editParams 返回一个只改动 params 里各个键的 edit。
+func editParams(t *testing.T, edit func(params map[string]json.RawMessage)) func(doc map[string]json.RawMessage) {
+	return func(doc map[string]json.RawMessage) {
+		t.Helper()
+		var params map[string]json.RawMessage
+		if err := json.Unmarshal(doc["params"], &params); err != nil {
+			t.Fatal(err)
+		}
+		edit(params)
+		raw, err := json.Marshal(params)
+		if err != nil {
+			t.Fatal(err)
+		}
+		doc["params"] = raw
+	}
+}
+
+// 创世文件里的协议参数要全部写明。漏掉的字段解码后是 0，而 0 是合法的取值
+// （dual_sig_min_days 为 0 就是从不双签），所以漏写一项会让整条链悄悄按另一套
+// 参数运行。读文件时就拒绝，并说出漏了哪几项；不替它补默认值。
+func TestLoadGenesisRequiresEveryParam(t *testing.T) {
+	g := testGenesis(t, 1)
+	names := []string{"base_fee", "register_fee", "block_reward", "max_block_bytes", "max_tx_bytes", "block_interval_ms", "dual_sig_min_days"}
+	if got := paramNames(); !reflect.DeepEqual(got, names) {
+		t.Fatalf("协议参数的键名应为 %v，实际 %v", names, got)
+	}
+
+	// 写全的文件照常读回来，哈希不变。
+	loaded, err := LoadGenesis(writeGenesisJSON(t, g, nil))
+	if err != nil {
+		t.Fatalf("写全的创世文件应当读得回来: %v", err)
+	}
+	if loaded.Params != g.Params || loaded.Hash() != g.Hash() {
+		t.Fatal("创世文件存了再读，内容变了")
+	}
+
+	// 七个参数各漏一次：都被拒绝，报错里点出漏的那一个，不点别的。
+	for _, name := range names {
+		_, err := LoadGenesis(writeGenesisJSON(t, g, editParams(t, func(params map[string]json.RawMessage) { delete(params, name) })))
+		if err == nil || !strings.Contains(err.Error(), "缺少 "+name+"：") {
+			t.Errorf("漏掉 %s 应当被拒绝并点出它，实际 %v", name, err)
+		}
+	}
+	// 漏了几项就列几项，按规定的顺序。这四项都漏掉时解出来全是 0，以前能通过校验：
+	// 手续费和奖励没了，3650 天的仓单也从双签变成了单签。
+	_, err = LoadGenesis(writeGenesisJSON(t, g, editParams(t, func(params map[string]json.RawMessage) {
+		for _, name := range []string{"dual_sig_min_days", "base_fee", "block_reward", "register_fee"} {
+			delete(params, name)
+		}
+	})))
+	if err == nil || !strings.Contains(err.Error(), "缺少 base_fee、register_fee、block_reward、dual_sig_min_days：") {
+		t.Errorf("漏掉四项应当全部列出，实际 %v", err)
+	}
+	// 整个 params 都没写或者写成 null，七项全算漏；某一项写成 null、键名大小写不对，那一项算漏。
+	all := "缺少 " + strings.Join(names, "、") + "："
+	for _, tc := range []struct {
+		what string
+		edit func(doc map[string]json.RawMessage)
+		want string
+	}{
+		{"没有 params", func(doc map[string]json.RawMessage) { delete(doc, "params") }, all},
+		{"params 是 null", func(doc map[string]json.RawMessage) { doc["params"] = json.RawMessage("null") }, all},
+		{"params 是空的", func(doc map[string]json.RawMessage) { doc["params"] = json.RawMessage("{}") }, all},
+		{"base_fee 是 null", editParams(t, func(params map[string]json.RawMessage) { params["base_fee"] = json.RawMessage("null") }), "缺少 base_fee："},
+		{"键名大小写不对", editParams(t, func(params map[string]json.RawMessage) {
+			params["Base_Fee"] = params["base_fee"]
+			delete(params, "base_fee")
+		}), "缺少 base_fee："},
+	} {
+		if _, err := LoadGenesis(writeGenesisJSON(t, g, tc.edit)); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s：报错里应当有“%s”，实际 %v", tc.what, tc.want, err)
+		}
+	}
+
+	// 明明白白写 0 的照常接受：不双签的链，创世文件里 dual_sig_min_days 就是 0。
+	loaded, err = LoadGenesis(writeGenesisJSON(t, g, editParams(t, func(params map[string]json.RawMessage) {
+		for _, name := range []string{"base_fee", "register_fee", "block_reward", "dual_sig_min_days"} {
+			params[name] = json.RawMessage("0")
+		}
+	})))
+	if err != nil {
+		t.Fatalf("写明为 0 的参数应当接受: %v", err)
+	}
+	if p := loaded.Params; p.BaseFee != 0 || p.RegisterFee != 0 || p.BlockReward != 0 || p.DualSigMinDays != 0 {
+		t.Fatalf("写明为 0 的参数读回来不是 0: %+v", p)
+	}
+	if p := loaded.Params; p.MaxBlockBytes != g.Params.MaxBlockBytes || p.MaxTxBytes != g.Params.MaxTxBytes || p.BlockIntervalMs != g.Params.BlockIntervalMs {
+		t.Fatalf("没有动的参数变了: %+v", p)
+	}
+
+	// 多余的键照旧拒绝，写全了也一样。
+	_, err = LoadGenesis(writeGenesisJSON(t, g, editParams(t, func(params map[string]json.RawMessage) { params["block_gas_limit"] = json.RawMessage("1") })))
+	if err == nil || !strings.Contains(err.Error(), "格式错误") {
+		t.Errorf("params 里多余的键应当被拒绝，实际 %v", err)
 	}
 }
 

@@ -103,19 +103,21 @@ type nodeKey struct {
 	NodeID    string `json:"node_id"`
 }
 
-func newNodeKey(home string) (id string, err error) {
+// generateNodeKey 生成一把节点身份密钥，以及它要写进节点目录的内容。只在内存里，不碰磁盘。
+func generateNodeKey() (nodeKey, error) {
 	k, err := p2p.GenerateKey()
 	if err != nil {
-		return "", err
+		return nodeKey{}, err
 	}
 	enc, err := p2p.EncodeKey(k)
 	if err != nil {
-		return "", err
+		return nodeKey{}, err
 	}
-	if id, err = p2p.IDFromKey(k); err != nil {
-		return "", err
+	id, err := p2p.IDFromKey(k)
+	if err != nil {
+		return nodeKey{}, err
 	}
-	return id, writeJSON(filepath.Join(home, nodeKeyFile), nodeKey{Algorithm: "Ed25519", Key: enc, NodeID: id}, 0o600)
+	return nodeKey{Algorithm: "Ed25519", Key: enc, NodeID: id}, nil
 }
 
 func loadNodeKey(home string) (lcrypto.PrivKey, error) {
@@ -146,13 +148,33 @@ func peerAddr(host string, port int, id string) string {
 	return fmt.Sprintf("/%s/%s/tcp/%d/p2p/%s", proto, host, port, id)
 }
 
+// assignPorts 给各节点定监听端口：起始端口加上排在它前面、与它同主机的节点数。
+// 主机各不相同时都用起始端口，全部相同时依次加 1，混着的时候同一主机上的
+// 节点互不相同。主机按写法逐字比较：同一台机器写成两个名字（例如 127.0.0.1 和
+// localhost）认不出来。
+func assignPorts(hosts []string, base int) ([]int, error) {
+	if base < 1 || base > 65535 {
+		return nil, fmt.Errorf("--p2p-port 应在 1 到 65535 之间，给的是 %d", base)
+	}
+	ports := make([]int, len(hosts))
+	earlier := map[string]int{}
+	for i, h := range hosts {
+		ports[i] = base + earlier[h]
+		earlier[h]++
+		if ports[i] > 65535 {
+			return nil, fmt.Errorf("节点 %d 是主机 %s 上的第 %d 个，端口 %d 超出了 65535：把 --p2p-port 调小", i, h, earlier[h], ports[i])
+		}
+	}
+	return ports, nil
+}
+
 func runTestnet(args []string) error {
 	fs := flag.NewFlagSet("testnet", flag.ExitOnError)
 	out := fs.String("out", "", "输出目录（必填），每个节点一个子目录 node0、node1……")
 	chainID := fs.String("chain-id", "rwa-lab-1", "链 ID")
 	operators := fs.String("operators", "", "各验证者收取出块奖励的账户地址，逗号分隔（必填）。地址的个数就是验证者的个数")
-	hosts := fs.String("hosts", "", "各节点的主机名或 IP，逗号分隔。省略时都用 127.0.0.1")
-	port := fs.Int("p2p-port", 26656, "节点间网络的端口。各节点主机相同时依次加 1")
+	hosts := fs.String("hosts", "", "各节点的主机名或 IP，逗号分隔。省略时都用 127.0.0.1。同一台主机要写成同一个名字，端口才会错开")
+	port := fs.Int("p2p-port", 26656, "节点间网络的起始端口。每个节点用起始端口加上排在它前面、与它同主机的节点数：主机各不相同时都用这个端口，同一主机上的依次加 1")
 	proposeMs := fs.Uint64("timeout-propose-ms", 0, "等提议的时间（毫秒），写进各节点的 config.json。0 表示用默认值。区块大、网络慢时要调大")
 	gf := addGenesisFlags(fs)
 	if err := fs.Parse(args); err != nil {
@@ -176,7 +198,6 @@ func runTestnet(args []string) error {
 	}
 	n := len(ops)
 	hostList := make([]string, n)
-	sameHost := true
 	if *hosts == "" {
 		for i := range hostList {
 			hostList[i] = "127.0.0.1"
@@ -188,38 +209,35 @@ func runTestnet(args []string) error {
 		}
 		for i, h := range parts {
 			hostList[i] = strings.TrimSpace(h)
-			if hostList[i] != hostList[0] {
-				sameHost = false
-			}
 		}
+	}
+	ports, err := assignPorts(hostList, *port)
+	if err != nil {
+		return err
 	}
 	if entries, err := os.ReadDir(*out); err == nil && len(entries) > 0 {
 		return fmt.Errorf("%s 不是空目录，不会覆盖", *out)
 	}
 
+	// 各节点的密钥、地址和创世配置先在内存里备好并校验，全部通过才建目录、写文件：
+	// 参数写错时输出目录里什么都不留，改对了可以直接再执行。
 	homes := make([]string, n)
-	ports := make([]int, n)
 	addrs := make([]string, n)
-	ids := make([]string, n)
+	consKeys := make([]validatorKey, n)
+	nodeKeys := make([]nodeKey, n)
 	vals := make([]types.Validator, n)
 	for i := 0; i < n; i++ {
 		homes[i] = filepath.Join(*out, fmt.Sprintf("node%d", i))
-		if err := os.MkdirAll(homes[i], 0o755); err != nil {
-			return err
-		}
-		cons, err := newValidatorKey(homes[i])
+		cons, vk, err := generateValidatorKey()
 		if err != nil {
 			return err
 		}
+		consKeys[i] = vk
 		vals[i] = types.Validator{Operator: ops[i], ConsensusPub: cons.Public(), Power: 1}
-		if ids[i], err = newNodeKey(homes[i]); err != nil {
+		if nodeKeys[i], err = generateNodeKey(); err != nil {
 			return err
 		}
-		ports[i] = *port
-		if sameHost {
-			ports[i] += i
-		}
-		addrs[i] = peerAddr(hostList[i], ports[i], ids[i])
+		addrs[i] = peerAddr(hostList[i], ports[i], nodeKeys[i].NodeID)
 	}
 	gen, err := gf.genesis(*chainID, vals)
 	if err != nil {
@@ -239,7 +257,16 @@ func runTestnet(args []string) error {
 				conf.Peers = append(conf.Peers, addrs[j])
 			}
 		}
-		if err := writeJSON(filepath.Join(homes[i], configFile), conf, 0o644); err != nil {
+		if err := os.MkdirAll(homes[i], 0o755); err != nil {
+			return err
+		}
+		if err := writeNewJSON(filepath.Join(homes[i], validatorKeyFile), consKeys[i], 0o600); err != nil {
+			return err
+		}
+		if err := writeNewJSON(filepath.Join(homes[i], nodeKeyFile), nodeKeys[i], 0o600); err != nil {
+			return err
+		}
+		if err := writeNewJSON(filepath.Join(homes[i], configFile), conf, 0o644); err != nil {
 			return err
 		}
 		if err := gen.Save(filepath.Join(homes[i], genesisFile)); err != nil {
