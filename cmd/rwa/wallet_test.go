@@ -442,12 +442,26 @@ func TestUnknownResultThenRerun(t *testing.T) {
 			if again["txid"] != unknown.id.String() {
 				t.Fatalf("重跑应当接着处理原来那笔 %s，实际 %v", unknown.id.Short(), again["txid"])
 			}
-			if e.pendingCount() != 0 {
-				t.Fatal("结果清楚之后，钱包里不该还留着这笔交易")
+			// 它还没有确认：记录留着，再执行多少次报告的都是这一笔。
+			if again["status"] != rpc.TxPending || e.pendingCount() != 1 {
+				t.Fatalf("交易还没有确认，记录应当留着: 状态 %v，记录 %d 条", again["status"], e.pendingCount())
+			}
+			if third := e.mustRun("pay", cmd...); third["txid"] != unknown.id.String() {
+				t.Fatalf("确认之前再执行，报告的应当还是那一笔，实际 %v", third["txid"])
+			}
+			if count, _ := n.chain.Pool().Stats(); count != 1 {
+				t.Fatalf("交易池里应当只有那一笔，实际 %d 笔", count)
+			}
+			n.mine()
+
+			// 确认之后再执行：报告确认的结果，记录到这时才删。
+			done := e.mustRun("pay", cmd...)
+			if done["txid"] != unknown.id.String() || done["status"] != rpc.TxConfirmed || e.pendingCount() != 0 {
+				t.Fatalf("确认之后应当报告那一笔已确认并删掉记录: %v，记录 %d 条", done, e.pendingCount())
 			}
 			n.mine()
 			if got := n.balance(dest); got != 1000 {
-				t.Fatalf("同一个请求执行了两次命令，收款方应收到 1000，实际 %d", got)
+				t.Fatalf("同一个请求执行了四次命令，收款方应收到 1000，实际 %d", got)
 			}
 
 			// 这时再执行一次，才是另一笔付款。
@@ -473,14 +487,29 @@ func TestUnknownResultThenOtherRequest(t *testing.T) {
 	}
 	l.restore()
 
-	// 另一个金额是另一个请求：两笔都生效。
+	// 另一个金额是另一个请求：两笔都生效。上一笔的记录不动：删了的话，
+	// 再执行上一个命令就会另发一笔。
 	e.mustRun("pay", "--from", "alice", "--to", dest.String(), "--amount", "5")
-	if e.pendingCount() != 0 {
-		t.Fatal("上一笔的结果已经问清楚，钱包里不该还留着它")
+	if e.pendingCount() != 1 {
+		t.Fatalf("别的请求不该动上一笔的记录，实际还有 %d 条", e.pendingCount())
 	}
 	n.mine()
 	if got := n.balance(dest); got != 1005 {
 		t.Fatalf("两个不同的请求都应生效，收款方应有 1005，实际 %d", got)
+	}
+	// 上一笔确认之后，又执行了一个别的请求，记录仍然不动。
+	e.mustRun("pay", "--from", "alice", "--to", dest.String(), "--amount", "6")
+	if e.pendingCount() != 1 {
+		t.Fatalf("别的请求不该动上一笔的记录，实际还有 %d 条", e.pendingCount())
+	}
+	// 这时再执行当初那个命令：报告的是当初那一笔，不另发。
+	back := e.mustRun("pay", cmd...)
+	if back["status"] != rpc.TxConfirmed || e.pendingCount() != 0 {
+		t.Fatalf("应当报告当初那一笔已确认并删掉记录: %v，记录 %d 条", back, e.pendingCount())
+	}
+	n.mine()
+	if got := n.balance(dest); got != 1011 {
+		t.Fatalf("当初的请求只应生效一次，收款方应有 1011，实际 %d", got)
 	}
 
 	// 再来一次结果未知，然后用 --new 明确另发一笔。
@@ -491,8 +520,8 @@ func TestUnknownResultThenOtherRequest(t *testing.T) {
 	l.restore()
 	e.mustRun("pay", append(cmd, "--new")...)
 	n.mine()
-	if got := n.balance(dest); got != 3005 {
-		t.Fatalf("--new 应当另发一笔，收款方应有 3005，实际 %d", got)
+	if got := n.balance(dest); got != 3011 {
+		t.Fatalf("--new 应当另发一笔，收款方应有 3011，实际 %d", got)
 	}
 }
 
@@ -687,8 +716,13 @@ func TestResendRejectedKeepsRecord(t *testing.T) {
 	if got := n.balance(dest); got != 1000 {
 		t.Fatalf("收款方应有 1000，实际 %d", got)
 	}
-	if e.pendingCount() != 0 {
-		t.Fatal("节点收下之后记录应当删掉")
+	// 记录留到确认的结果报告过为止。
+	if done := e.mustRun("pay", cmd...); done["status"] != rpc.TxConfirmed || e.pendingCount() != 0 {
+		t.Fatalf("确认之后再执行应当报告结果并删掉记录: %v，记录 %d 条", done, e.pendingCount())
+	}
+	n.mine()
+	if got := n.balance(dest); got != 1000 {
+		t.Fatalf("收款方应有 1000，实际 %d", got)
 	}
 }
 

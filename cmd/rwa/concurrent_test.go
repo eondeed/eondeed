@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -18,6 +19,7 @@ import (
 	"time"
 
 	"eondeed/internal/codec"
+	"eondeed/internal/filelock"
 	"eondeed/internal/material"
 	"eondeed/internal/rpc"
 	"eondeed/internal/types"
@@ -138,13 +140,17 @@ func TestSlowProcessSeesRequestMadeMeanwhile(t *testing.T) {
 			if receipt["txid"] != unknown.id.String() {
 				t.Fatalf("前一个进程报告的应当是那一笔 %s，实际 %v", unknown.id.Short(), receipt["txid"])
 			}
-			if e.pendingCount() != 0 {
-				t.Fatal("结果清楚之后记录应当删掉")
+			n.mine()
+			n.mine()
+			// 记录留到确认的结果报告过为止。
+			l.restore()
+			done := e.mustRun("pay", cmd...)
+			if done["txid"] != unknown.id.String() || done["status"] != rpc.TxConfirmed || e.pendingCount() != 0 {
+				t.Fatalf("确认之后再执行应当报告那一笔并删掉记录: %v，记录 %d 条", done, e.pendingCount())
 			}
 			n.mine()
-			n.mine()
 			if got := n.balance(dest); got != 1000 {
-				t.Fatalf("同一个请求由两个进程各执行了一次，收款方应收到 1000，实际 %d", got)
+				t.Fatalf("同一个请求执行了三次，收款方应收到 1000，实际 %d", got)
 			}
 		})
 	}
@@ -214,6 +220,15 @@ func TestSecondProcessWaitsForSubmitInFlight(t *testing.T) {
 			}
 			if pkg.Commitment != asset.Commitment {
 				t.Fatal("资料包与链上的承诺对不上")
+			}
+			// 前一个被拒绝时，后一个发的是它自己新造的交易，节点收下就结束了。
+			// 前一个结果未知时，后一个接着处理的是前一个留下的那一笔：记录留到
+			// 确认的结果报告过为止。
+			if !tc.rejected {
+				e.ap.rpcURL = b.url
+				if done := e.mustRun("asset", issue...); done["txid"] != receipt["txid"] || done["status"] != rpc.TxConfirmed {
+					t.Fatalf("确认之后再执行应当报告那一笔已确认: %v", done)
+				}
 			}
 			if e.pendingCount() != 0 {
 				t.Fatalf("两边都有了结果，钱包里还留着 %d 条记录", e.pendingCount())
@@ -334,11 +349,14 @@ func TestPendingBoundToGenesis(t *testing.T) {
 	// 回到原来那条链：接着处理它。
 	e.ap.rpcURL = urlA
 	back := e.mustRun("pay", cmd...)
-	if back["txid"] != id || e.pendingCount() != 0 {
-		t.Fatalf("回到原来那条链应当原样重发那一笔，实际 %v，记录 %d 条", back["txid"], e.pendingCount())
+	if back["txid"] != id {
+		t.Fatalf("回到原来那条链应当原样重发那一笔，实际 %v", back["txid"])
 	}
 	a.mine()
 	b.mine()
+	if done := e.mustRun("pay", cmd...); done["txid"] != id || done["status"] != rpc.TxConfirmed || e.pendingCount() != 0 {
+		t.Fatalf("确认之后再执行应当报告那一笔并删掉记录: %v，记录 %d 条", done, e.pendingCount())
+	}
 	if a.balance(dest) != 1000 || b.balance(dest) != 1000 {
 		t.Fatalf("两条链上各付一次，实际 A=%d B=%d", a.balance(dest), b.balance(dest))
 	}
@@ -399,10 +417,14 @@ func TestPendingWithoutGenesisNeedsConfirmation(t *testing.T) {
 			t.Fatalf("到这里不应当发出过交易：交易池 %d 笔，记录 %d 条", count, e.pendingCount())
 		}
 		receipt := e.mustRun("tx", "resend", "--same-chain", id)
-		if receipt["txid"] != id || e.pendingCount() != 0 {
-			t.Fatalf("确认之后应当重发那一笔并删掉记录，实际 %v，记录 %d 条", receipt["txid"], e.pendingCount())
+		if receipt["txid"] != id {
+			t.Fatalf("确认之后应当重发那一笔，实际 %v", receipt["txid"])
 		}
 		n.mine()
+		// 上了链之后再问一次：报告已确认，记录到这时才删。
+		if done := e.mustRun("tx", "resend", id); done["status"] != rpc.TxConfirmed || e.pendingCount() != 0 {
+			t.Fatalf("上链之后应当报告已确认并删掉记录: %v，记录 %d 条", done, e.pendingCount())
+		}
 		if got := n.balance(dest); got != 1000 {
 			t.Fatalf("收款方应收到 1000，实际 %d", got)
 		}
@@ -474,6 +496,8 @@ type grantEnv struct {
 	*walletEnv
 	n          *testNode
 	bob, carol *wallet.Account
+	// more 是另外几个登记过公钥的账户。
+	more []*wallet.Account
 }
 
 func newGrantEnv(t *testing.T) *grantEnv {
@@ -487,6 +511,9 @@ func newGrantEnv(t *testing.T) *grantEnv {
 		return acc
 	}
 	g := &grantEnv{walletEnv: e, bob: add("bob"), carol: add("carol")}
+	for i := 0; i < 7; i++ {
+		g.more = append(g.more, add(fmt.Sprintf("user%d", i)))
+	}
 	g.n = e.node()
 	e.ap.rpcURL = g.n.url
 	return g
@@ -581,29 +608,41 @@ func TestConcurrentGrantsKeepBoth(t *testing.T) {
 		}
 	}
 
-	// 许多个同时来。
-	var others []*wallet.Account
-	var runs []*otherWallet
-	for i := 0; i < 6; i++ {
-		acc, err := wallet.NewAccount("u")
-		if err != nil {
-			t.Fatal(err)
-		}
-		others = append(others, acc)
+	// 别的进程拿着这个目录的锁时，授权要等：读、改、写三步确实是在锁里做的。
+	held, err := filelock.Lock(filepath.Join(filepath.Dir(path), ".rwa.lock"), time.Second, nil)
+	if err != nil {
+		t.Fatal(err)
 	}
-	// 这些账户没有登记公钥，取不到：先确认会被拒绝，资料包不动。
-	for _, acc := range others {
+	waiting := g.other(g.n.url)
+	waiting.start("doc", "grant", "--package", path, "--as", "alice", "--to", g.more[6].Address.String())
+	waiting.stillRunning(t, "别的进程拿着资料包目录的锁，授权应当在等")
+	if pkg, err = material.LoadPackage(path); err != nil || len(pkg.Recipients) != 3 {
+		t.Fatalf("等锁的时候资料包不应当有改动: %v", err)
+	}
+	held()
+	if _, err := waiting.wait(t); err != nil {
+		t.Fatal(err)
+	}
+
+	// 许多个同时来：一个都不能丢。
+	var runs []*otherWallet
+	for _, acc := range g.more[:6] {
 		o := g.other(g.n.url)
 		o.start("doc", "grant", "--package", path, "--as", "alice", "--to", acc.Address.String())
 		runs = append(runs, o)
 	}
 	for _, o := range runs {
-		if _, err := o.wait(t); err == nil {
-			t.Fatal("没有登记公钥的账户不应当授权成功")
+		if _, err := o.wait(t); err != nil {
+			t.Fatal(err)
 		}
 	}
-	if pkg, err = material.LoadPackage(path); err != nil || len(pkg.Recipients) != 3 {
-		t.Fatalf("失败的授权不应当改动资料包: %v", err)
+	if pkg, err = material.LoadPackage(path); err != nil || len(pkg.Recipients) != 10 {
+		t.Fatalf("十个人都应当在授权名单里: %v，实际 %d 人", err, len(pkg.Recipients))
+	}
+	for _, acc := range g.more {
+		if _, err := pkg.Open(acc.Address, acc.KEM()); err != nil {
+			t.Fatalf("%s 解不开资料包: %v", acc.Name, err)
+		}
 	}
 }
 
@@ -720,4 +759,267 @@ func TestLockTimeoutReported(t *testing.T) {
 	}
 	unlock()
 	e.mustRun("pay", cmd...)
+}
+
+// 带 --wait 的付款，节点收下了，等确认时出了错：命令失败，记录留着。之后先执行了
+// 别的命令，再重新执行当初的命令。当初那一笔不论那时确认了没有，都不能再付一次：
+// 别的命令不动它的记录，重新执行时接着报告的还是它。
+func TestOtherRequestDoesNotForgetEarlierTx(t *testing.T) {
+	for _, confirmedFirst := range []bool{false, true} {
+		name := "别的命令执行时那一笔还在交易池里"
+		if confirmedFirst {
+			name = "别的命令执行时那一笔已经确认"
+		}
+		t.Run(name, func(t *testing.T) {
+			e := newWalletEnv(t)
+			n := e.node()
+			y, z := types.Address{9}, types.Address{8}
+			cmd := []string{"--from", "alice", "--to", y.String(), "--amount", "5", "--wait"}
+
+			broken := true
+			e.ap.rpcURL = e.gate(n, func(method string, _ http.ResponseWriter, _ []byte) bool {
+				return broken && method == rpc.MethodTx // 空答复：等确认时查不了
+			})
+			out, err := e.run("pay", cmd...)
+			if !isSubmitted(err) || !strings.Contains(err.Error(), "不会另发一笔") {
+				t.Fatalf("应当报告交易已被收下但没等到确认，并说明重新执行不会另发，实际 %v", err)
+			}
+			var receipt map[string]any
+			if jerr := json.Unmarshal([]byte(out), &receipt); jerr != nil {
+				t.Fatal(jerr)
+			}
+			id := receipt["txid"]
+			broken = false
+			if confirmedFirst {
+				n.mine()
+			}
+
+			// 别的命令：照常执行，前一笔的记录不动。
+			e.mustRun("pay", "--from", "alice", "--to", z.String(), "--amount", "1")
+			if e.pendingCount() != 1 {
+				t.Fatalf("别的命令不应当去掉前一笔的记录，实际还有 %d 条", e.pendingCount())
+			}
+			// tx resend 只是问一下：没确认的话记录也不动。
+			if got := e.mustRun("tx", "resend", id.(string)); got["txid"] != id || (e.pendingCount() == 0) != confirmedFirst {
+				t.Fatalf("tx resend 之后：%v，记录 %d 条", got, e.pendingCount())
+			}
+			if confirmedFirst {
+				// 已经确认并且报告过了。到这里为止只付了一次。
+				n.mine()
+				if got := n.balance(y); got != 5 {
+					t.Fatalf("收款方应有 5，实际 %d", got)
+				}
+				return
+			}
+
+			// 按当初的提示重新执行：报告的是当初那一笔。
+			n.mine()
+			again := e.mustRun("pay", cmd...)
+			if again["txid"] != id || again["status"] != rpc.TxConfirmed || e.pendingCount() != 0 {
+				t.Fatalf("重新执行应当报告当初那一笔已确认并去掉记录: %v，记录 %d 条", again, e.pendingCount())
+			}
+			n.mine()
+			if got := n.balance(y); got != 5 {
+				t.Fatalf("当初的付款只应生效一次，收款方应有 5，实际 %d", got)
+			}
+			if got := n.balance(z); got != 1 {
+				t.Fatalf("另一笔付款应当生效，实际 %d", got)
+			}
+		})
+	}
+}
+
+// 一个进程取到序号之后停了一会儿。这期间另一个进程用这个序号发了一笔别的交易，
+// 并且正常结束，outbox 里没有留下任何痕迹。前一个进程不能拿着过期的序号去提交：
+// 那样会被节点拒绝，命令无故失败。它要发现序号变了，重新造一笔。
+func TestStaleNonceIsRebuilt(t *testing.T) {
+	e := newWalletEnv(t)
+	n := e.node()
+	e.ap.rpcURL = n.url
+	y, z := types.Address{9}, types.Address{8}
+
+	reached, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	slow := e.other(e.gate(n, func(method string, w http.ResponseWriter, data []byte) bool {
+		if method != rpc.MethodAccount {
+			return false
+		}
+		held := false
+		once.Do(func() {
+			// 先向节点取到答复，拿在手里不给；等别的进程做完再交出去：这时它已经过期。
+			resp, err := http.Post(n.url, "application/json", bytes.NewReader(data))
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			body, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			close(reached)
+			<-release
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(body)
+			held = true
+		})
+		return held
+	}))
+	slow.start("pay", "--from", "alice", "--to", y.String(), "--amount", "5")
+	recv(t, reached, "前一个进程取到了序号")
+	e.mustRun("pay", "--from", "alice", "--to", z.String(), "--amount", "1")
+	if e.pendingCount() != 0 {
+		t.Fatal("场景没有搭起来：后一个进程应当已经正常结束、没有留下记录")
+	}
+	close(release)
+	if _, err := slow.wait(t); err != nil {
+		t.Fatalf("前一个进程应当换一个序号重新造一笔，实际失败了: %v", err)
+	}
+	if count, _ := n.chain.Pool().Stats(); count != 2 {
+		t.Fatalf("交易池里应当有两笔，实际 %d 笔", count)
+	}
+	n.mine()
+	if n.balance(y) != 5 || n.balance(z) != 1 {
+		t.Fatalf("两笔付款都应当生效，实际 %d 和 %d", n.balance(y), n.balance(z))
+	}
+}
+
+// --new 造出来的交易与留着的那一笔完全相同（序号和手续费都没变）：它就是那一笔。
+// 这次节点不收，不说明上一次它没有到别的节点，记录不能删。
+func TestNewIdenticalToKeptRecordIsResend(t *testing.T) {
+	e := newWalletEnv(t)
+	n, l := e.lossyNode()
+	dest := types.Address{9}
+	cmd := []string{"--from", "alice", "--to", dest.String(), "--amount", "1000"}
+	l.submitArrives.Store(false)
+	l.cutAtSubmit.Store(true)
+	if _, err := e.run("pay", cmd...); err == nil {
+		t.Fatal("应当报告结果未知")
+	}
+	id := mustPendingID(t, e)
+	l.restore()
+
+	l.rejectSubmit.Store(true)
+	_, err := e.run("pay", append(cmd, "--new")...)
+	if err == nil || !strings.Contains(err.Error(), "仍留在钱包里") {
+		t.Fatalf("节点不收时应当说明交易还留着，实际 %v", err)
+	}
+	if e.pendingCount() != 1 || mustPendingID(t, e) != id {
+		t.Fatal("上一次它可能已经到了别的节点，记录不该删")
+	}
+	l.rejectSubmit.Store(false)
+	if got := e.mustRun("pay", cmd...); got["txid"] != id {
+		t.Fatalf("之后重新执行应当还是那一笔，实际 %v", got["txid"])
+	}
+	n.mine()
+	if got := n.balance(dest); got != 1000 {
+		t.Fatalf("收款方应有 1000，实际 %d", got)
+	}
+}
+
+// rwa tx forget 去掉一条记录：钱包自己清不掉的（属于另一条链的），或者用不着的。
+func TestForget(t *testing.T) {
+	e := newWalletEnv(t)
+	a, l := e.lossyNode()
+	urlA := e.ap.rpcURL
+	issue := []string{"issue", "--from", "alice", "--holder", "alice", "--days", "365", "--doc", e.writeDoc("doc.json", `{"qty":20}`)}
+	l.submitArrives.Store(false)
+	l.cutAtSubmit.Store(true)
+	if _, err := e.run("asset", issue...); err == nil {
+		t.Fatal("应当报告结果未知")
+	}
+	l.restore()
+	id := mustPendingID(t, e)
+	pkgs, _ := filepath.Glob(filepath.Join(e.home, "packages", "*.json"))
+	if len(pkgs) != 1 {
+		t.Fatalf("资料包应当留着: %v", pkgs)
+	}
+
+	// 换到另一条链 ID 相同的链上：这条记录既不查也不发，只能由用户去掉。
+	other := *e.gen
+	other.TimeMs++
+	e.gen = &other
+	b := e.node()
+	e.ap.rpcURL = b.url
+	if _, err := e.run("tx", "resend", id); err == nil {
+		t.Fatal("另一条链上不应当重发")
+	}
+	if _, err := e.run("tx", "forget", "0000"); err == nil {
+		t.Fatal("交易 ID 写错了应当报错")
+	}
+	if _, err := e.run("tx", "forget", "--genesis", "ffff", id); err == nil || e.pendingCount() != 1 {
+		t.Fatalf("创世哈希对不上时不应当去掉记录，实际 %v", err)
+	}
+	if _, err := e.run("tx", "forget", "--genesis", a.chain.GenesisHash().String()[:12], id); err != nil || e.pendingCount() != 0 {
+		t.Fatalf("应当去掉这条记录，实际 %v，还有 %d 条", err, e.pendingCount())
+	}
+	if _, err := os.Stat(pkgs[0]); err != nil {
+		t.Fatalf("去掉记录不应当动资料包: %v", err)
+	}
+	if _, err := e.run("tx", "forget", id); err == nil {
+		t.Fatal("已经没有这条记录了，应当报错")
+	}
+	_ = urlA
+
+	// 同一个交易 ID 在两条链上各有一条记录时，要指明去掉哪一条。
+	l2Node, l2 := e.lossyNode()
+	_ = l2Node
+	dest := types.Address{9}
+	l2.submitArrives.Store(false)
+	l2.cutAtSubmit.Store(true)
+	if _, err := e.run("pay", "--from", "alice", "--to", dest.String(), "--amount", "7"); err == nil {
+		t.Fatal("应当报告结果未知")
+	}
+	l2.restore()
+	all, err := e.ap.listPending()
+	if err != nil || len(all) != 1 {
+		t.Fatalf("应当有一条记录: %v", err)
+	}
+	twin := *all[0]
+	twin.Genesis = a.chain.GenesisHash()
+	if err := e.ap.writePending(&twin); err != nil {
+		t.Fatal(err)
+	}
+	pid := all[0].TxID.String()
+	if _, err := e.run("tx", "forget", pid); err == nil || !strings.Contains(err.Error(), "--genesis") || e.pendingCount() != 2 {
+		t.Fatalf("两条记录时应当要求指明，实际 %v，记录 %d 条", err, e.pendingCount())
+	}
+	if _, err := e.run("tx", "forget", "--genesis", twin.Genesis.String()[:16], pid); err != nil {
+		t.Fatal(err)
+	}
+	left, err := e.ap.listPending()
+	if err != nil || len(left) != 1 || left[0].Genesis != all[0].Genesis {
+		t.Fatalf("应当只去掉指明的那一条: %v，还有 %d 条", err, len(left))
+	}
+}
+
+// 带 --wait 的交易，等确认时节点说它的序号已经被别的交易用掉：它不会再上链。
+// 回执要照实说，不能还写“已进入交易池”；记录不必再留。
+func TestWaitReportsDeadTx(t *testing.T) {
+	e := newWalletEnv(t)
+	n := e.node()
+	dest := types.Address{9}
+	e.ap.rpcURL = e.gate(n, func(method string, w http.ResponseWriter, data []byte) bool {
+		if method != rpc.MethodTx {
+			return false
+		}
+		var req struct {
+			ID json.RawMessage `json:"id"`
+		}
+		_ = json.Unmarshal(data, &req)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": rpc.Error{
+			Code: rpc.CodeNotFound, Message: "未找到这笔交易",
+			Data: &rpc.ErrorData{Dropped: "它的序号已经被另一笔交易用掉", Final: true},
+		}})
+		return true
+	})
+	out, err := e.run("pay", "--from", "alice", "--to", dest.String(), "--amount", "5", "--wait")
+	if !isSubmitted(err) || !strings.Contains(err.Error(), "不会再上链") {
+		t.Fatalf("应当报告交易不会再上链，实际 %v", err)
+	}
+	var receipt map[string]any
+	if jerr := json.Unmarshal([]byte(out), &receipt); jerr != nil || receipt["status"] != statusDead {
+		t.Fatalf("回执里的状态应当是 %s: %v\n%s", statusDead, jerr, out)
+	}
+	if e.pendingCount() != 0 {
+		t.Fatal("不会再上链的交易不必再留着")
+	}
 }

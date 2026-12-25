@@ -230,6 +230,10 @@ func (a *app) assetIssue(args []string) error {
 		if err != nil {
 			return nil, fmt.Errorf("保存资料包失败: %w", err)
 		}
+		// 记下绝对路径：这笔交易结果未知的话，之后可能在别的目录里接着处理它。
+		if abs, err := filepath.Abs(path); err == nil {
+			path = abs
+		}
 		kept = path
 		return &draft{
 			tx: tx,

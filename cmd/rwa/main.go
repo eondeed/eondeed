@@ -72,8 +72,9 @@ func usage() {
   register --from <名字> [--tip N] [--wait]
   pay --from <名字> --to <名字或地址> --amount <金额> [--tip N] [--wait]
       金额可写最小单位（如 1500000）或带 rwc 后缀（如 1.5rwc）
-  tx pending                 提交后结果未知、还保存在钱包里的交易
-  tx resend <交易 ID>        把其中一笔原样重发
+  tx pending                 还留在钱包里的交易：提交后结果未知，或者当时的命令没有等到结果
+  tx resend <交易 ID>        向节点查其中一笔，节点没有就原样重发
+  tx forget <交易 ID>        把其中一笔的记录从钱包里去掉
 
   提交时连接中断的话，节点可能已经收到交易。这样的交易会留在钱包里：重新执行
   同样的命令时，钱包先向节点查它，已收到就不再发新的，没收到就原样重发，
@@ -465,8 +466,26 @@ func (a *app) transact(sender types.Address, intent string, wait, forceNew bool,
 			return err
 		}
 		raced := false
+		// prior 是 outbox 里与手里这一笔同名的记录：交易 ID 只覆盖正文，--new 造出来
+		// 的交易序号和手续费都没变的话，它就是留着的那一笔。
+		var prior *pendingTx
+		name := (&pendingTx{TxID: d.tx.ID(), Genesis: ctx.genesis}).name()
 		for _, p := range now {
 			raced = raced || !seen[p.name()]
+			if p.name() == name {
+				prior = p
+			}
+		}
+		if !raced {
+			// 别的进程的记录可能来过又走了：它在这期间发出了一笔交易并且正常结束。
+			// outbox 里看不出来，节点报告的下一个序号看得出来。
+			var acc rpc.Account
+			if err := a.client().Call(rpc.MethodAccount, rpc.AddressParam{Address: sender}, &acc); err != nil {
+				unlock()
+				d.drop()
+				return fmt.Errorf("提交之前没能向节点核对序号，本次没有发出交易: %w", err)
+			}
+			raced = acc.PendingNonce != ctx.account.PendingNonce
 		}
 		if raced {
 			unlock()
@@ -475,6 +494,17 @@ func (a *app) transact(sender types.Address, intent string, wait, forceNew bool,
 				return errors.New("这个账户同时有别的钱包进程在提交交易，试了几次都没有排上。本次没有发出交易，稍后再试")
 			}
 			continue
+		}
+		if prior != nil {
+			// 它以前发出过，可能已经到了别的节点：按原样重发处理，被拒绝也不删记录。
+			fmt.Fprintf(os.Stderr, "这一笔与钱包里留着的交易 %s 完全相同（同样的序号和手续费），现在把它原样重发。\n", prior.TxID)
+			info, err := a.send(prior, d.tx, true)
+			unlock()
+			if err != nil {
+				return err
+			}
+			_, err = a.finish(prior, d.tx, wait, false, info)
+			return err
 		}
 		// 先存下来再发：答复丢了的话，这是之后查询和重发的依据。
 		rec, err := a.savePending(d.tx, intent, ctx.genesis, d.extra)
@@ -491,7 +521,8 @@ func (a *app) transact(sender types.Address, intent string, wait, forceNew bool,
 		if err != nil {
 			return err
 		}
-		return a.finish(rec, d.tx, wait, info)
+		_, err = a.finish(rec, d.tx, wait, true, info)
+		return err
 	}
 }
 
@@ -539,13 +570,20 @@ func (a *app) send(rec *pendingTx, tx *types.Tx, resend bool) (*rpc.Tx, error) {
 	return nil, &unknownResult{id, err}
 }
 
-// finish 显示一笔节点已经收下的交易，要求等待时等到它确认。rec 是它在 outbox 里的
-// 记录，info 是已经知道的状态。
+// finish 显示一笔节点已经收下的交易，要求等待时等到它确认，并决定它在 outbox 里的
+// 记录 rec 的去留。info 是已经知道的状态。fresh 表示这笔交易是本次命令新造的；
+// 否则它是以前的命令留下的，本次命令是接着处理它。kept 报告记录是否还留着。
 //
-// outbox 里的记录在结果明确之后才删。不等待的，节点收下就算明确。要等待的，
-// 等到确认才算：中途出错（连接断了、超时）时记录留着，交易 ID 写在错误里，
-// 重新执行同样的命令会接着查这一笔，不会另发一笔。
-func (a *app) finish(rec *pendingTx, tx *types.Tx, wait bool, info *rpc.Tx) error {
+// 记录只在交易有了最终结果、而且这个结果已经交给调用者之后才删：已确认，或者
+// 确定不会上链。例外只有一个：本次命令新造、又不要求等待的交易，节点收下就是
+// 调用者要的结果，命令正常结束，记录随之删掉。
+//
+// 其余情况记录都留着：等待途中出错（连接断了、超时），交易 ID 写在错误里；
+// 接着处理以前留下的交易，而它还没有确认。留着的记录保证之后同样的命令报告的
+// 还是这一笔，不会另发一笔，不论中间执行过别的什么命令。
+//
+// 先输出，后删记录：输出不出去（管道的对端退出了）时记录还在。
+func (a *app) finish(rec *pendingTx, tx *types.Tx, wait, fresh bool, info *rpc.Tx) (kept bool, err error) {
 	id, extra := tx.ID(), rec.fields()
 	out := map[string]any{
 		"txid":     id,
@@ -556,9 +594,6 @@ func (a *app) finish(rec *pendingTx, tx *types.Tx, wait bool, info *rpc.Tx) erro
 		"status":   rpc.TxPending,
 	}
 	confirmed := info != nil && info.Status == rpc.TxConfirmed
-	if !wait || confirmed {
-		a.dropPending(rec)
-	}
 	for _, f := range extra {
 		out[f.key] = f.value
 		if !a.jsonOut {
@@ -573,16 +608,16 @@ func (a *app) finish(rec *pendingTx, tx *types.Tx, wait bool, info *rpc.Tx) erro
 		fmt.Printf("手续费    %d（%s）\n", tx.Body.Fee, types.FormatAmount(tx.Body.Fee))
 	}
 	var waitErr error
+	gone := false
 	if wait && !confirmed {
 		got, err := a.waitConfirmed(id, waitTimeout)
 		var dead *deadTx
 		switch {
 		case err == nil:
-			a.dropPending(rec)
 			info, confirmed = got, true
 		case errors.As(err, &dead):
 			// 它的序号已经被别的交易用掉，不会再生效，不必再记着。
-			a.dropPending(rec)
+			gone = true
 			waitErr = fmt.Errorf("%w\n交易 ID   %s", err, id)
 		default:
 			waitErr = fmt.Errorf("节点已经收下这笔交易，但没能等到它确认: %w\n"+
@@ -601,20 +636,34 @@ func (a *app) finish(rec *pendingTx, tx *types.Tx, wait bool, info *rpc.Tx) erro
 		if !a.jsonOut {
 			fmt.Println("状态      已确认")
 		}
+	case gone:
+		out["status"] = statusDead
+		if !a.jsonOut {
+			fmt.Println("状态      没有上链，也不会再上链")
+		}
 	case !a.jsonOut:
 		fmt.Println("状态      已进入交易池")
 	}
 	// 等待出了错也照样给出回执：交易已经被节点收下，脚本需要它的 ID。
 	if a.jsonOut {
 		if err := a.printJSON(out); err != nil {
-			return err
+			return true, err
 		}
 	}
-	if waitErr != nil {
-		return &submitted{waitErr}
+	if confirmed || gone || (fresh && !wait) {
+		a.dropPending(rec)
+	} else {
+		kept = true
 	}
-	return nil
+	if waitErr != nil {
+		return kept, &submitted{waitErr}
+	}
+	return kept, nil
 }
+
+// statusDead 是回执里“没有上链、以后也不会上链”的状态。节点的接口只有“在交易池里”
+// 和“已确认”两种；这一种是钱包根据节点的答复下的结论。
+const statusDead = "dead"
 
 // deadTx 表示节点明确答复这笔交易没有上链、以后也不会上链。
 type deadTx struct{ reason string }
@@ -840,7 +889,7 @@ func (a *app) account(args []string) error {
 }
 
 func (a *app) tx(args []string) error {
-	const usageLine = "用法: rwa tx <交易 ID> | pending | resend <交易 ID>"
+	const usageLine = "用法: rwa tx <交易 ID> | pending | resend <交易 ID> | forget <交易 ID>"
 	if len(args) == 0 {
 		return errors.New(usageLine)
 	}
@@ -852,6 +901,8 @@ func (a *app) tx(args []string) error {
 		return a.txPending()
 	case "resend":
 		return a.txResend(args[1:])
+	case "forget":
+		return a.txForget(args[1:])
 	}
 	if len(args) != 1 {
 		return errors.New(usageLine)
