@@ -43,6 +43,13 @@ func (e *NonceError) Error() string {
 	return fmt.Sprintf("Nonce 不符：账户当前为 %d，交易为 %d", e.Expected, e.Got)
 }
 
+// ReadError 表示检查一笔交易时没能读出已确认的状态。
+type ReadError struct{ Err error }
+
+func (e *ReadError) Error() string { return "读取已确认的状态失败：" + e.Err.Error() }
+
+func (e *ReadError) Unwrap() error { return e.Err }
+
 // AssetVersionError 表示交易签署的资产版本号与仓单当前版本不同。
 type AssetVersionError struct {
 	Current, Got uint64
@@ -183,6 +190,8 @@ type AssetReader interface {
 // 它只拒绝今后也不可能生效的交易。同一个发送者排在前面的交易可能改变仓单，
 // 例如先签发再转移，所以这里不要求仓单已经存在，也不要求版本号已经对上。
 // 签名等级是例外：它在签发后不变，仓单一旦已确认就可以立刻判断。
+//
+// 仓单读不出来时返回 *ReadError。它只说明这一次没有查成，不说明交易不成立。
 func (e *Executor) Precheck(r AssetReader, tx *types.Tx) error {
 	var id codec.Hash
 	var expected uint64
@@ -195,8 +204,11 @@ func (e *Executor) Precheck(r AssetReader, tx *types.Tx) error {
 		return nil
 	}
 	a, err := r.Asset(id)
-	if err != nil || a == nil {
-		return err
+	if err != nil {
+		return &ReadError{err}
+	}
+	if a == nil {
+		return nil
 	}
 	if !hasExactly(tx, a.Tier.Algs()) {
 		return fmt.Errorf("%w：该仓单要求 %v", ErrSigPolicy, a.Tier.Algs())

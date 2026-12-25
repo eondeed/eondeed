@@ -7,8 +7,11 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
+	"eondeed/internal/codec"
 	"eondeed/internal/mempool"
+	"eondeed/internal/state"
 	"eondeed/internal/store"
 	"eondeed/internal/types"
 )
@@ -410,4 +413,182 @@ func TestOverdueReturnsReadmittedTxOnce(t *testing.T) {
 	if ids := overdueIDs(t, pool, 256); len(ids) != 0 {
 		t.Fatalf("取走之后不应当还有: %d 笔", len(ids))
 	}
+}
+
+// flakyView 是读不稳的已确认状态：fail 为 true 时仓单和账户都读不出来，onAsset 在
+// 每次读过仓单之后调用。
+type flakyView struct {
+	*state.View
+	fail    *bool
+	onAsset func()
+}
+
+var errFlaky = errors.New("磁盘暂时读不出来")
+
+func (v flakyView) Asset(id codec.Hash) (*types.Asset, error) {
+	if *v.fail {
+		return nil, errFlaky
+	}
+	a, err := v.View.Asset(id)
+	if v.onAsset != nil {
+		v.onAsset()
+	}
+	return a, err
+}
+
+func (v flakyView) Account(addr types.Address) (state.Account, error) {
+	if *v.fail {
+		return state.Account{}, errFlaky
+	}
+	return v.View.Account(addr)
+}
+
+// flaky 换上一个从 flakyView 读状态的交易池。
+func (e *env) flaky(fail *bool, onAsset func()) {
+	e.c.pool = mempool.New(mempool.DefaultConfig(), e.c.Executor(), func() mempool.StateReader {
+		return flakyView{View: e.c.View(), fail: fail, onAsset: onAsset}
+	})
+}
+
+// 重新检查时状态没读出来，不说明交易不成立：还成立的不能移出，更不能记成“在哪个
+// 节点上都不会再上链”。已经不成立的也不能就此放过，下一个区块确认之后要再查一遍，
+// 哪怕那个区块与它无关。
+func TestRecheckRetriesAfterReadError(t *testing.T) {
+	a, b, poor, other := newActor(t), newActor(t), newActor(t), newActor(t)
+	src := newEnv(t, nil, []*actor{a, b, poor, other})
+	f := src.follower()
+	fail := false
+	f.flaky(&fail, nil)
+	id := types.NewAssetID(testChainID, a.addr, 0)
+	src.mustSubmit(src.issueTx(a, 0, a.addr, 365))
+	f.follow(src.mine())
+
+	transfer := f.transferTx(a, 1, id, b.addr, 0, a.mldsa)
+	stale := f.redeemTx(a, 2, id, 0, a.mldsa)
+	onward := f.redeemTx(b, 0, id, 1, b.mldsa)
+	// poor 的头一笔几乎付光余额，第二笔单独看付得起，头一笔上链之后就付不起了。
+	big := f.payTx(poor, 0, other.addr, 900*types.UnitsPerRWC)
+	unpaid := f.payTx(poor, 1, other.addr, 500*types.UnitsPerRWC)
+	for _, tx := range []*types.Tx{transfer, stale, onward, big, unpaid} {
+		f.mustSubmit(tx)
+	}
+	src.mustSubmit(transfer)
+	src.mustSubmit(big)
+	fail = true
+	f.follow(src.mine())
+	fail = false
+	for name, tx := range map[string]*types.Tx{"过时的核销": stale, "正好成立的核销": onward, "付不起的付款": unpaid} {
+		if f.c.Pool().Get(tx.ID()) == nil {
+			t.Fatalf("状态没读出来，还不能对%s下结论，它却被移出了: %+v", name, f.dropped(tx))
+		}
+	}
+
+	// 下一个区块是空的，与这几笔都无关。
+	f.follow(src.mine())
+	if d := f.dropped(stale); d.Kind != mempool.DropObsolete || !d.Final {
+		t.Fatalf("读得出来之后，过时的核销应当记为不会再生效，实际 %+v", d)
+	}
+	if d := f.dropped(unpaid); d.Kind != mempool.DropFailed || d.Final {
+		t.Fatalf("读得出来之后，付不起的付款应当移出，但不是定论，实际 %+v", d)
+	}
+	if f.c.Pool().Get(onward.ID()) == nil {
+		t.Fatalf("正好成立的核销不应当被移出: %+v", f.dropped(onward))
+	}
+	src.mustSubmit(onward)
+	f.follow(src.mine())
+	if info, err := f.c.Tx(onward.ID()); err != nil || !info.Confirmed {
+		t.Fatalf("正好成立的核销应当能上链: %v", err)
+	}
+}
+
+// 一笔交易通过了检查、正在验签的时候，另一个区块确认了，它要操作的仓单变了。那个
+// 区块的重新检查看不到它。它不能就这样进池：没有别的事会再查它，它会一直占着序号。
+func TestAddRechecksAfterConcurrentCommit(t *testing.T) {
+	a, b, x := newActor(t), newActor(t), newActor(t)
+	src := newEnv(t, nil, []*actor{a, b, x})
+	f := src.follower()
+	id := types.NewAssetID(testChainID, a.addr, 0)
+	src.mustSubmit(src.issueTx(a, 0, a.addr, 365))
+	f.follow(src.mine())
+	src.mustSubmit(src.transferTx(a, 1, id, b.addr, 0, a.mldsa))
+	next := src.mine()
+
+	// 头一次读仓单时，下一个区块已经写进状态，只等交易池放开锁去做它的那一半。
+	done := make(chan error, 1)
+	fail, once := false, false
+	commit := f.commitFor(next)
+	f.now = next.Header.TimeMs
+	f.flaky(&fail, func() {
+		if once {
+			return
+		}
+		once = true
+		go func() { done <- f.c.CommitBlock(next, commit) }()
+		for f.c.Head().Height != next.Header.Height {
+			time.Sleep(time.Millisecond)
+		}
+	})
+	tx := f.redeemTx(x, 0, id, 1, x.mldsa) // 到了版本 1，持有人是 b，不是 x
+	err := f.submit(tx)
+	if cerr := <-done; cerr != nil {
+		t.Fatal(cerr)
+	}
+	// 交易池的那一半若在验签之后才做，它看得到这一笔，会把它移出；在那之前做，进池
+	// 时就要自己查出来。两种次序下它都不能留在池里。
+	if f.c.Pool().Get(tx.ID()) != nil {
+		t.Fatalf("永远不会生效的核销留在了交易池里（提交的结果：%v）", err)
+	}
+	if n := f.pendingNonce(x); n != 0 {
+		t.Fatalf("序号 0 应当空着，建议的下一个序号却是 %d", n)
+	}
+}
+
+// 已经记下要重新广播的交易，在取走之前变成悬空的了：别的节点拿到它也打包不了，
+// 不取。前面的序号补上之后，它重新算错过了几个区块，到时照样会取到。
+func TestOverdueSkipsGapped(t *testing.T) {
+	a, b, x := newActor(t), newActor(t), newActor(t)
+	src := newEnv(t, nil, []*actor{a, b, x})
+	f := src.follower()
+	id := types.NewAssetID(testChainID, a.addr, 0)
+	src.mustSubmit(src.issueTx(a, 0, a.addr, 365))
+	f.follow(src.mine())
+	first := f.redeemTx(x, 0, id, 1, x.mldsa) // 到了版本 1，持有人是 b，不是 x
+	second := f.payTx(x, 1, f.proposer, 10)
+	f.mustSubmit(first)
+	f.mustSubmit(second)
+	taken := func() bool {
+		found := false
+		for _, raw := range f.c.Pool().Overdue(256) {
+			tx, err := types.DecodeTx(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			found = found || tx.ID() == second.ID()
+		}
+		return found
+	}
+	for range 3 {
+		f.follow(src.mine()) // 出块的节点没有这两笔，它们一直错过
+	}
+	src.mustSubmit(src.transferTx(a, 1, id, b.addr, 0, a.mldsa))
+	f.follow(src.mine())
+	f.dropped(first)
+	for i := range 6 {
+		if taken() {
+			t.Fatalf("序号 0 空着，第 %d 次取到了序号 1 的付款", i+1)
+		}
+		f.follow(src.mine())
+	}
+
+	f.mustSubmit(f.payTx(x, 0, f.proposer, 20))
+	if taken() {
+		t.Fatal("序号 0 刚补上，应当重新算错过了几个区块，不该马上取到")
+	}
+	for range 8 {
+		f.follow(src.mine())
+		if taken() {
+			return
+		}
+	}
+	t.Fatal("序号 0 补上之后又错过了 8 个区块，序号 1 的付款仍没有重新广播")
 }

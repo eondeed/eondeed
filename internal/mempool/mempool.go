@@ -147,6 +147,10 @@ type Pool struct {
 	// byAsset 是池里转移、核销各张仓单的交易。仓单变了的时候靠它找出要重新检查的。
 	byAsset map[codec.Hash]map[*entry]struct{}
 
+	// 重新检查时没能读出状态的仓单和发送者，下一个区块确认之后再查，见 recheck。
+	againAssets  map[codec.Hash]struct{}
+	againSenders map[types.Address]struct{}
+
 	// 最近被移出的交易。dropRing 按先后循环覆盖。
 	dropped  map[codec.Hash]Dropped
 	dropRing []codec.Hash
@@ -164,6 +168,9 @@ func New(cfg Config, exec *state.Executor, reader func() StateReader) *Pool {
 		gappedQs: map[*queue]struct{}{},
 		byAsset:  map[codec.Hash]map[*entry]struct{}{},
 		dropped:  map[codec.Hash]Dropped{},
+
+		againAssets:  map[codec.Hash]struct{}{},
+		againSenders: map[types.Address]struct{}{},
 	}
 }
 
@@ -290,6 +297,7 @@ func (p *Pool) Add(tx *types.Tx) error {
 
 	p.mu.Lock()
 	keys, err := p.precheck(tx)
+	checked := p.blocks
 	p.mu.Unlock()
 	if err != nil {
 		return err
@@ -302,6 +310,14 @@ func (p *Pool) Add(tx *types.Tx) error {
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.blocks != checked {
+		// 验签的时候又确认了区块，它要操作的仓单可能已经变了。那个区块的 recheck 只看
+		// 得到当时在池里的交易，这一笔不在，要自己再查一遍：放进去的话，它会一直占着
+		// 发送者的 Nonce，直到那张仓单下一次变动。
+		if _, err := p.precheck(tx); err != nil {
+			return err
+		}
+	}
 	if _, ok := p.byID[tx.ID()]; ok {
 		return ErrKnown
 	}
@@ -566,7 +582,20 @@ func (p *Pool) Committed(txs []*types.Tx, room uint64) {
 //     这不是定论（账户以后可能收到钱），所以记为 DropFailed。
 //
 // 别的账户的交易不受影响：余额只会因为自己的交易减少，登记不能撤销。
+//
+// 没能读出状态的时候不下结论：交易留着，记下来等下一个区块确认之后再查。不记的话，
+// 要到这张仓单或者这个账户下一次变动才会再查，一笔已经失效的交易就一直占着 Nonce。
 func (p *Pool) recheck(senders map[types.Address]uint64, assets []codec.Hash) {
+	for id := range p.againAssets {
+		assets = append(assets, id)
+	}
+	for sender := range p.againSenders {
+		if _, ok := senders[sender]; !ok {
+			senders[sender] = 0
+		}
+	}
+	clear(p.againAssets)
+	clear(p.againSenders)
 	if len(p.byID) == 0 {
 		return
 	}
@@ -575,6 +604,11 @@ func (p *Pool) recheck(senders map[types.Address]uint64, assets []codec.Hash) {
 		for e := range p.byAsset[id] {
 			err := p.exec.Precheck(view, e.tx)
 			if err == nil {
+				continue
+			}
+			var unread *state.ReadError
+			if errors.As(err, &unread) {
+				p.againAssets[id] = struct{}{}
 				continue
 			}
 			q := p.senders[e.tx.Body.Sender]
@@ -593,7 +627,11 @@ func (p *Pool) recheck(senders map[types.Address]uint64, assets []codec.Hash) {
 			continue
 		}
 		acc, err := view.Account(sender)
-		if err != nil || affordable(e.tx, acc.Balance) {
+		if err != nil {
+			p.againSenders[sender] = struct{}{}
+			continue
+		}
+		if affordable(e.tx, acc.Balance) {
 			continue
 		}
 		p.dropFrom(q, e.tx, "区块确认后发送者的余额不够付这笔交易："+state.ErrInsufficientBalance.Error())
@@ -694,6 +732,9 @@ func (h *missedHeap) Pop() any {
 //
 // 同一发送者的按 Nonce 从小到大，分几次取也是这样：对方的池子满了的时候只收马上
 // 能打包的，Nonce 靠后的先到会被拒绝。发送者之间保持到期的先后。
+//
+// 记下之后变成悬空的（它前面的交易被移出了）不取：现在广播它也没有用，还白占一个
+// 名额。前面的 Nonce 补上之后，它重新从头算错过了几个区块。
 func (p *Pool) Overdue(limit int) [][]byte {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -704,6 +745,10 @@ func (p *Pool) Overdue(limit int) [][]byte {
 		e := p.byID[id]
 		if e == nil || !e.due {
 			continue // 已经上链，或者被移出了（之后又进来的是另一条记录）
+		}
+		if q := p.senders[e.tx.Body.Sender]; e.tx.Body.Nonce >= q.next+uint64(q.run) {
+			e.due, e.readyAt, e.missed = false, 0, 0
+			continue
 		}
 		if _, dup := seen[e]; dup {
 			continue
