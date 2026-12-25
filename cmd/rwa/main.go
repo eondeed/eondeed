@@ -30,12 +30,20 @@ type app struct {
 	home    string
 	rpcURL  string
 	jsonOut bool
-	// stdout 是 JSON 输出的去处，为空时是标准输出。测试里几个命令同时执行时各用各的。
+	// stdout 是回执（JSON 或文本）的去处，为空时是标准输出。测试里几个命令同时执行时各用各的。
 	stdout io.Writer
 	// chain 是已经向 chainURL 这个节点问到的链身份和链参数，见 chainIdentity。
 	chain       *chainIdentity
 	chainParams *rpc.ChainParams
 	chainURL    string
+	// opened 是这次命令里已经解锁的账户。重发签发交易之前要用发行人账户把资料包
+	// 打开核对，见 checkPackage。
+	opened map[types.Address]*wallet.Account
+	// claim 是正在执行的交易命令对它的请求的占位，见 claimIntent。
+	claim *claim
+	// onLockWait 在本进程开始等别的钱包进程放开一把锁时调用，可以为空。测试用它
+	// 确认“这个进程确实等在锁上了”，不靠估计时间。
+	onLockWait func()
 }
 
 func main() {
@@ -185,12 +193,29 @@ func (a *app) printJSON(v any) error {
 	if err != nil {
 		return err
 	}
-	w := a.stdout
-	if w == nil {
-		w = os.Stdout
-	}
-	_, err = fmt.Fprintln(w, string(data))
+	_, err = fmt.Fprintln(a.out(), string(data))
 	return err
+}
+
+// out 是回执的去处。
+func (a *app) out() io.Writer {
+	if a.stdout != nil {
+		return a.stdout
+	}
+	return os.Stdout
+}
+
+// noExtra 在解析完选项之后确认没有剩下的参数。
+//
+// 选项解析遇到第一个不是选项的参数就停下，后面的全部不看。--amount 1 RWC --wait
+// 这样少了引号的写法，金额成了 1 个最小单位，--wait 也丢了，而交易照样发出去。
+// 不接受位置参数的命令因此一律先查这一项。
+func noExtra(fs *flag.FlagSet) error {
+	if fs.NArg() == 0 {
+		return nil
+	}
+	return fmt.Errorf("多出了参数 %q，它和它后面的选项都没有生效，命令没有执行。\n"+
+		"带空格的值要加引号，例如 --amount \"1 RWC\"", strings.Join(fs.Args(), " "))
 }
 
 // readPassword 从环境变量或终端取口令。confirm 为 true 时要求输入两次。
@@ -377,7 +402,15 @@ func (a *app) loadAccount(name string) (*wallet.Account, error) {
 	if err != nil {
 		return nil, err
 	}
-	return ks.Load(name, pw)
+	acc, err := ks.Load(name, pw)
+	if err != nil {
+		return nil, err
+	}
+	if a.opened == nil {
+		a.opened = map[types.Address]*wallet.Account{}
+	}
+	a.opened[acc.Address] = acc
+	return acc, nil
 }
 
 // field 是提交交易后要一并显示的一项附加信息。
@@ -405,6 +438,9 @@ func (a *app) lockAccount(addr types.Address) (unlock func(), err error) {
 	path := filepath.Join(a.outboxDir(), addr.String()+".lock")
 	unlock, err = filelock.Lock(path, lockWait, func() {
 		fmt.Fprintln(os.Stderr, "另一个钱包进程正在用这个账户提交交易，等它结束……")
+		if a.onLockWait != nil {
+			a.onLockWait()
+		}
 	})
 	if errors.Is(err, filelock.ErrTimeout) {
 		return nil, fmt.Errorf("等了 %s，另一个钱包进程仍在用账户 %s 提交交易。本次没有发出交易，稍后再试", lockWait, addr.Short())
@@ -444,7 +480,16 @@ func (d *draft) drop() {
 //     不另发新的。
 //
 // 锁在等待确认（--wait）之前放开。
+//
+// 同样的请求还要多一层：从头到尾一个一个来，见 claimIntent。上面两条防不住两个
+// 同样的命令同时启动、谁也没看见对方的记录。
 func (a *app) transact(sender types.Address, intent string, wait, forceNew bool, tip uint64, build func(*txContext) (*draft, error)) error {
+	c, err := a.claimIntent(sender, intent)
+	if err != nil {
+		return err
+	}
+	a.claim = c
+	defer a.settleClaim(nil)
 	const tries = 3
 	for i := 1; ; i++ {
 		seen, done, err := a.resumePending(sender, intent, wait, forceNew)
@@ -539,6 +584,16 @@ func (a *app) send(rec *pendingTx, tx *types.Tx, resend bool) (*rpc.Tx, error) {
 	id := tx.ID()
 	var res rpc.SubmitResult
 	err := a.client().Call(rpc.MethodSubmit, rpc.SubmitParam{Tx: tx.Raw()}, &res)
+	if err == nil {
+		// 答复得是这一笔的，状态得是约定的三种之一。对不上就不算得到了答复，
+		// 走下面“向节点查”的那条路。
+		switch {
+		case res.TxID != id:
+			err = fmt.Errorf("节点答复的交易 ID 是 %s，不是提交的这一笔", res.TxID.Short())
+		case res.Status != "" && res.Status != rpc.TxPending && res.Status != rpc.TxConfirmed:
+			err = fmt.Errorf("节点答复的交易状态 %q 不在约定之内", res.Status)
+		}
+	}
 	switch {
 	case err == nil:
 		if res.Status != rpc.TxConfirmed {
@@ -587,7 +642,13 @@ func (a *app) send(rec *pendingTx, tx *types.Tx, resend bool) (*rpc.Tx, error) {
 // 接着处理以前留下的交易，而它还没有确认。留着的记录保证之后同样的命令报告的
 // 还是这一笔，不会另发一笔，不论中间执行过别的什么命令。
 //
-// 先输出，后删记录：输出不出去（管道的对端退出了）时记录还在。
+// 先输出，后删记录。文本回执和 JSON 回执一样，写不出去（标准输出被关掉了、
+// 磁盘满了）就返回错误，记录留着：调用者没有拿到结果，再执行同样的命令
+// 得到的还是这一笔。
+//
+// 旧版钱包存的、没有记下创世哈希的记录不在这里删：当前节点上查得到这笔交易，
+// 不说明这个节点就在它当初要去的那条链上（链 ID 相同的另一条链上，同一笔交易
+// 同样查得到）。这样的记录要用户确认之后才去掉，见 resumePending。
 func (a *app) finish(rec *pendingTx, tx *types.Tx, wait, fresh bool, info *rpc.Tx) (kept bool, err error) {
 	id, extra := tx.ID(), rec.fields()
 	out := map[string]any{
@@ -599,22 +660,38 @@ func (a *app) finish(rec *pendingTx, tx *types.Tx, wait, fresh bool, info *rpc.T
 		"status":   rpc.TxPending,
 	}
 	confirmed := info != nil && info.Status == rpc.TxConfirmed
+	// 文本回执分两段写：交易的几项内容在等待确认之前就给出来，状态等到了再给。
+	var text strings.Builder
+	flush := func() error {
+		if a.jsonOut || text.Len() == 0 {
+			return nil
+		}
+		_, err := io.WriteString(a.out(), text.String())
+		text.Reset()
+		if err != nil {
+			return &submitted{fmt.Errorf("节点已经收下这笔交易，但回执没能写到标准输出: %w\n"+
+				"交易 ID   %s\n"+
+				"它仍记在钱包里。用 rwa tx %s 查询；重新执行同样的命令报告的还是这一笔，不会另发一笔。", err, id, id)}
+		}
+		return nil
+	}
 	for _, f := range extra {
 		out[f.key] = f.value
-		if !a.jsonOut {
-			fmt.Printf("%s%v\n", f.label, f.value)
-		}
+		fmt.Fprintf(&text, "%s%v\n", f.label, f.value)
 	}
-	if !a.jsonOut {
-		fmt.Printf("交易 ID   %s\n", id)
-		fmt.Printf("类型      %s\n", tx.Body.Type)
-		fmt.Printf("签名      %v\n", algNames(tx))
-		fmt.Printf("长度      %d 字节\n", tx.Size())
-		fmt.Printf("手续费    %d（%s）\n", tx.Body.Fee, types.FormatAmount(tx.Body.Fee))
-	}
+	fmt.Fprintf(&text, "交易 ID   %s\n", id)
+	fmt.Fprintf(&text, "类型      %s\n", tx.Body.Type)
+	fmt.Fprintf(&text, "签名      %v\n", algNames(tx))
+	fmt.Fprintf(&text, "长度      %d 字节\n", tx.Size())
+	fmt.Fprintf(&text, "手续费    %d（%s）\n", tx.Body.Fee, types.FormatAmount(tx.Body.Fee))
 	var waitErr error
 	gone := false
 	if wait && !confirmed {
+		if err := flush(); err != nil {
+			return true, err
+		}
+		// 等待确认不占着这个请求：记录还在 outbox 里，同样的命令看得见它。
+		a.settleClaim(rec)
 		got, err := a.waitConfirmed(id, waitTimeout)
 		var dead *deadTx
 		switch {
@@ -633,32 +710,33 @@ func (a *app) finish(rec *pendingTx, tx *types.Tx, wait, fresh bool, info *rpc.T
 	switch {
 	case confirmed && info.Height > 0:
 		out["status"], out["height"] = rpc.TxConfirmed, info.Height
-		if !a.jsonOut {
-			fmt.Printf("状态      已确认，高度 %d\n", info.Height)
-		}
+		fmt.Fprintf(&text, "状态      已确认，高度 %d\n", info.Height)
 	case confirmed:
 		out["status"] = rpc.TxConfirmed
-		if !a.jsonOut {
-			fmt.Println("状态      已确认")
-		}
+		fmt.Fprintln(&text, "状态      已确认")
 	case gone:
 		out["status"] = statusDead
-		if !a.jsonOut {
-			fmt.Println("状态      没有上链，也不会再上链")
-		}
-	case !a.jsonOut:
-		fmt.Println("状态      已进入交易池")
+		fmt.Fprintln(&text, "状态      没有上链，也不会再上链")
+	default:
+		fmt.Fprintln(&text, "状态      已进入交易池")
 	}
 	// 等待出了错也照样给出回执：交易已经被节点收下，脚本需要它的 ID。
 	if a.jsonOut {
 		if err := a.printJSON(out); err != nil {
 			return true, err
 		}
+	} else if err := flush(); err != nil {
+		return true, err
 	}
-	if confirmed || gone || (fresh && !wait) {
+	if (confirmed || gone || (fresh && !wait)) && !rec.unbound() {
 		a.dropPending(rec)
 	} else {
 		kept = true
+	}
+	// 记录删掉之后才放开对请求的占位：等着同一个请求的进程靠占位留下的记录找到
+	// 这一笔，它不必赶在删除之前读 outbox。
+	if !gone {
+		a.settleClaim(rec)
 	}
 	if waitErr != nil {
 		return kept, &submitted{waitErr}
@@ -684,14 +762,12 @@ func algNames(tx *types.Tx) []string {
 }
 
 func (a *app) waitConfirmed(id codec.Hash, timeout time.Duration) (*rpc.Tx, error) {
-	c := a.client()
 	deadline := time.Now().Add(timeout)
 	evicted := ""
 	for {
-		var info rpc.Tx
-		err := c.Call(rpc.MethodTx, rpc.TxParam{TxID: id}, &info)
+		info, err := a.getTx(id)
 		if err == nil && info.Status == rpc.TxConfirmed {
-			return &info, nil
+			return info, nil
 		}
 		var rpcErr *rpc.Error
 		if err != nil {
@@ -730,6 +806,9 @@ func (a *app) register(args []string) error {
 	wait := fs.Bool("wait", false, "等待交易确认")
 	fresh := fs.Bool("new", false, newFlagUsage)
 	_ = fs.Parse(args)
+	if err := noExtra(fs); err != nil {
+		return err
+	}
 	acc, err := a.loadAccount(*from)
 	if err != nil {
 		return err
@@ -757,6 +836,9 @@ func (a *app) pay(args []string) error {
 	wait := fs.Bool("wait", false, "等待交易确认")
 	fresh := fs.Bool("new", false, newFlagUsage)
 	_ = fs.Parse(args)
+	if err := noExtra(fs); err != nil {
+		return err
+	}
 	if *to == "" || *amountStr == "" {
 		return errors.New("--to 和 --amount 必填")
 	}
@@ -916,8 +998,8 @@ func (a *app) tx(args []string) error {
 	if err != nil {
 		return fmt.Errorf("交易 ID 无效: %w", err)
 	}
-	var info rpc.Tx
-	if err := a.client().Call(rpc.MethodTx, rpc.TxParam{TxID: id}, &info); err != nil {
+	info, err := a.getTx(id)
+	if err != nil {
 		if isNotFound(err) {
 			if recs, _ := a.pendingByID(id); len(recs) > 0 {
 				return fmt.Errorf("节点没有这笔交易。它提交后结果未知，还保存在钱包里，可以用 rwa tx resend %s 原样重发", id)
@@ -1004,7 +1086,7 @@ func (a *app) proofGet(args []string) error {
 	fs := flag.NewFlagSet("proof get", flag.ExitOnError)
 	assetHex := fs.String("asset", "", "资产 ID；给出时取仓单记录的证明")
 	height := fs.Int64("height", -1, "高度，默认取链头")
-	out := fs.String("out", "", "把证明写入文件")
+	out := fs.String("out", "", "把证明写入一个新文件（不覆盖已有的文件）")
 	var who string
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		who, args = args[0], args[1:]
@@ -1058,7 +1140,7 @@ func (a *app) proofGet(args []string) error {
 		fmt.Println(string(data))
 		return nil
 	}
-	if err := os.WriteFile(*out, append(data, '\n'), 0o644); err != nil {
+	if err := writeNew(*out, append(data, '\n'), 0o644); err != nil {
 		return err
 	}
 	fmt.Printf("证明已写入 %s（高度 %d，%d 字节）\n", *out, proof.Height, len(codec.MustMarshal(&proof.Proof)))
@@ -1121,6 +1203,9 @@ func (a *app) proofVerify(args []string) error {
 	file := fs.String("file", "", "证明文件")
 	rootHex := fs.String("root", "", "从可信渠道取得的状态根（十六进制）")
 	_ = fs.Parse(args)
+	if err := noExtra(fs); err != nil {
+		return err
+	}
 	if *file == "" {
 		return errors.New("--file 必填")
 	}

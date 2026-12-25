@@ -42,9 +42,12 @@ func (a *app) docVerify(args []string) error {
 	rootHex := fs.String("root", "", "从可信渠道取得的状态根（十六进制）")
 	proofPath := fs.String("proof", "", "使用已保存的仓单证明文件，不向节点取")
 	show := fs.Bool("show", false, "校验通过后显示资料内容")
-	outPath := fs.String("out", "", "校验通过后把明文资料写入文件")
+	outPath := fs.String("out", "", "校验通过后把明文资料写入一个新文件（不覆盖已有的文件）")
 	filesDir := fs.String("files-dir", "", "校验通过后把附件存到这个目录")
 	_ = fs.Parse(args)
+	if err := noExtra(fs); err != nil {
+		return err
+	}
 	if (*pkgPath == "") == (*plainPath == "") {
 		return errors.New("--package 和 --plain 必须给且只给一个")
 	}
@@ -190,8 +193,9 @@ func (a *app) docVerify(args []string) error {
 		if err != nil {
 			return err
 		}
-		// 明文资料含有盐，等同于资料本身，只给本人读。
-		if err := os.WriteFile(*outPath, append(data, '\n'), 0o600); err != nil {
+		// 明文资料含有盐，等同于资料本身，只给本人读。只写新文件：已有的文件可能是
+		// 另一张仓单唯一的资料包，盖掉就找不回来了；它原来的权限也不一定只给本人读。
+		if err := writeNew(*outPath, append(data, '\n'), 0o600); err != nil {
 			return err
 		}
 	}
@@ -245,10 +249,15 @@ func (a *app) docGrant(args []string) error {
 	to := fs.String("to", "", "要授权的账户名或地址")
 	outPath := fs.String("out", "", "写到另一个新文件（不覆盖已有的文件），默认更新原文件")
 	_ = fs.Parse(args)
+	if err := noExtra(fs); err != nil {
+		return err
+	}
 	if *pkgPath == "" || *as == "" || *to == "" {
 		return errors.New("--package、--as 和 --to 必填")
 	}
-	if _, err := material.LoadPackage(*pkgPath); err != nil {
+	// 用户要授权的是此刻这个路径上的资料包：记下它是哪一张仓单的。
+	asked, err := material.LoadPackage(*pkgPath)
+	if err != nil {
 		return err
 	}
 	ks, err := a.keystore()
@@ -296,6 +305,13 @@ func (a *app) docGrant(args []string) error {
 	if err != nil {
 		return err
 	}
+	// 重新读到的得是同一张仓单的资料包，只是授权名单可能多了人。这个路径上的文件
+	// 在取公钥、解锁账户、等锁的时候被换成了另一张仓单的，就不能接着授权：对方
+	// 拿到的会是用户没有打算给的资料，而授权撤不回来。
+	if pkg.ChainID != asked.ChainID || pkg.AssetID != asked.AssetID || pkg.Commitment != asked.Commitment {
+		return fmt.Errorf("%s 在命令执行途中被换成了另一份资料包（开始时是仓单 %s 的，现在是 %s 的）。没有授权，资料包没有改动",
+			*pkgPath, asked.AssetID.Short(), pkg.AssetID.Short())
+	}
 	if pkg.IsRecipient(toAddr) {
 		return errors.New("这个账户已在授权名单里")
 	}
@@ -315,9 +331,31 @@ func (a *app) docGrant(args []string) error {
 		return a.printJSON(map[string]any{"package": path, "asset_id": pkg.AssetID, "granted_to": toAddr, "recipients": len(pkg.Recipients)})
 	}
 	fmt.Printf("已授权给 %s\n", toAddr)
+	fmt.Printf("资产 ID     %s\n", pkg.AssetID)
 	fmt.Printf("资料包      %s（现有 %d 个授权账户）\n", path, len(pkg.Recipients))
 	fmt.Println("授权无法撤回：对方解密之后就持有了资料。")
 	return nil
+}
+
+// writeNew 把 data 写进一个新文件，权限是 perm。path 上已经有文件（或者符号链接）
+// 时不动它，返回错误。导出明文资料、证明和核验结果都用它：这些命令的 --out
+// 指错了地方时，不能把别的文件盖掉。
+func writeNew(path string, data []byte, perm os.FileMode) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+	if err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return fmt.Errorf("%s 已存在，没有覆盖它。请换一个文件名", path)
+		}
+		return err
+	}
+	_, err = f.Write(data)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		_ = os.Remove(path) // 这个文件是刚才新建的，写了一半没有用处。
+	}
+	return err
 }
 
 // sameFile 报告两个路径是不是同一个文件。

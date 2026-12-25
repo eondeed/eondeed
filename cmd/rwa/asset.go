@@ -152,6 +152,9 @@ func (a *app) assetIssue(args []string) error {
 	wait := fs.Bool("wait", false, "等待交易确认")
 	fresh := fs.Bool("new", false, newFlagUsage)
 	_ = fs.Parse(args)
+	if err := noExtra(fs); err != nil {
+		return err
+	}
 	if *holder == "" || *docPath == "" {
 		return errors.New("--holder 和 --doc 必填")
 	}
@@ -282,11 +285,25 @@ func isSubmitted(err error) bool {
 	return errors.As(err, &s)
 }
 
-// isRejected 报告错误是不是节点明确给出的答复。连接中断、响应读不出来
-// 都不算：那时无法知道节点是否收到了请求。
+// isRejected 报告错误是不是说明节点确定没有收下这次提交的交易。
+//
+// 只认三种错误码：交易被拒绝、限流、参数无效。这三种节点都是在处理交易之前
+// 答的，交易没有进交易池。连接中断、响应读不出来不算，别的错误码也不算：
+// “内部错误”说的是节点（或者它前面的网关）自己出了问题，交易收没收下并不知道。
+// 把它当成拒绝，就会删掉一笔其实已经在交易池里的交易的记录和它的资料包。
+//
+// 钱包只能按错误码判断。节点前面的网关如果在转发之后自己合成这三种错误码，
+// 钱包分辨不出来。
 func isRejected(err error) bool {
 	var rpcErr *rpc.Error
-	return errors.As(err, &rpcErr)
+	if !errors.As(err, &rpcErr) {
+		return false
+	}
+	switch rpcErr.Code {
+	case rpc.CodeTxRejected, rpc.CodeRateLimited, rpc.CodeInvalidParams:
+		return true
+	}
+	return false
 }
 
 // assetMove 处理 transfer 和 redeem。两者都是持有人对一张仓单的操作，
@@ -305,6 +322,9 @@ func (a *app) assetMove(args []string, transfer bool) error {
 	omit := fs.Bool("omit-slhdsa", false, "演示用：即使仓单要求双签也只带 ML-DSA-44 签名，节点应当拒绝")
 	fresh := fs.Bool("new", false, newFlagUsage)
 	_ = fs.Parse(args)
+	if err := noExtra(fs); err != nil {
+		return err
+	}
 	id, err := codec.ParseHash(*idHex)
 	if err != nil {
 		return fmt.Errorf("--id 无效: %w", err)
@@ -398,6 +418,9 @@ func (a *app) assetShow(args []string) error {
 	fs := flag.NewFlagSet("asset show", flag.ExitOnError)
 	height := fs.Int64("height", -1, "高度，默认取链头")
 	_ = fs.Parse(args[1:])
+	if err := noExtra(fs); err != nil {
+		return err
+	}
 	id, err := codec.ParseHash(args[0])
 	if err != nil {
 		return fmt.Errorf("资产 ID 无效: %w", err)
@@ -559,7 +582,7 @@ func (a *app) assetAudit(args []string) error {
 	file := fs.String("file", "", "核验已保存的证据包，而不是向节点取")
 	rootHex := fs.String("root", "", "从可信渠道取得的状态根（十六进制）。证据截止高度的状态根必须与它相同")
 	height := fs.Int64("height", -1, "取到哪个高度为止，默认取链头。与 --file 一起用时，证据包必须正好截止在这个高度")
-	out := fs.String("out", "", "把证据包写入文件")
+	out := fs.String("out", "", "把证据包写入一个新文件（不覆盖已有的文件）")
 	var idArg string
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		idArg, args = args[0], args[1:]
@@ -648,7 +671,7 @@ func (a *app) assetAudit(args []string) error {
 		if err != nil {
 			return err
 		}
-		if err := os.WriteFile(*out, append(data, '\n'), 0o644); err != nil {
+		if err := writeNew(*out, append(data, '\n'), 0o644); err != nil {
 			return err
 		}
 	}

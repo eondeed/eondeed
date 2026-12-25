@@ -49,12 +49,34 @@ type otherWallet struct {
 	ap  *app
 	out bytes.Buffer
 	end chan error
+	// locked 在这个进程每次开始等一把锁时收到一项。
+	locked chan struct{}
 }
 
 func (e *walletEnv) other(url string) *otherWallet {
-	o := &otherWallet{end: make(chan error, 1)}
+	o := &otherWallet{end: make(chan error, 1), locked: make(chan struct{}, 16)}
 	o.ap = &app{home: e.home, rpcURL: url, jsonOut: true, stdout: &o.out}
+	o.ap.onLockWait = func() {
+		select {
+		case o.locked <- struct{}{}:
+		default:
+		}
+	}
 	return o
+}
+
+// waitsForLock 等到这个进程确实等在一把锁上为止。它要是没等就结束了，测试失败。
+// 只看“过了一会儿它还没结束”是不够的：打开账户要算口令，慢的机器上它可能还没
+// 走到锁那里。
+func (o *otherWallet) waitsForLock(t *testing.T, why string) {
+	t.Helper()
+	select {
+	case <-o.locked:
+	case err := <-o.end:
+		t.Fatalf("%s，它却已经结束了: %v", why, err)
+	case <-time.After(30 * time.Second):
+		t.Fatalf("%s，它却一直没有走到锁那里", why)
+	}
 }
 
 func (o *otherWallet) start(cmd string, args ...string) { go func() { o.end <- o.ap.run(cmd, args) }() }
@@ -96,8 +118,36 @@ func recv(t *testing.T, ch <-chan struct{}, what string) {
 	}
 }
 
-// 一个进程取链上信息时卡住了，还没有签名。这期间另一个进程发出了同样的请求，
-// 结果未知。前一个进程恢复之后不能再造一笔：它接着处理那一笔。
+// runWithoutClaim 模拟一个不给请求占位的钱包进程：旧版的命令行钱包，或者用着旧版
+// 这份代码的图形钱包。它在钱包目录的一份副本里执行命令，留下的记录再放回原来的
+// outbox，效果和它直接用这个钱包目录一样，只是不参与占位。
+func (e *walletEnv) runWithoutClaim(cmd string, args ...string) error {
+	e.t.Helper()
+	dir := e.t.TempDir()
+	if err := os.CopyFS(dir, os.DirFS(e.home)); err != nil {
+		e.t.Fatal(err)
+	}
+	old := &app{home: dir, rpcURL: e.ap.rpcURL, jsonOut: true, stdout: io.Discard}
+	runErr := old.run(cmd, args)
+	records, _ := filepath.Glob(filepath.Join(dir, "outbox", "*.json"))
+	for _, path := range records {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			e.t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(e.home, "outbox"), 0o700); err != nil {
+			e.t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(e.home, "outbox", filepath.Base(path)), data, 0o600); err != nil {
+			e.t.Fatal(err)
+		}
+	}
+	return runErr
+}
+
+// 一个进程取链上信息时卡住了，还没有签名。这期间另一个不给请求占位的钱包进程
+// （见 runWithoutClaim）发出了同样的请求，结果未知。前一个进程恢复之后不能再造
+// 一笔：它接着处理那一笔。
 func TestSlowProcessSeesRequestMadeMeanwhile(t *testing.T) {
 	for _, arrived := range []bool{true, false} {
 		name := "那一笔其实到了节点"
@@ -126,7 +176,7 @@ func TestSlowProcessSeesRequestMadeMeanwhile(t *testing.T) {
 
 			l.submitArrives.Store(arrived)
 			l.cutAtSubmit.Store(true)
-			_, err := e.run("pay", cmd...)
+			err := e.runWithoutClaim("pay", cmd...)
 			var unknown *unknownResult
 			if !errors.As(err, &unknown) || e.pendingCount() != 1 {
 				t.Fatalf("后一个进程应当报告结果未知并留下记录，实际 %v，记录 %d 条", err, e.pendingCount())
@@ -191,6 +241,7 @@ func TestSecondProcessWaitsForSubmitInFlight(t *testing.T) {
 
 			second := e.other(b.url)
 			second.start("asset", issue...)
+			second.waitsForLock(t, "前一个进程的提交还没有结果，后一个应当在等")
 			second.stillRunning(t, "前一个进程的提交还没有结果，后一个应当在等")
 			if count, _ := b.chain.Pool().Stats(); count != 0 {
 				t.Fatalf("后一个进程在等的时候不应当发出任何交易，节点 B 的交易池里有 %d 笔", count)
