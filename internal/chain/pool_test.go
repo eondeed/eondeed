@@ -147,7 +147,7 @@ func TestDroppedTxIsReported(t *testing.T) {
 	// 序号被另一笔上链的交易用掉。
 	mine, other := e.payTx(a, 1, e.proposer, 5), e.payTx(a, 1, e.proposer, 6)
 	e.mustSubmit(mine)
-	e.c.Pool().Committed([]*types.Tx{other})
+	e.c.Pool().Committed([]*types.Tx{other}, 0)
 	if d, ok := e.c.Pool().Dropped(mine.ID()); !ok || d.Kind != mempool.DropReplaced || !d.Final() {
 		t.Fatalf("序号被占用的交易应当记为被取代，实际 %+v", d)
 	}
@@ -264,5 +264,145 @@ func TestHoldingsPaging(t *testing.T) {
 	// 别人的仓单不会混进来。
 	if ids, _, _ := e.c.Holdings(warehouse.addr, nil, 100); len(ids) != 0 {
 		t.Fatalf("仓储机构名下不该有仓单，实际 %d 张", len(ids))
+	}
+}
+
+// 下面几个测试针对“本可以进块却没进的交易要重新广播”这条规则。
+// 用 Committed(nil, 空位) 模拟别的提议者出的、没有带上本节点池中交易的区块。
+
+func overdueIDs(t *testing.T, p *mempool.Pool, limit int) []codec.Hash {
+	t.Helper()
+	var ids []codec.Hash
+	for _, raw := range p.Overdue(limit) {
+		tx, err := types.DecodeTx(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, tx.ID())
+	}
+	return ids
+}
+
+// 一笔排得上的交易连着错过有空位的区块：头一次只记下，再错过两个就该重新广播，
+// 之后每次要等的区块数翻倍。
+func TestOverdueAfterMissedBlocks(t *testing.T) {
+	a := newActor(t)
+	e := newEnv(t, nil, []*actor{a})
+	pool := e.c.Pool()
+	tx := e.payTx(a, 0, e.proposer, 10)
+	e.mustSubmit(tx)
+	room := e.c.Genesis().Params.MaxBlockBytes
+
+	missUntilDue := func() int {
+		for n := 1; n <= 200; n++ {
+			pool.Committed(nil, room)
+			if ids := overdueIDs(t, pool, 10); len(ids) > 0 {
+				if len(ids) != 1 || ids[0] != tx.ID() {
+					t.Fatalf("取出来的应当正好是那一笔，实际 %v", ids)
+				}
+				return n
+			}
+		}
+		t.Fatal("错过了 200 个区块仍然没有要求重新广播")
+		return 0
+	}
+	// 头一个区块只是看到它，不算错过；之后两个算。
+	if n := missUntilDue(); n != 3 {
+		t.Fatalf("头一次应当在第 3 个区块之后重新广播，实际是第 %d 个", n)
+	}
+	for _, want := range []int{4, 8, 16, 32, 64, 64, 64} {
+		if n := missUntilDue(); n != want {
+			t.Fatalf("这一次应当再等 %d 个区块，实际 %d 个", want, n)
+		}
+	}
+	// 它终于上链了：不再提它。
+	e.mine()
+	for i := 0; i < 70; i++ {
+		pool.Committed(nil, room)
+	}
+	if ids := overdueIDs(t, pool, 10); len(ids) != 0 {
+		t.Fatalf("已经上链的交易不应当再要求重新广播: %v", ids)
+	}
+}
+
+// 区块没有空位时谁也不算错过；网络正常、交易按时上链时也不产生重新广播。
+func TestNoOverdueWhenBlocksFullOrHealthy(t *testing.T) {
+	a, b := newActor(t), newActor(t)
+	e := newEnv(t, nil, []*actor{a, b})
+	pool := e.c.Pool()
+	tx := e.payTx(a, 0, e.proposer, 10)
+	e.mustSubmit(tx)
+	for _, room := range []uint64{0, 1, uint64(tx.Size()) - 1} {
+		for i := 0; i < 10; i++ {
+			pool.Committed(nil, room)
+		}
+		if ids := overdueIDs(t, pool, 10); len(ids) != 0 {
+			t.Fatalf("区块只空着 %d 字节，放不下这笔 %d 字节的交易，不应当算它错过", room, tx.Size())
+		}
+	}
+	// 正常情况：交易进池之后，至多隔一个别人出的、没带上它的区块就上链。
+	e.mine()
+	for nonce := uint64(0); nonce < 20; nonce++ {
+		e.mustSubmit(e.payTx(b, nonce, e.proposer, 10))
+		pool.Committed(nil, e.c.Genesis().Params.MaxBlockBytes) // 它到来之前就提议了的区块
+		e.mine()
+		if ids := overdueIDs(t, pool, 10); len(ids) != 0 {
+			t.Fatalf("按时上链的交易不应当要求重新广播: %v", ids)
+		}
+	}
+}
+
+// 一个区块里记下的交易加起来不超过它空着的字节数，先记打包次序靠前的。
+func TestOverdueBoundedByRoom(t *testing.T) {
+	actors := []*actor{newActor(t), newActor(t), newActor(t)}
+	e := newEnv(t, nil, actors)
+	pool := e.c.Pool()
+	var txs []*types.Tx
+	for _, a := range actors {
+		tx := e.payTx(a, 0, e.proposer, 10)
+		e.mustSubmit(tx)
+		txs = append(txs, tx)
+	}
+	size := uint64(txs[0].Size())
+	for i := 0; i < 3; i++ {
+		pool.Committed(nil, 2*size+size/2) // 放得下两笔，放不下三笔
+	}
+	ids := overdueIDs(t, pool, 10)
+	if len(ids) != 2 || ids[0] != txs[0].ID() || ids[1] != txs[1].ID() {
+		t.Fatalf("空位只够两笔时应当只记先到的两笔，实际 %d 笔", len(ids))
+	}
+	// 空位够了，三笔都记；一次取不完的留到下一次。
+	for i := 0; i < 5; i++ {
+		pool.Committed(nil, 10*size)
+	}
+	first := overdueIDs(t, pool, 2)
+	rest := overdueIDs(t, pool, 2)
+	if len(first) != 2 || len(rest) != 1 || len(overdueIDs(t, pool, 2)) != 0 {
+		t.Fatalf("三笔应当分两次取完，实际 %d 和 %d", len(first), len(rest))
+	}
+}
+
+// 悬空的交易不算错过。排在它前面的那一笔到了之后，两笔按序号先后重新广播。
+func TestOverdueSkipsGappedUntilReady(t *testing.T) {
+	a := newActor(t)
+	e := newEnv(t, nil, []*actor{a})
+	pool := e.c.Pool()
+	room := e.c.Genesis().Params.MaxBlockBytes
+	second := e.payTx(a, 1, e.proposer, 10)
+	e.mustSubmit(second)
+	for i := 0; i < 10; i++ {
+		pool.Committed(nil, room)
+	}
+	if ids := overdueIDs(t, pool, 10); len(ids) != 0 {
+		t.Fatal("悬空的交易谁也打包不了，不应当算它错过")
+	}
+	first := e.payTx(a, 0, e.proposer, 10)
+	e.mustSubmit(first)
+	for i := 0; i < 3; i++ {
+		pool.Committed(nil, room)
+	}
+	ids := overdueIDs(t, pool, 10)
+	if len(ids) != 2 || ids[0] != first.ID() || ids[1] != second.ID() {
+		t.Fatalf("两笔应当按序号先后重新广播，实际 %d 笔", len(ids))
 	}
 }

@@ -758,6 +758,117 @@ func TestNetworkResendAfterReconnect(t *testing.T) {
 	c.stopAll()
 }
 
+// 只跟随的节点收下的交易，在连接一直正常的情况下也可能传不到验证者。交易只在
+// 进池的那一刻广播一次，而那一刻验证者未必肯收；重新连上时的补发只发一次、
+// 只发当时排得上的、一次最多 256 笔。下面三种情况里，都有交易既赶不上头一次
+// 广播、又不在那一次补发里。它们要靠“有空位却没被打包就重新广播”传出去。
+func TestNetworkFollowerTxsReachValidators(t *testing.T) {
+	// mustConfirm 等一笔交易在验证者那里确认。
+	mustConfirm := func(t *testing.T, c *cluster, tx *types.Tx, what string) {
+		t.Helper()
+		deadline := time.Now().Add(40 * time.Second)
+		for {
+			if info, err := c.m[0].node.Chain.Tx(tx.ID()); err == nil && info.Confirmed {
+				if what != "" {
+					t.Logf("%s在高度 %d 确认", what, info.Height)
+				}
+				return
+			}
+			if time.Now().After(deadline) {
+				pool, _ := c.obsChain.Pool().Stats()
+				t.Fatalf("%s 40 秒后仍然没有传到验证者：验证者高度 %d，只跟随的节点池里还有 %d 笔", what, c.height(0), pool)
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	}
+	take := func(t *testing.T, c *cluster, tx *types.Tx) {
+		t.Helper()
+		if _, err := c.obsChain.SubmitTx(tx.Raw()); err != nil {
+			t.Fatal(err)
+		}
+		c.obsNet.BroadcastTx(tx.Raw())
+	}
+
+	// 发送者还没有登记公钥。登记和付款几乎同时广播出去，验证者先收到付款的话，
+	// 验不了它的签名，只能拒绝；登记上链之后没有人再把付款发给它。
+	t.Run("登记和付款一起提交", func(t *testing.T) {
+		c := newCluster(t, 1)
+		c.gen.Alloc[0].Keys = nil
+		from, to := c.users[0], c.users[1].Address
+		fees := wallet.FeeInputs{BaseFee: c.gen.Params.BaseFee, RegisterFee: c.gen.Params.RegisterFee}
+		register, err := from.Register(netChainID, 0, fees)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.startObserver()
+		c.startAll()
+		c.waitHeight(5, 30*time.Second, c.all()...)
+		// 付款先广播，保证验证者先看到的是它验不了的那一笔。
+		pay := c.pay(from, 1, to, 100)
+		if _, err := c.obsChain.SubmitTx(register.Raw()); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.obsChain.SubmitTx(pay.Raw()); err != nil {
+			t.Fatal(err)
+		}
+		c.obsNet.BroadcastTx(pay.Raw())
+		time.Sleep(300 * time.Millisecond)
+		if c.m[0].node.Chain.Pool().Get(pay.ID()) != nil {
+			t.Fatal("场景没有搭起来：发送者还没登记，验证者却收下了付款")
+		}
+		c.obsNet.BroadcastTx(register.Raw())
+		mustConfirm(t, c, pay, "排在登记后面的付款")
+		c.stopAll()
+	})
+
+	// 序号 1 的交易先到，那时一个节点都没连上。连上时它还悬空，不在补发之列；
+	// 序号 0 的到了之后它才排得上。
+	t.Run("序号靠后的先到", func(t *testing.T) {
+		c := newCluster(t, 1)
+		c.startObserver()
+		from, to := c.users[0], c.users[1].Address
+		first, second := c.pay(from, 0, to, 100), c.pay(from, 1, to, 200)
+		take(t, c, second)
+		// 等得够久，广播层自己留着的最近消息也过期了。
+		time.Sleep(8 * time.Second)
+		c.startAll()
+		c.waitHeight(10, 30*time.Second, c.all()...)
+		if c.m[0].node.Chain.Pool().Get(second.ID()) != nil {
+			t.Fatal("场景没有搭起来：验证者已经有序号靠后的那一笔了")
+		}
+		take(t, c, first)
+		mustConfirm(t, c, second, "先到的那一笔（序号 1）")
+		c.stopAll()
+	})
+
+	// 连上之前攒了 257 笔，比一次补发的上限多一笔。
+	t.Run("攒下的交易超过一次补发的笔数", func(t *testing.T) {
+		c := newCluster(t, 1)
+		for i := len(c.users); i < 5; i++ {
+			u, err := wallet.NewAccount(fmt.Sprintf("user%d", i))
+			if err != nil {
+				t.Fatal(err)
+			}
+			keys := u.Keys
+			c.users = append(c.users, u)
+			c.gen.Alloc = append(c.gen.Alloc, types.GenesisAccount{Address: u.Address, Balance: 1000 * types.UnitsPerRWC, Keys: &keys})
+		}
+		c.startObserver()
+		var txs []*types.Tx
+		for i := 0; i < 257; i++ {
+			tx := c.pay(c.users[i/64], uint64(i%64), c.m[0].addr, 100)
+			take(t, c, tx)
+			txs = append(txs, tx)
+		}
+		time.Sleep(8 * time.Second)
+		c.startAll()
+		for _, tx := range txs {
+			mustConfirm(t, c, tx, "")
+		}
+		c.stopAll()
+	})
+}
+
 // 四个节点一起停下，只回来三个：不论缺的是哪一个，剩下的三个都能继续出块；
 // 第四个回来之后追上，全程没有节点对同一位置签出不同内容。
 //

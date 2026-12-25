@@ -381,7 +381,7 @@ func (n *Node) Start() error {
 	n.goLoop(func() { n.readConsensus(consSub) })
 	n.goLoop(func() { drain(n.ctx, txSub) })
 	n.goLoop(n.publishLoop)
-	n.goLoop(func() { n.every(time.Second, false, n.resendPending) })
+	n.goLoop(func() { n.every(time.Second, false, n.resendTxs) })
 	n.goLoop(func() { n.every(n.cfg.RedialInterval, true, n.redial) })
 	n.goLoop(func() { n.every(n.cfg.PingInterval, false, n.pingAll) })
 	n.goLoop(func() { n.every(n.cfg.StatusInterval, false, n.publishStatus) })
@@ -528,13 +528,35 @@ func (n *Node) enqueue(t *pubsub.Topic, data []byte) {
 	}
 }
 
-// 连上别的节点之后补发交易。
+// 补发交易。
 const (
 	// txResendDelay 是连上之后等多久再补发，让对方先完成主题的订阅。
 	txResendDelay = 2 * time.Second
 	// txResendMax 是一次最多补发多少笔。
 	txResendMax = 256
 )
+
+// resendTxs 每秒执行一次，补发交易池里没能传出去的交易。两种情况：刚连上别的
+// 节点（resendPending）；连着节点，交易却迟迟没有被打包（resendOverdue）。
+func (n *Node) resendTxs() {
+	n.resendPending()
+	n.resendOverdue()
+}
+
+// resendOverdue 重新广播那些本可以进块、却连着几个区块没有被打包的交易。
+// 哪些交易算、多久一次，由交易池决定，见 mempool.Pool 的 noteMissed。
+//
+// resendPending 管不到它们：它只在连上节点的那一刻发一次，一次最多 txResendMax
+// 笔，而且只发当时排得上的。那之后才排得上的交易（排在前面的那一笔后到），
+// 对方当时不认的交易（发送者的登记交易还没上链），超出笔数的交易，都落在这里。
+func (n *Node) resendOverdue() {
+	if len(n.host.Network().Peers()) == 0 {
+		return // 没有可发的对象，留到连上之后
+	}
+	for _, raw := range n.chain.Pool().Overdue(txResendMax) {
+		n.enqueue(n.txTopic, raw)
+	}
+}
 
 // resendPending 在有节点连上之后，把本节点交易池里马上能打包的交易补发一次。
 //

@@ -31,6 +31,10 @@ type RunConfig struct {
 	Poll time.Duration
 	// Workers 是同时进行的提交请求数的上限。
 	Workers int
+	// DistinctNodes 表示调用者保证 RPC 里的各个地址是不同的节点。没有接入网络的
+	// 节点不报告节点 ID，列了几个地址时默认拒绝运行；测试里用互不相连的单节点
+	// 搭场景时设它。
+	DistinctNodes bool
 	// Labels 原样写进结果，用来标明组别、占比、轮次和网络条件。
 	Labels map[string]string
 	// Logf 可为 nil。
@@ -70,6 +74,8 @@ type txState struct {
 	ack    time.Duration // 节点应答的时刻
 	acked  bool
 	err    string
+	// lost 表示提交请求没有得到答复：不知道节点收到了没有。
+	lost   bool
 	height uint64 // 所在区块的高度，0 表示还没确认
 	// doneAll 表示所在区块已在所有节点上确认。
 	doneAll bool
@@ -95,8 +101,9 @@ type runner struct {
 	tx          []txState
 	laneNext    []int
 	ready       chan int
-	outstanding int // 已被节点接受、还没在所有节点上确认的笔数
+	outstanding int // 已被节点接受（或者可能已被接受）、还没在所有节点上确认的笔数
 	deadLanes   int
+	lostReplies int // 没有得到答复的提交次数
 
 	blocks     map[uint64]*blockState
 	base       uint64 // 运行开始时各节点链头的最小值
@@ -295,9 +302,17 @@ func (r *runner) preflight(firstSender types.Address) (types.Params, int, error)
 			return types.Params{}, 0, fmt.Errorf("节点 %d 和节点 %d 的地址相同（%s）", m, n, url)
 		}
 		urls[key] = n
+	}
+	for n, url := range r.cfg.RPC {
 		var ni rpc.NetInfo
 		if err := r.clients[n].Call(rpc.MethodNetInfo, nil, &ni); err != nil || ni.NodeID == "" {
-			continue // 没有接入网络的单节点不报告节点 ID
+			// 没有接入网络的单节点不报告节点 ID。只测它一个时无所谓。列了几个地址时，
+			// 没有节点 ID 就无法确认它们不是同一个节点换了个写法（多一段路径、
+			// 换一个主机名），地址的字面比较防不住这个。
+			if len(r.cfg.RPC) > 1 && !r.cfg.DistinctNodes {
+				return types.Params{}, 0, fmt.Errorf("节点 %d（%s）没有报告节点 ID，无法确认它和别的地址不是同一个节点。测多个节点时，每个节点都要接入网络", n, url)
+			}
+			continue
 		}
 		if m, dup := nodeIDs[ni.NodeID]; dup {
 			return types.Params{}, 0, fmt.Errorf("节点 %d 和节点 %d 是同一个节点（节点 ID %s）", m, n, ni.NodeID)
@@ -420,7 +435,11 @@ func sleepUntil(ctx context.Context, t time.Time) bool {
 	}
 }
 
-// submit 提交一笔交易。被节点拒绝时，它所在的序列不再继续。
+// submit 提交一笔交易。
+//
+// 被节点明确拒绝时，它所在的序列不再继续。请求没有得到答复时（连接断了、答复
+// 读不出来），不知道节点收到了没有：不算拒绝，当作可能已被接受，等着在区块里
+// 看到它。看到了，序列照常继续；到运行结束也没看到，记为结果未知。
 func (r *runner) submit(g int) {
 	st := &r.tx[g]
 	e := &r.w.Entries[g]
@@ -432,10 +451,18 @@ func (r *runner) submit(g int) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	st.sent, st.submit, st.ack, st.acked = true, submit, ack, true
-	if err != nil {
+	var rejected *rpc.Error
+	switch {
+	case errors.As(err, &rejected):
 		st.err = err.Error()
 		r.deadLanes++
 		return
+	case err != nil:
+		st.lost, st.ack = true, -1
+		r.lostReplies++
+		if r.lostReplies == 1 {
+			r.cfg.Logf("节点 %d 的一次提交没有得到答复，交易可能已经到了节点: %v", st.node, err)
+		}
 	}
 	if st.doneAll {
 		r.ready <- int(e.Lane)

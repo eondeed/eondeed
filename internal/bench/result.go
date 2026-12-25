@@ -96,6 +96,12 @@ type Summary struct {
 	Confirmed int     `json:"confirmed"`
 	TimedOut  int     `json:"timed_out"`
 	SentTPS   float64 `json:"sent_tps"`
+	// LostReplies 是提交请求没有得到答复的笔数：连接断了，或者答复读不出来。
+	// 这样的交易不算被拒绝。之后在区块里看到了，按被接受并确认算；到运行结束
+	// 也没看到，记在 Unknown 里：不知道节点收到了没有。
+	// LostReplies 不为 0 的运行，发送端和节点之间的连接出过问题，结果要慎用。
+	LostReplies int `json:"lost_replies"`
+	Unknown     int `json:"unknown"`
 	// RejectRate 是被节点拒绝的占已发出的比例，TimeoutRate 是被接受但到运行
 	// 结束仍未确认的占已接受的比例。
 	RejectRate  float64 `json:"reject_rate"`
@@ -105,7 +111,9 @@ type Summary struct {
 	StarvedSends int `json:"starved_sends"`
 	// WorkloadExhausted 表示负载在窗口结束前就发完了。
 	WorkloadExhausted bool `json:"workload_exhausted"`
-	DeadLanes         int  `json:"dead_lanes"`
+	// DeadLanes 是整个运行里停下来的序列数：交易被节点拒绝，或者提交没有得到
+	// 答复、到运行结束也没有确认。
+	DeadLanes int `json:"dead_lanes"`
 
 	// 吞吐：窗口内确认的区块里属于负载的交易，除以这些区块占的时间。
 	// 区块是一个一个确认的，窗口里落进几个区块有一个的出入，所以分母不用
@@ -406,11 +414,19 @@ func (r *runner) result(params types.Params, validators int, before, after []rpc
 				s.Fees += r.fees[g]
 			}
 		}
+		if st.lost && st.height == 0 {
+			s.DeadLanes++
+		}
 		if measured {
 			s.Sent++
+			if st.lost {
+				s.LostReplies++
+			}
 			switch {
 			case st.err != "":
 				s.Rejected++
+			case st.lost && rec.ConfirmMs < 0:
+				s.Unknown++
 			case rec.ConfirmMs < 0:
 				s.Accepted++
 				s.TimedOut++

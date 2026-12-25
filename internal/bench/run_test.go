@@ -1,9 +1,13 @@
 package bench
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha3"
 	"encoding/csv"
+	"encoding/json"
+	"io"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -251,7 +255,7 @@ func TestRunPreflight(t *testing.T) {
 func TestRunRejectsDifferentChains(t *testing.T) {
 	w := mustGenerate(t, smallSpec(0, 0))
 	urls := []string{startNode(t, w, 80*time.Millisecond), startNode(t, w, 150*time.Millisecond)}
-	_, err := Run(context.Background(), w, RunConfig{RPC: urls, Rate: 1, Duration: time.Second, Drain: time.Second, Poll: 10 * time.Millisecond})
+	_, err := Run(context.Background(), w, RunConfig{RPC: urls, DistinctNodes: true, Rate: 1, Duration: time.Second, Drain: time.Second, Poll: 10 * time.Millisecond})
 	if err == nil || !strings.Contains(err.Error(), "创世哈希") {
 		t.Fatalf("两个节点的创世不同，应当在开始前报错，实际 %v", err)
 	}
@@ -274,6 +278,118 @@ func TestRunRejectsDuplicateEndpoint(t *testing.T) {
 	}
 }
 
+// 同一个节点换一个写法再列一次（地址后面多一段路径）：地址的字面比较看不出来。
+// 节点没有接入网络时不报告节点 ID，无从确认，所以拒绝运行。
+func TestRunRejectsUnidentifiedNodes(t *testing.T) {
+	w := mustGenerate(t, smallSpec(0, 0))
+	url := startNode(t, w, 100*time.Millisecond)
+	_, err := Run(context.Background(), w, RunConfig{RPC: []string{url, url + "/rpc"}, Rate: 1, Duration: time.Second})
+	if err == nil || !strings.Contains(err.Error(), "节点 ID") {
+		t.Fatalf("同一个节点换了个写法列了两次，应当在开始前报错，实际 %v", err)
+	}
+	var acc rpc.Account
+	if err := rpc.NewClient(url).Call(rpc.MethodAccount, rpc.AddressParam{Address: w.Accounts[0].Address}, &acc); err != nil {
+		t.Fatal(err)
+	}
+	if acc.PendingNonce != 0 {
+		t.Fatal("报错之前已经发出了交易")
+	}
+}
+
+// lostReplies 是放在节点前面的一层转发：提交请求照常交给节点（arrive 为 false 时
+// 不交），但答复不传回来。
+func lostReplies(t *testing.T, real string, arrive bool) string {
+	t.Helper()
+	proxy := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+		data, _ := io.ReadAll(req.Body)
+		var q struct{ Method string }
+		_ = json.Unmarshal(data, &q)
+		if q.Method == rpc.MethodSubmit && !arrive {
+			return
+		}
+		resp, err := http.Post(real, "application/json", bytes.NewReader(data))
+		if err != nil {
+			http.Error(rw, err.Error(), http.StatusBadGateway)
+			return
+		}
+		defer resp.Body.Close()
+		if q.Method == rpc.MethodSubmit {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			return
+		}
+		_, _ = io.Copy(rw, resp.Body)
+	}))
+	t.Cleanup(proxy.Close)
+	return proxy.URL
+}
+
+// 提交的答复丢了，交易其实到了节点并且确认了：算确认，不算拒绝，序列照常继续。
+func TestRunLostReplyButConfirmed(t *testing.T) {
+	spec := smallSpec(0, 0)
+	spec.Lanes = 1
+	spec.Txs = 6
+	w := mustGenerate(t, spec)
+	real := startNode(t, w, 100*time.Millisecond)
+	res, err := Run(context.Background(), w, RunConfig{
+		RPC: []string{lostReplies(t, real, true)}, Rate: 4, Duration: time.Second, Drain: 3 * time.Second, Poll: 10 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := res.Summary
+	if s.Sent < 2 || s.Confirmed != s.Sent || s.Accepted != s.Sent {
+		t.Fatalf("发出的 %d 笔都到了节点，应当都算被接受并确认，实际接受 %d、确认 %d", s.Sent, s.Accepted, s.Confirmed)
+	}
+	if s.Rejected != 0 || s.Unknown != 0 || s.TimedOut != 0 || s.DeadLanes != 0 {
+		t.Fatalf("不应当有被拒绝、结果未知、超时或停下的序列：%d、%d、%d、%d", s.Rejected, s.Unknown, s.TimedOut, s.DeadLanes)
+	}
+	if s.LostReplies != s.Sent {
+		t.Fatalf("每一笔的答复都丢了，应当如实记下 %d 次，实际 %d", s.Sent, s.LostReplies)
+	}
+	if s.Latency.N != s.Sent {
+		t.Fatalf("确认了的交易都应当有确认时间，实际 %d 个", s.Latency.N)
+	}
+	for _, tx := range res.Txs {
+		if tx.Error != "" || tx.AckMs >= 0 || tx.Height == 0 {
+			t.Fatalf("第 %d 笔：没有答复就没有答复时刻，也不该记成出错: %+v", tx.Seq, tx)
+		}
+	}
+	// 结果里记的高度要和链上的对得上。
+	for _, tx := range res.Txs {
+		decoded, err := types.DecodeTx(w.Entries[tx.Seq].Raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var info rpc.Tx
+		if err := rpc.NewClient(real).Call(rpc.MethodTx, rpc.TxParam{TxID: decoded.ID()}, &info); err != nil || info.Height != tx.Height {
+			t.Fatalf("第 %d 笔在链上的高度是 %d（%v），结果里记的是 %d", tx.Seq, info.Height, err, tx.Height)
+		}
+	}
+}
+
+// 提交的请求根本没到节点：到运行结束也没确认，记为结果未知，不是被拒绝，也不是
+// “被接受后超时”。它所在的序列停下。
+func TestRunLostRequestIsUnknown(t *testing.T) {
+	spec := smallSpec(0, 0)
+	spec.Lanes = 2
+	spec.Txs = 6
+	w := mustGenerate(t, spec)
+	real := startNode(t, w, 100*time.Millisecond)
+	res, err := Run(context.Background(), w, RunConfig{
+		RPC: []string{lostReplies(t, real, false)}, Rate: 4, Duration: time.Second, Drain: 500 * time.Millisecond, Poll: 10 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := res.Summary
+	if s.Sent != 2 || s.Unknown != 2 || s.LostReplies != 2 || s.DeadLanes != 2 {
+		t.Fatalf("两条序列各发出一笔就停下，都是结果未知：发出 %d、未知 %d、答复丢失 %d、停下的序列 %d", s.Sent, s.Unknown, s.LostReplies, s.DeadLanes)
+	}
+	if s.Rejected != 0 || s.Accepted != 0 || s.TimedOut != 0 || s.Confirmed != 0 {
+		t.Fatalf("不应当算成被拒绝或者被接受：%d、%d、%d、%d", s.Rejected, s.Accepted, s.TimedOut, s.Confirmed)
+	}
+}
+
 // 创世相同、但各出各的块的两个节点：运行中发现同一高度上区块不同，这次运行作废。
 func TestRunDetectsDivergedNodes(t *testing.T) {
 	spec := smallSpec(0, 0)
@@ -291,7 +407,7 @@ func TestRunDetectsDivergedNodes(t *testing.T) {
 	if st[0].GenesisHash != st[1].GenesisHash {
 		t.Fatal("场景没有搭起来：两个节点的创世应当相同")
 	}
-	_, err := Run(context.Background(), w, RunConfig{RPC: urls, Rate: 5, Duration: time.Second, Drain: time.Second, Poll: 10 * time.Millisecond})
+	_, err := Run(context.Background(), w, RunConfig{RPC: urls, DistinctNodes: true, Rate: 5, Duration: time.Second, Drain: time.Second, Poll: 10 * time.Millisecond})
 	if err == nil || !strings.Contains(err.Error(), "不在同一条链上") {
 		t.Fatalf("两个节点各出各的块，这次运行应当作废，实际 %v", err)
 	}

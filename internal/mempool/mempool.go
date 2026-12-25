@@ -88,6 +88,12 @@ type entry struct {
 	seq  uint64 // 进入交易池的先后顺序
 	over uint64 // 手续费超出固定部分的数额
 	size uint64
+
+	// 以下几项记录这笔交易错过了多少个本可以带上它的区块，见 noteMissed。
+	readyAt  uint64 // 第一次被看到排得上、区块里也有位置时的区块计数，0 表示还没有
+	missed   uint32 // 那之后又错过了几个区块
+	patience uint32 // 错过这么多个就该重新广播
+	due      bool   // 已经排在 overdue 里
 }
 
 type queue struct {
@@ -111,6 +117,9 @@ type Pool struct {
 	senders map[types.Address]*queue
 	seq     uint64
 	bytes   int
+	// blocks 是 Committed 被调用的次数，overdue 是等着重新广播的交易，见 noteMissed。
+	blocks  uint64
+	overdue []*entry
 
 	// 悬空交易的总笔数、总字节数，和有悬空交易的队列。
 	gapped      int
@@ -289,10 +298,11 @@ func (p *Pool) Add(tx *types.Tx) error {
 	p.senders[sender] = q
 	p.seq++
 	e := &entry{
-		tx:   tx,
-		seq:  p.seq,
-		over: tx.Body.Fee - p.exec.FixedFee(tx),
-		size: uint64(tx.Size()),
+		tx:       tx,
+		seq:      p.seq,
+		over:     tx.Body.Fee - p.exec.FixedFee(tx),
+		size:     uint64(tx.Size()),
+		patience: missedFirst,
 	}
 	q.byNonce[tx.Body.Nonce] = e
 	p.byID[tx.ID()] = e
@@ -461,9 +471,11 @@ func (p *Pool) Select(maxBytes uint64, accept func(*types.Tx) error) []*types.Tx
 }
 
 // Committed 在区块提交后调用，移除已上链的交易和因此过期的交易。
-func (p *Pool) Committed(txs []*types.Tx) {
+// room 是这个区块的交易字节数离上限还差多少，见 noteMissed。
+func (p *Pool) Committed(txs []*types.Tx, room uint64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	defer p.noteMissed(room)
 	next := map[types.Address]uint64{}
 	onChain := make(map[codec.Hash]struct{}, len(txs))
 	for _, tx := range txs {
@@ -477,6 +489,90 @@ func (p *Pool) Committed(txs []*types.Tx) {
 			p.advance(q, n, onChain)
 		}
 	}
+}
+
+const (
+	// missedFirst 是一笔交易头一次要连着错过几个区块才重新广播。
+	missedFirst = 2
+	// missedMax 是这个数的上限：每重新广播一次它翻一倍。
+	missedMax = 64
+	// overdueKept 是最多有多少笔交易排着等重新广播。
+	overdueKept = 4096
+)
+
+// noteMissed 在一个区块确认之后，找出本可以进这个区块却没有进的交易。
+//
+// 交易只在进池的那一刻广播一次，而广播不保证送达。对方那一刻可能还不认它：
+// 同一账户排在前面的交易它还没收到，或者发送者的登记交易还没上链。也可能那一刻
+// 一个节点都没连上。这样的交易只留在本节点的池里；本节点如果只跟随、不出块，
+// 它就永远上不了链。
+//
+// 能看出来的迹象是：交易在本节点排得上（Nonce 连续），确认的区块里还有它的位置，
+// 却连着几个区块都没有带上它。提议者手里有它的话，早就带上了。这时把它交给
+// Overdue 去重新广播。
+//
+// 这个办法在网络正常时不产生流量。负载不满时，交易最迟在收下它之后的第二个区块
+// 里上链，错过不了；负载满时区块没有空位，谁也不算错过。算“位置”时按打包的次序
+// 累计，一个区块里记下的交易加起来不超过它空着的字节数，重新广播的量因此不会
+// 超过链本来能装下的量。
+//
+// 头一次看到一笔交易排得上，只记下来，不算错过：那个区块可能在它到来之前就
+// 提议了。
+func (p *Pool) noteMissed(room uint64) {
+	p.blocks++
+	if room == 0 || len(p.byID) == 0 {
+		return
+	}
+	h := make(entryHeap, 0, len(p.senders))
+	for _, q := range p.senders {
+		if e := q.byNonce[q.next]; e != nil {
+			h = append(h, e)
+		}
+	}
+	heap.Init(&h)
+	var used uint64
+	for h.Len() > 0 {
+		e := heap.Pop(&h).(*entry)
+		if used+e.size > room {
+			continue
+		}
+		used += e.size
+		switch {
+		case e.readyAt == 0:
+			e.readyAt = p.blocks
+		case e.due:
+		default:
+			if e.missed++; e.missed >= e.patience && len(p.overdue) < overdueKept {
+				e.due = true
+				p.overdue = append(p.overdue, e)
+			}
+		}
+		if next := p.senders[e.tx.Body.Sender].byNonce[e.tx.Body.Nonce+1]; next != nil {
+			heap.Push(&h, next)
+		}
+	}
+}
+
+// Overdue 取出该重新广播的交易的原始字节，最多 limit 笔，见 noteMissed。
+// 同一发送者的按 Nonce 从小到大。取出的交易要再错过加倍的区块数才会再被取出。
+func (p *Pool) Overdue(limit int) [][]byte {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var out [][]byte
+	n := 0
+	for ; n < len(p.overdue) && len(out) < limit; n++ {
+		e := p.overdue[n]
+		e.due, e.missed = false, 0
+		if p.byID[e.tx.ID()] != e {
+			continue // 已经上链，或者被移出了
+		}
+		if e.patience < missedMax {
+			e.patience *= 2
+		}
+		out = append(out, e.tx.Raw())
+	}
+	p.overdue = append(p.overdue[:0], p.overdue[n:]...)
+	return out
 }
 
 // advance 把发送者的已确认 Nonce 推进到 n，并移除更早的排队交易。

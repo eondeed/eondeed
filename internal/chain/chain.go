@@ -491,7 +491,7 @@ func (c *Chain) CommitBlock(b *types.Block, commit *types.Commit) error {
 	c.mu.Unlock()
 	c.indexMu.Unlock()
 
-	c.pool.Committed(txs)
+	c.pool.Committed(txs, c.gen.Params.MaxBlockBytes-b.TxBytes())
 	return nil
 }
 

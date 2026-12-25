@@ -13,6 +13,7 @@
 /bench/tmp/
 
 .DS_Store
+__pycache__/
 
 # 试跑的结果不是实验数据
 /bench/results/pilot*/

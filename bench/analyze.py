@@ -179,6 +179,8 @@ def load_runs(root):
             "sigcache_size": s["sigcache_size"],
             "workload_exhausted": s["workload_exhausted"],
             "dead_lanes": s["dead_lanes"],
+            # 旧版压测工具的汇总里没有这一项。
+            "lost_replies": s.get("lost_replies", 0),
             "sent": s["sent"],
             "confirmed_in_window": s["confirmed_in_window"],
         }
@@ -533,10 +535,11 @@ def make_tables(runs, agg, probe_max, set_aside, excluded=()):
     if len(changed):
         out.append("")
         out.append(f"有 {len(changed)} 次运行里出现过换轮：" + "、".join(changed["run"]) + "。")
-    bad = runs[(runs["reject_rate"] > 0) | (runs["timeout_rate"] > 0) | runs["workload_exhausted"] | (runs["dead_lanes"] > 0)]
+    bad = runs[(runs["reject_rate"] > 0) | (runs["timeout_rate"] > 0) | runs["workload_exhausted"] | (runs["dead_lanes"] > 0)
+               | (runs["lost_replies"] > 0)]
     if len(bad):
         out.append("")
-        out.append(f"有 {len(bad)} 次运行出现了被拒绝、超时或负载提前发完的情况：" + "、".join(bad["run"]) + "。")
+        out.append(f"有 {len(bad)} 次运行出现了被拒绝、超时、提交没有得到答复或负载提前发完的情况：" + "、".join(bad["run"]) + "。")
     for (netem, rate), cond in agg.groupby(["netem", "rate"]):
         out += ["", f"## {condition_text(rate, netem)}", ""]
         rows = []
