@@ -91,10 +91,10 @@ export function BookPage() {
           onClose={() => setRemoving(null)}
           footer={
             <>
-              <button type="button" className="btn" onClick={() => setRemoving(null)}>
+              <button type="button" className="btn" data-autofocus onClick={() => setRemoving(null)}>
                 {m.common.cancel}
               </button>
-              <button type="button" className="btn btn-danger" data-autofocus onClick={() => void remove(removing)}>
+              <button type="button" className="btn btn-danger" onClick={() => void remove(removing)}>
                 {m.book.remove}
               </button>
             </>

@@ -7,6 +7,7 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { HashRouter } from "react-router";
 import { App, Fatal } from "./App";
+import { trackTabbing } from "./focus";
 import { currentMessages } from "./i18n";
 import { errorText } from "./kit";
 import { WalletProvider } from "./store";
@@ -27,6 +28,7 @@ const queryClient = new QueryClient({
 const root = createRoot(document.getElementById("root") as HTMLElement);
 
 async function boot() {
+  trackTabbing();
   // 设置还没读到，先用默认语言。
   setLang(DEFAULT_LANG);
   let t: Transport;

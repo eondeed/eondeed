@@ -140,8 +140,9 @@
     text-decoration: none;
   }
 
+  /* 焦点框用正文色。不用朱红：红框看着像出错。 */
   :focus-visible {
-    outline: 2px solid var(--brand);
+    outline: 2px solid var(--text);
     outline-offset: 2px;
     border-radius: 4px;
   }
