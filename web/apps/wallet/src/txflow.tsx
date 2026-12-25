@@ -291,7 +291,7 @@ export function TxWizard({
 }
 
 /**
- * 之前断线时提交的交易，和现在向节点问到的结果。放在摘要最前面，勾选之后才能签名：
+ * 之前提交后没有等到答复的交易（断了线，或者钱包中途被关掉），和现在向节点问到的结果。放在摘要最前面，勾选之后才能签名：
  * 上一笔其实已经生效的话，再签一次就是另一笔，会付两次款或签发两张仓单。
  */
 function Unresolved({ items, ack, onAck }: { items: Activity[]; ack: boolean; onAck: (v: boolean) => void }) {

@@ -104,7 +104,8 @@ const (
 	ActivityConfirmed = "confirmed"
 	// ActivityRejected：节点拒绝了，交易没有上链。
 	ActivityRejected = "rejected"
-	// ActivityUnknown：提交途中连接断了，不知道节点是否收到。
+	// ActivityUnknown：已经发出或正要发出，还没有得到节点的答复。连接断了、
+	// 钱包中途被关掉，都会停在这个状态。
 	ActivityUnknown = "unknown"
 )
 
@@ -128,7 +129,7 @@ type Activity struct {
 	Status  string         `json:"status"`
 	Height  uint64         `json:"height,omitempty"`
 	Error   string         `json:"error,omitempty"`
-	// NoReply 表示提交时没有得到节点的答复，而且还没有把后来的结果告诉用户。
+	// NoReply 表示提交后没有得到节点的答复，而且还没有把后来的结果告诉用户。
 	// 有这样的交易时，下一次签名之前要提醒。
 	NoReply bool `json:"no_reply,omitempty"`
 	// ErrorEN 是 Error 的英文，列出时现算，不存盘。
@@ -146,7 +147,7 @@ func (s *Service) loadActivity() ([]Activity, error) {
 	return list, nil
 }
 
-// record 把一笔活动放到记录的最前面。写不进去不影响交易本身，所以只返回错误不中断。
+// record 把一笔活动放到记录的最前面。
 //
 // 同样的内容用同样的 Nonce 再发一次，签出来的是同一笔交易（签发除外，它每次用新的盐）。
 // 这时只留新的一条。
