@@ -306,10 +306,13 @@ func (s *Server) handle(req *request) (any, error) {
 			detail["request_id"], detail["stage"] = req.ID, stage
 			s.notify("tx.progress", detail)
 		})
+		if sent != nil {
+			// 断线的那种也接着等：节点其实收到了的话，活动里很快就能看到确认。
+			s.awaitConfirm(sent.TxID)
+		}
 		if err != nil {
 			return nil, err
 		}
-		s.awaitConfirm(sent.TxID)
 		return sent, nil
 
 	case "asset.list":

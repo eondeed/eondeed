@@ -88,6 +88,8 @@ export interface Preview {
   dual_sig_min_days: number;
   asset_version?: number;
   omits_required_sig?: boolean;
+  /** 这个账户之前断线时提交的交易，status 是现在向节点问到的结果。用户看过之后才能签名。 */
+  unresolved?: Activity[];
 }
 
 export interface Sent {
@@ -240,6 +242,8 @@ export interface Activity {
   status: ActivityStatus;
   height?: number;
   error?: string;
+  /** 提交时没有得到节点的答复，后来的结果还没告诉过用户。 */
+  no_reply?: boolean;
   error_en?: string;
 }
 

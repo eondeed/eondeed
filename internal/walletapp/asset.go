@@ -9,7 +9,6 @@ import (
 
 	"eondeed/internal/audit"
 	"eondeed/internal/codec"
-	"eondeed/internal/material"
 	"eondeed/internal/rpc"
 	"eondeed/internal/smt"
 	"eondeed/internal/types"
@@ -18,7 +17,7 @@ import (
 // AssetView 是一张仓单的链上记录，加上本机有没有它的资料包。
 type AssetView struct {
 	rpc.Asset
-	// Package 是本机资料包的位置；没有时为空。
+	// Package 是本机上与链上承诺相符的资料包的位置；没有时为空。
 	Package string `json:"package,omitempty"`
 	// Recipients 是资料包的授权名单；没有资料包时为空。
 	Recipients []types.Address `json:"recipients,omitempty"`
@@ -26,8 +25,7 @@ type AssetView struct {
 
 func (s *Service) view(a *rpc.Asset) AssetView {
 	out := AssetView{Asset: *a}
-	path := s.PackagePath(a.ID)
-	if pkg, err := material.LoadPackage(path); err == nil && pkg.AssetID == a.ID {
+	if path, pkg := s.packageOf(a.ID, a.Commitment); pkg != nil {
 		out.Package = path
 		for _, r := range pkg.Recipients {
 			out.Recipients = append(out.Recipients, r.Address)

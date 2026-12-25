@@ -562,15 +562,81 @@ func readJSON(path string, v any) error {
 	return json.Unmarshal(data, v)
 }
 
+// writeTemp 把 v 完整写进 path 旁边的一个临时文件并同步到磁盘，返回它的名字。
+func writeTemp(path string, v any, mode os.FileMode) (string, error) {
+	data, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return "", err
+	}
+	f, err := os.CreateTemp(filepath.Dir(path), ".tmp-*")
+	if err != nil {
+		return "", err
+	}
+	_, err = f.Write(append(data, '\n'))
+	if err == nil {
+		err = f.Chmod(mode)
+	}
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		_ = os.Remove(f.Name())
+		return "", err
+	}
+	return f.Name(), nil
+}
+
 // writeJSON 先写临时文件再改名，写到一半断电也不会留下半个文件。
 func writeJSON(path string, v any, mode os.FileMode) error {
-	data, err := json.MarshalIndent(v, "", "  ")
+	tmp, err := writeTemp(path, v, mode)
 	if err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, append(data, '\n'), mode); err != nil {
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
 		return err
 	}
-	return os.Rename(tmp, path)
+	return nil
+}
+
+// writeNewJSON 与 writeJSON 相同，但只新建文件：path 已经存在时不动它，
+// 返回的错误满足 errors.Is(err, os.ErrExist)。
+func writeNewJSON(path string, v any, mode os.FileMode) error {
+	tmp, err := writeTemp(path, v, mode)
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp)
+	// 硬链接在目标已存在时会失败，改名则会直接盖掉。
+	err = os.Link(tmp, path)
+	if errors.Is(err, os.ErrExist) {
+		return err
+	}
+	if err == nil {
+		syncDir(filepath.Dir(path))
+		return nil
+	}
+	// 文件系统不支持硬链接：先独占地占住名字，再用写好的临时文件换上去。
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
+	if err != nil {
+		return err
+	}
+	_ = f.Close()
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(path)
+		return err
+	}
+	syncDir(filepath.Dir(path))
+	return nil
+}
+
+// syncDir 让新建的文件名也落盘。有的文件系统不支持，出错不影响文件本身。
+func syncDir(dir string) {
+	if d, err := os.Open(dir); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
 }

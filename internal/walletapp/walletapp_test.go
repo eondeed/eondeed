@@ -555,6 +555,19 @@ func TestServe(t *testing.T) {
 		t.Fatal("应收到过链头通知")
 	}
 
+	// 提交时答复丢了：报 uncertain，但后台接着等，节点其实收到了的话仍有确认通知。
+	node, _ := e.twoNodes()
+	node.onSubmit(dropReply)
+	m = call("tx.send", TxRequest{Kind: KindPay, From: "alice", To: e.faucet.Address.String(), Amount: "1rwc"})
+	if m.Error == nil || m.Error.Code != CodeUncertain || len(m.Result) != 0 {
+		t.Fatalf("断线应报 uncertain: %+v", m)
+	}
+	e.mine()
+	wait("断线之后的 tx.confirmed", func(m message) bool { return m.Method == "tx.confirmed" })
+	if err := json.Unmarshal(events["tx.confirmed"][1], &c); err != nil || c.Kind != KindPay || c.Status != ActivityConfirmed {
+		t.Fatalf("断线之后的确认通知不对: %s", events["tx.confirmed"][1])
+	}
+
 	// 关掉输入，服务退出并上锁。
 	inW.Close()
 	select {
