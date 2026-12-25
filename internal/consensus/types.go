@@ -284,6 +284,16 @@ type FutureBlock struct {
 	Limit    time.Duration // 允许的上限，即 Config.MaxClockDrift
 }
 
+// Rechecked 报告一个区块在本节点校验没有通过，可是它得到了足够的预提交，重新
+// 校验时通过了，本节点照常确认了它。Err 是先前没有通过的原因。区块没有变，前后
+// 两次结论不同，多半是本机读状态时出过错，要让运维的人看得见。
+type Rechecked struct {
+	Height  uint64
+	Round   uint32 // 预提交达到法定人数的那一轮
+	BlockID codec.Hash
+	Err     error
+}
+
 func (SendProposal) isOutput() {}
 func (SendVote) isOutput()     {}
 func (StartTimer) isOutput()   {}
@@ -292,6 +302,7 @@ func (HaveBlock) isOutput()    {}
 func (WantBlock) isOutput()    {}
 func (Misbehavior) isOutput()  {}
 func (FutureBlock) isOutput()  {}
+func (Rechecked) isOutput()    {}
 
 // Snapshot 是状态机当前状态的只读摘要，供查询和日志使用。
 type Snapshot struct {

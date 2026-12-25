@@ -320,6 +320,9 @@ func (e *Engine) execute(outs []consensus.Output) {
 			e.log.Warn("提议的区块时间戳比本机时钟超前太多，投了空票；请核对提议者和本机的时钟",
 				"height", o.Height, "round", o.Round, "proposer", o.Proposer.Short(),
 				"ahead", o.Ahead.Round(time.Second).String(), "limit", o.Limit.String())
+		case consensus.Rechecked:
+			e.log.Warn("区块先前在本节点校验没有通过，得到足够的预提交后重新校验通过，已照常确认；先前的原因见 err",
+				"height", o.Height, "round", o.Round, "id", o.BlockID.Short(), "err", o.Err)
 		}
 	}
 }

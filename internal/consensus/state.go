@@ -25,6 +25,7 @@ type blockEntry struct {
 	block   *types.Block
 	checked bool
 	valid   bool
+	err     error // 校验没有通过时的原因
 }
 
 // voteSet 是一轮里某个阶段的全部投票。
@@ -678,11 +679,13 @@ func (s *State) holders(id codec.Hash) []types.Address {
 	return out
 }
 
-// valid 报告一个候选区块能否接在链头之后。每个区块只校验一次。
+// valid 报告一个候选区块能否接在链头之后。每个区块只校验一次，没有通过的记下原因。
+// 唯一的例外在确认区块的那条规则里：见 stepOnce。
 func (s *State) valid(e *blockEntry) bool {
 	if !e.checked {
 		e.checked = true
-		e.valid = s.app.CheckBlock(e.block) == nil
+		e.err = s.app.CheckBlock(e.block)
+		e.valid = e.err == nil
 	}
 	return e.valid
 }
@@ -1065,10 +1068,24 @@ func (s *State) stepOnce(now time.Time) bool {
 			continue
 		}
 		if !s.valid(e) {
-			// 作恶的投票权不到三分之一时不会发生。发生了说明本节点的状态
-			// 与多数节点不一致，继续运行没有意义。
-			s.fail(fmt.Errorf("高度 %d 的区块 %s 得到了足够的预提交，但本节点校验不通过", s.height, id.Short()))
-			return false
+			// 校验没有通过不一定是区块的问题：读状态时磁盘出了一次错，同一个区块
+			// 再校验就能通过。预投票和预提交照记下的结论办，最多是这一轮投了空票。
+			// 这里不一样：超过三分之二的投票权已经为它预提交，别的节点会确认它，
+			// 本节点凭一次可能已经过时的结论停下，就再也跟不上了。所以停下之前
+			// 再校验一次，只这一次。
+			first := e.err
+			if err := s.app.CheckBlock(e.block); err != nil {
+				// 作恶的投票权不到三分之一时不会发生。发生了说明本节点的状态
+				// 与多数节点不一致，继续运行没有意义。
+				reason := fmt.Errorf("高度 %d 的区块 %s 得到了足够的预提交，但本节点校验不通过: %w", s.height, id.Short(), err)
+				if first != nil && first.Error() != err.Error() {
+					reason = fmt.Errorf("%w（先前一次校验的原因是：%v）", reason, first)
+				}
+				s.fail(reason)
+				return false
+			}
+			e.valid, e.err = true, nil
+			s.emit(Rechecked{Height: s.height, Round: r, BlockID: id, Err: first})
 		}
 		s.decide(r, e.block, now)
 		return s.err == nil
