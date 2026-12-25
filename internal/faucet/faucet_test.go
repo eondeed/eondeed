@@ -1,6 +1,7 @@
 package faucet
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -369,7 +370,8 @@ func (h *hookNode) Call(method string, params, result any) error {
 	return h.after(method)
 }
 
-// 服务器上有人同时用这个账户手工转账，抢走了 Nonce，应当重做一次。
+// 服务器上有人同时用这个账户手工转账，抢走了 Nonce。不知道他转了多少，说不准余额还
+// 够不够，等他那一笔进了区块再发。
 func TestNonceRace(t *testing.T) {
 	e := newEnv(t, 1000*types.UnitsPerRWC, true)
 	params := types.DefaultParams()
@@ -388,6 +390,15 @@ func TestNonceRace(t *testing.T) {
 		return nil
 	}}
 	f := e.open(func(c *Config) { c.Node = hook })
+	want(t, claim(f, addr(1), "A"), "busy", time.Time{})
+	if info, err := f.Info(); err != nil || info.Available {
+		t.Errorf("说不准余额够不够时不应显示可以领取: %+v %v", info, err)
+	}
+	e.mine()
+	e.advance(infoTTL)
+	if info, err := f.Info(); err != nil || !info.Available {
+		t.Errorf("手工的那一笔进了区块，应当又可以领取: %+v %v", info, err)
+	}
 	want(t, claim(f, addr(1), "A"), "", time.Time{})
 	e.mine()
 	if e.balance(addr(1)) != amount || e.balance(addr(99)) != amount {
@@ -420,12 +431,7 @@ func TestNodeUnreachable(t *testing.T) {
 
 	// 交易没有进节点：报错，也不占名额。
 	hook.after = nil
-	hook.before = func(method string) error {
-		if method == rpc.MethodSubmit {
-			return down
-		}
-		return nil
-	}
+	hook.before = refuse
 	want(t, claim(f, addr(2), "A"), "node_unreachable", time.Time{})
 	hook.before = nil
 	want(t, claim(f, addr(2), "A"), "", time.Time{})
@@ -433,6 +439,14 @@ func TestNodeUnreachable(t *testing.T) {
 	if e.balance(addr(1)) != amount || e.balance(addr(2)) != amount {
 		t.Error("两个地址都应正好收到一次")
 	}
+}
+
+// refuse 让交易到不了节点。
+func refuse(method string) error {
+	if method == rpc.MethodSubmit {
+		return errors.New("connection refused")
+	}
+	return nil
 }
 
 // lost 让提交和查询交易都在节点处理完之后丢掉答复。
@@ -549,12 +563,7 @@ func TestUnansweredSubmitWhoseNonceWasTaken(t *testing.T) {
 	f := e.open(func(c *Config) { c.Node = hook })
 	none := time.Time{}
 
-	hook.before = func(method string) error {
-		if method == rpc.MethodSubmit {
-			return errors.New("connection refused")
-		}
-		return nil
-	}
+	hook.before = refuse
 	want(t, claim(f, addr(1), "A"), "node_unreachable", none)
 	hook.before = nil
 	want(t, claim(f, addr(2), "A"), "", none)
@@ -578,12 +587,7 @@ func TestUnansweredSubmitGivenUpAfterWindow(t *testing.T) {
 	f := e.open(func(c *Config) { c.Node = hook })
 	none := time.Time{}
 
-	hook.before = func(method string) error {
-		if method == rpc.MethodSubmit {
-			return errors.New("connection refused")
-		}
-		return nil
-	}
+	hook.before = refuse
 	want(t, claim(f, addr(1), "A"), "node_unreachable", none)
 	hook.before = nil
 	// 第二个地址的转账占着同一个 Nonce，链一直不出块。
@@ -598,25 +602,243 @@ func TestUnansweredSubmitGivenUpAfterWindow(t *testing.T) {
 	}
 }
 
-// 记着的转账有上限，满了先清掉过了一个周期的。
+// 记着的转账有上限。满了就先弄清最早的一笔，弄不清就不发新的：发了又没等到答复、却
+// 记不下来的话，那个地址重试时会另发一笔。过了一个周期的不再占着位置。
 func TestUnansweredSubmitsAreBounded(t *testing.T) {
 	e := newEnv(t, 1000*types.UnitsPerRWC, true)
-	f := e.open(nil)
-	tx, err := e.account.Pay("rwa-faucet-test", 0, addr(0), amount, wallet.FeeInputs{BaseFee: types.DefaultParams().BaseFee})
+	hook := &hookNode{Node: e.client}
+	f := e.open(func(c *Config) { c.Node = hook })
+	none := time.Time{}
+	hook.before = refuse
+	want(t, claim(f, addr(0), "A"), "node_unreachable", none)
+	first := f.unsettled[addr(0)]
+	for i := 1; i < maxUnsettled; i++ {
+		f.unsettled[addr(i)] = unsettled{tx: first.tx, source: "A", at: first.at.Add(time.Second)}
+	}
+	next := addr(maxUnsettled)
+	want(t, claim(f, next, "A"), "busy", none)
+	if _, kept := f.unsettled[next]; kept || len(f.unsettled) != maxUnsettled {
+		t.Errorf("满了之后不应再发: 记着 %d 笔", len(f.unsettled))
+	}
+
+	// 节点恢复了：最早的一笔发得出去，让出一个位置。
+	hook.before = nil
+	want(t, claim(f, next, "A"), "", none)
+	if _, kept := f.unsettled[addr(0)]; kept || len(f.unsettled) != maxUnsettled-1 || pending(e) != 2 {
+		t.Errorf("最早的一笔应已弄清: 记着 %d 笔，交易池里 %d 笔", len(f.unsettled), pending(e))
+	}
+
+	f.unsettled[addr(0)] = first
+	e.advance(Window + time.Second)
+	want(t, claim(f, addr(maxUnsettled+1), "A"), "", none)
+	if len(f.unsettled) != 0 {
+		t.Errorf("过了一个周期的应被清掉，实际还有 %d 笔", len(f.unsettled))
+	}
+}
+
+// 转账交出去之后没等到答复，这时发放服务重启了，节点没有。那一笔可能还在交易池里，
+// 或者已经上链：同一个地址再来时接着处理它，不另发一笔，即使改过每次发放的数量。
+func TestUnansweredSubmitSurvivesRestart(t *testing.T) {
+	none := time.Time{}
+	for name, tc := range map[string]struct {
+		lost  bool // 交易到了节点，答复丢了；否则没有到节点
+		mined bool
+	}{
+		"还在交易池里": {lost: true},
+		"已经上链":   {lost: true, mined: true},
+		"没有到节点":  {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t, 1000*types.UnitsPerRWC, true)
+			hook := &hookNode{Node: e.client}
+			if tc.lost {
+				hook.after = lost
+			} else {
+				hook.before = refuse
+			}
+			f := e.open(func(c *Config) { c.Node = hook })
+			want(t, claim(f, addr(1), "A"), "node_unreachable", none)
+			id := f.unsettled[addr(1)].tx.ID()
+			if tc.mined {
+				e.mine()
+			}
+			// 重启两次：头一次什么也没发生，记着的那一笔也不能丢。
+			f.Close()
+			e.open(nil).Close()
+			g := e.open(func(c *Config) { c.Amount = amount / 2 })
+			got, err := g.Claim(context.Background(), addr(1), "B")
+			want(t, err, "", none)
+			if got != id {
+				t.Errorf("应当接着处理原来那一笔 %s，实际是 %s", id.Short(), got.Short())
+			}
+			if len(g.ledger.recs) != 1 || g.ledger.recs[0].Amount != amount || g.ledger.recs[0].Source != "A" {
+				t.Errorf("补记的应是那一笔当时的数量和来源: %+v", g.ledger.recs)
+			}
+			e.mine()
+			if got := e.balance(addr(1)); got != amount {
+				t.Errorf("应正好收到一次，余额是 %s", types.FormatAmount(got))
+			}
+			// 有了结果的不再记着。
+			g.Close()
+			h := e.open(nil)
+			if len(h.unsettled) != 0 || len(h.ledger.recs) != 1 {
+				t.Errorf("再重启之后应当只有 1 条领取: 记着 %d 笔，%d 条", len(h.unsettled), len(h.ledger.recs))
+			}
+			want(t, claim(h, addr(1), "A"), "address_limited", e.clock().Add(Window))
+		})
+	}
+}
+
+// 节点拒绝了的转账没有发出去，重启之后不再管它。
+func TestRejectedSubmitNotResumedAfterRestart(t *testing.T) {
+	e := newEnv(t, 1000*types.UnitsPerRWC, true)
+	reject := &hookNode{Node: e.client, before: func(method string) error {
+		if method == rpc.MethodSubmit {
+			return &rpc.Error{Code: rpc.CodeTxRejected, Message: "交易池已满"}
+		}
+		return nil
+	}}
+	f := e.open(func(c *Config) { c.Node = reject })
+	want(t, claim(f, addr(1), "A"), "busy", time.Time{})
+	f.Close()
+	if g := e.open(nil); len(g.unsettled) != 0 || len(g.ledger.recs) != 0 {
+		t.Errorf("被拒绝的转账重启后不应还记着: %d 笔，%d 条", len(g.unsettled), len(g.ledger.recs))
+	}
+}
+
+// 领取记录写不进去就不发：发了的话，重启之后没有人知道发过。
+func TestNoTransferWithoutRecord(t *testing.T) {
+	e := newEnv(t, 1000*types.UnitsPerRWC, true)
+	hook := &hookNode{Node: e.client}
+	f := e.open(func(c *Config) { c.Node = hook })
+	good := f.ledger.file
+	broken, err := os.Open(e.ledger) // 只读的，写不进去
 	if err != nil {
 		t.Fatal(err)
 	}
-	for i := range maxUnsettled {
-		f.keep(addr(i), "A", tx)
+	defer broken.Close()
+	f.ledger.file = broken
+	want(t, claim(f, addr(1), "A"), "busy", time.Time{})
+	if pending(e) != 0 || len(f.unsettled) != 0 {
+		t.Fatalf("没有记下来的转账不应发出: 交易池 %d 笔", pending(e))
 	}
-	f.keep(addr(maxUnsettled), "A", tx)
-	if _, kept := f.unsettled[addr(maxUnsettled)]; kept || len(f.unsettled) != maxUnsettled {
-		t.Errorf("满了之后不应再记: %d 笔", len(f.unsettled))
+	// 恢复之后照常，而且上一次可能留下的半行不影响后面的。
+	f.ledger.file = good
+	if _, err := good.WriteString(`{"time_ms":17`); err != nil {
+		t.Fatal(err)
 	}
-	e.advance(Window)
-	f.keep(addr(maxUnsettled), "A", tx)
-	if _, kept := f.unsettled[addr(maxUnsettled)]; !kept || len(f.unsettled) != 1 {
-		t.Errorf("过了一个周期的应被清掉，只剩新记的 1 笔，实际 %d 笔", len(f.unsettled))
+	hook.after = lost
+	want(t, claim(f, addr(1), "A"), "node_unreachable", time.Time{})
+	f.Close()
+	if g := e.open(nil); len(g.unsettled) != 1 {
+		t.Errorf("半行后面的那一行应当读得出来，实际记着 %d 笔", len(g.unsettled))
+	}
+}
+
+// 给同一个地址发新的一笔，说明前一笔已经有了结果，即使那个结果当时没写进文件。
+func TestLaterTransferSupersedesOpen(t *testing.T) {
+	e := newEnv(t, 1000*types.UnitsPerRWC, true)
+	f := e.open(nil)
+	want(t, claim(f, addr(1), "A"), "", time.Time{})
+	sent := f.ledger.recs[0]
+	other, err := e.account.Pay("rwa-faucet-test", 1, addr(1), amount, wallet.FeeInputs{BaseFee: types.DefaultParams().BaseFee})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	// 文件里先是一笔不知道结果的，然后才是发出的那一笔。
+	var lines []byte
+	for _, r := range []record{f.entry(stateSending, "A", other), sent} {
+		data, err := json.Marshal(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lines = append(append(lines, data...), '\n')
+	}
+	if err := os.WriteFile(e.ledger, lines, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if g := e.open(nil); len(g.unsettled) != 0 || len(g.ledger.recs) != 1 {
+		t.Errorf("前一笔不应再记着: %d 笔，%d 条", len(g.unsettled), len(g.ledger.recs))
+	}
+}
+
+// 测试链重建过、领取记录还是旧的：旧链上的转账永远不会再上链，不挡着这个地址。
+func TestOpenTransferFromAnotherChain(t *testing.T) {
+	e := newEnv(t, 1000*types.UnitsPerRWC, true)
+	f := e.open(nil)
+	old, err := e.account.Pay("rwa-faucet-before", 7, addr(1), amount, wallet.FeeInputs{BaseFee: types.DefaultParams().BaseFee})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.unsettled[addr(1)] = unsettled{tx: old, source: "A", at: e.clock()}
+	want(t, claim(f, addr(1), "A"), "", time.Time{})
+	e.mine()
+	if got := e.balance(addr(1)); got != amount {
+		t.Errorf("应当在这条链上收到一次，余额是 %s", types.FormatAmount(got))
+	}
+}
+
+// 重启时改小了每次发放的数量：交易池里排着的还是按原来的数目算，余额不够就不受理。
+func TestQueuedAmountsSurviveRestart(t *testing.T) {
+	e := newEnv(t, 22*types.UnitsPerRWC, true)
+	f := e.open(func(c *Config) { c.Amount = 15 * types.UnitsPerRWC })
+	want(t, claim(f, addr(1), "A"), "", time.Time{})
+	f.Close()
+	g := e.open(nil)
+	if info, err := g.Info(); err != nil || info.Available {
+		t.Errorf("排着的 15 RWC 上链之后只剩不到 7 RWC，不应显示可以领取: %+v %v", info, err)
+	}
+	want(t, claim(g, addr(2), "B"), "out_of_funds", time.Time{})
+
+	// 以前写的记录里没有序号和手续费：不知道排着的是多少，等它进了区块再说。
+	g.Close()
+	old := g.ledger.recs[0]
+	old.From, old.Nonce, old.Fee = nil, 0, 0
+	data, err := json.Marshal(old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(e.ledger, append(data, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h := e.open(func(c *Config) { c.Amount = types.UnitsPerRWC })
+	want(t, claim(h, addr(2), "B"), "busy", time.Time{})
+	want(t, claim(h, addr(1), "A"), "address_limited", e.clock().Add(Window))
+	e.mine()
+	want(t, claim(h, addr(2), "B"), "", time.Time{})
+	e.mine()
+	if a, b := e.balance(addr(1)), e.balance(addr(2)); a != 15*types.UnitsPerRWC || b != types.UnitsPerRWC {
+		t.Errorf("受理的都应到账: %s、%s", types.FormatAmount(a), types.FormatAmount(b))
+	}
+}
+
+// 没用的行多了，文件在运行中就重写一遍，不会一直长下去。
+func TestLedgerCompacts(t *testing.T) {
+	e := newEnv(t, 1000*types.UnitsPerRWC, true)
+	f := e.open(nil)
+	want(t, claim(f, addr(1), "A"), "", time.Time{})
+	tx, err := e.account.Pay("rwa-faucet-test", 1, addr(2), amount, wallet.FeeInputs{BaseFee: types.DefaultParams().BaseFee})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.ledger.lines = staleLines // 省得真写这么多行
+	for _, state := range []string{stateSending, stateVoid, stateSending} {
+		if err := f.ledger.note(f.entry(state, "A", tx)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.Close()
+	data, err := os.ReadFile(e.ledger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 重写后剩 2 行有用的，之后又写了 1 行。
+	if n := bytes.Count(data, []byte("\n")); n > 3 {
+		t.Errorf("文件里有 %d 行，应当重写过", n)
+	}
+	if g := e.open(nil); len(g.ledger.recs) != 1 || g.unsettled[addr(2)].tx.ID() != tx.ID() {
+		t.Errorf("重写之后记录应当还在: %d 条，记着 %d 笔", len(g.ledger.recs), len(g.unsettled))
 	}
 }
 
