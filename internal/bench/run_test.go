@@ -6,6 +6,7 @@ import (
 	"crypto/sha3"
 	"encoding/csv"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -18,6 +19,7 @@ import (
 	"time"
 
 	"eondeed/internal/chain"
+	"eondeed/internal/codec"
 	"eondeed/internal/consensus"
 	"eondeed/internal/crypto"
 	"eondeed/internal/node"
@@ -248,8 +250,338 @@ func TestRunPreflight(t *testing.T) {
 	}
 	otherSeed := smallSpec(3650, 0.25)
 	otherSeed.Seed = 99
-	if _, err := Run(context.Background(), mustGenerate(t, otherSeed), RunConfig{RPC: []string{url}, Duration: time.Second}); err == nil {
+	other := mustGenerate(t, otherSeed)
+	_, err := Run(context.Background(), other, RunConfig{RPC: []string{url}, Duration: time.Second})
+	if err == nil {
 		t.Fatal("负载的账户不在创世分配里，应当报错")
+	}
+	// 八条序列的账户都不在：点出最靠前的那一条，其余的说条数。
+	for _, want := range []string{"不在这条链的创世分配里", "序列 0 的账户 " + laneSender(t, other, 0).String(), "另有 7 条序列"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("报错里应当有“%s”，实际 %v", want, err)
+		}
+	}
+}
+
+// laneSender 返回一条序列第一笔交易的发送账户。
+func laneSender(t *testing.T, w *Workload, lane int) types.Address {
+	t.Helper()
+	tx, err := types.DecodeTx(w.Entries[lane].Raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tx.Body.Sender
+}
+
+// waitFor 等到 cond 成立，最多等 limit 这么久。
+func waitFor(t *testing.T, limit time.Duration, what string, cond func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(limit); !cond(); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("场景没有搭起来：等了 %s，%s", limit, what)
+		}
+	}
+}
+
+// txStatus 返回一笔交易在节点上的状态，节点还不知道它时返回空。
+func txStatus(c *rpc.Client, id codec.Hash) string {
+	var info rpc.Tx
+	if err := c.Call(rpc.MethodTx, rpc.TxParam{TxID: id}, &info); err != nil {
+		return ""
+	}
+	return info.Status
+}
+
+// 负载的每条序列都要没用过，不只是第一条。别的序列上已经有它的交易时，发出任何
+// 交易之前就报错，并说出是哪条序列的哪个账户。
+//
+// 以前只看第一条序列的账户，别的序列用过了也照常开始。那笔交易已经确认的，本次
+// 运行再提交时等不到它出现在新的区块里，记成超时；还在交易池里的，先于本次运行的
+// 提交进了区块，确认时间算出来是负的。
+func TestRunRejectsUsedLane(t *testing.T) {
+	const lane = 3
+	for _, tc := range []struct {
+		name     string
+		interval time.Duration
+		status   string
+		want     string
+	}{
+		// 出块间隔拉长：预检的时候那笔交易还在交易池里，链上的序号没有动。
+		{"交易还在交易池里", 5 * time.Second, rpc.TxPending, "序号是 0、待处理序号是 1"},
+		{"交易已经确认", 100 * time.Millisecond, rpc.TxConfirmed, "序号是 1、待处理序号是 1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := mustGenerate(t, smallSpec(0, 0))
+			url := startNode(t, w, tc.interval)
+			c := rpc.NewClient(url)
+			// 第 1 块出过之后再提交，交易要等下一块。
+			waitFor(t, 10*time.Second, "节点没有出第 1 块", func() bool {
+				var st rpc.Status
+				return c.Call(rpc.MethodStatus, nil, &st) == nil && st.Height >= 1
+			})
+			var sub rpc.SubmitResult
+			if err := c.Call(rpc.MethodSubmit, rpc.SubmitParam{Tx: w.Entries[lane].Raw}, &sub); err != nil {
+				t.Fatal(err)
+			}
+			waitFor(t, 10*time.Second, "交易没有到“"+tc.status+"”", func() bool { return txStatus(c, sub.TxID) == tc.status })
+
+			sender := laneSender(t, w, lane)
+			_, err := Run(context.Background(), w, RunConfig{RPC: []string{url}, Rate: 10, Duration: time.Second, Drain: time.Second, Poll: 10 * time.Millisecond})
+			if err == nil {
+				t.Fatalf("序列 %d 已经用过，应当在开始前报错", lane)
+			}
+			for _, want := range []string{"已经用过这份负载", fmt.Sprintf("序列 %d 的账户 %s", lane, sender), tc.want} {
+				if !strings.Contains(err.Error(), want) {
+					t.Fatalf("报错里应当有“%s”，实际 %v", want, err)
+				}
+			}
+			if strings.Contains(err.Error(), "另有") {
+				t.Fatalf("只有一条序列用过，不应说还有别的，实际 %v", err)
+			}
+			// 报错之前什么都没有发：别的序列的账户原样没动。
+			var acc rpc.Account
+			if err := c.Call(rpc.MethodAccount, rpc.AddressParam{Address: laneSender(t, w, 0)}, &acc); err != nil {
+				t.Fatal(err)
+			}
+			if acc.Nonce != 0 || acc.PendingNonce != 0 {
+				t.Fatal("报错之前已经发出了交易")
+			}
+		})
+	}
+}
+
+// 序列的交易交给哪个节点，预检就问哪个节点：交易池是各节点自己的，一笔交易只在
+// 一个节点的池里等着时，别的节点答的待处理序号还是 0。
+//
+// 场景：两个节点创世相同、互不相连。序列 1 的交易交给节点 1，它的第一笔交易事先
+// 只交给了节点 1，还在池里。
+func TestRunChecksLaneOnItsOwnNode(t *testing.T) {
+	const lane, interval = 1, 5 * time.Second
+	w := mustGenerate(t, smallSpec(0, 0))
+	gen, cons := testGenesis(t, w, interval)
+	urls := []string{startNodeWith(t, gen, cons, interval), startNodeWith(t, gen, cons, interval)}
+	c := rpc.NewClient(urls[lane%len(urls)])
+	waitFor(t, 10*time.Second, "节点没有出第 1 块", func() bool {
+		var st rpc.Status
+		return c.Call(rpc.MethodStatus, nil, &st) == nil && st.Height >= 1
+	})
+	var sub rpc.SubmitResult
+	if err := c.Call(rpc.MethodSubmit, rpc.SubmitParam{Tx: w.Entries[lane].Raw}, &sub); err != nil {
+		t.Fatal(err)
+	}
+	sender := laneSender(t, w, lane)
+	var elsewhere rpc.Account
+	if err := rpc.NewClient(urls[0]).Call(rpc.MethodAccount, rpc.AddressParam{Address: sender}, &elsewhere); err != nil {
+		t.Fatal(err)
+	}
+	if elsewhere.PendingNonce != 0 {
+		t.Fatal("场景没有搭起来：这笔交易应当只在节点 1 的交易池里")
+	}
+
+	_, err := Run(context.Background(), w, RunConfig{RPC: urls, DistinctNodes: true, Rate: 10, Duration: time.Second, Drain: time.Second, Poll: 10 * time.Millisecond})
+	want := fmt.Sprintf("序列 %d 的账户 %s 序号是 0、待处理序号是 1", lane, sender)
+	if err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("序列 %d 的交易在它自己的节点上已经有了，应当在开始前报错并说“%s”，实际 %v", lane, want, err)
+	}
+}
+
+// 创世分配里缺了一条序列的账户，也在开始前报错并点出它。以前只看第一条序列，
+// 缺了别的要等那条序列的交易被拒绝才看得出来。
+func TestRunRejectsUnregisteredLane(t *testing.T) {
+	const lane, interval = 5, 100 * time.Millisecond
+	w := mustGenerate(t, smallSpec(0, 0))
+	gen, cons := testGenesis(t, w, interval)
+	missing := laneSender(t, w, lane)
+	kept := gen.Alloc[:0:0]
+	for _, a := range gen.Alloc {
+		if a.Address != missing {
+			kept = append(kept, a)
+		}
+	}
+	if len(kept) != len(gen.Alloc)-1 {
+		t.Fatal("场景没有搭起来：创世分配里应当正好有一项是这个账户")
+	}
+	gen.Alloc = kept
+	url := startNodeWith(t, gen, cons, interval)
+
+	_, err := Run(context.Background(), w, RunConfig{RPC: []string{url}, Rate: 10, Duration: time.Second, Drain: time.Second, Poll: 10 * time.Millisecond})
+	if err == nil {
+		t.Fatalf("序列 %d 的账户不在创世分配里，应当在开始前报错", lane)
+	}
+	for _, want := range []string{"不在这条链的创世分配里", fmt.Sprintf("序列 %d 的账户 %s 没有登记", lane, missing)} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("报错里应当有“%s”，实际 %v", want, err)
+		}
+	}
+	var acc rpc.Account
+	if err := rpc.NewClient(url).Call(rpc.MethodAccount, rpc.AddressParam{Address: laneSender(t, w, 0)}, &acc); err != nil {
+		t.Fatal(err)
+	}
+	if acc.PendingNonce != 0 {
+		t.Fatal("报错之前已经发出了交易")
+	}
+}
+
+// busyAccounts 是放在节点前面的一层转发：前 n 次账户查询答“请求过于频繁”，
+// 像一个开着限速的节点。别的请求照常转发。返回它的地址和已经这样答过的次数。
+func busyAccounts(t *testing.T, real string, n int64) (string, *atomic.Int64) {
+	t.Helper()
+	var refused atomic.Int64
+	proxy := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+		data, _ := io.ReadAll(req.Body)
+		var q struct {
+			Method string
+			ID     json.RawMessage
+		}
+		_ = json.Unmarshal(data, &q)
+		if q.Method == rpc.MethodAccount && refused.Add(1) <= n {
+			rw.WriteHeader(http.StatusTooManyRequests)
+			_ = json.NewEncoder(rw).Encode(map[string]any{
+				"jsonrpc": "2.0", "id": q.ID, "error": rpc.Error{Code: rpc.CodeRateLimited, Message: "请求过于频繁"},
+			})
+			return
+		}
+		resp, err := http.Post(real, "application/json", bytes.NewReader(data))
+		if err != nil {
+			http.Error(rw, err.Error(), http.StatusBadGateway)
+			return
+		}
+		defer resp.Body.Close()
+		_, _ = io.Copy(rw, resp.Body)
+	}))
+	t.Cleanup(proxy.Close)
+	return proxy.URL, &refused
+}
+
+// 预检要把每条序列的账户问一遍。开着限速的节点一时答不过来，等一会儿再问，
+// 不因此拒绝运行，也不漏掉哪一条。
+func TestRunPreflightWaitsOutRateLimit(t *testing.T) {
+	spec := smallSpec(0, 0)
+	w := mustGenerate(t, spec)
+	real := startNode(t, w, 100*time.Millisecond)
+	const busy = 5
+	url, refused := busyAccounts(t, real, busy)
+	res, err := Run(context.Background(), w, RunConfig{
+		RPC: []string{url}, Rate: 8, Duration: time.Second, Drain: 3 * time.Second, Poll: 10 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("节点只是一时答不过来，预检应当等一会儿再问: %v", err)
+	}
+	// 每条序列问到一次为止：八条序列，加上被挡回去的五次。
+	if got := refused.Load(); got != int64(spec.Lanes)+busy {
+		t.Fatalf("账户查询应当是 %d 次（%d 条序列各一次，加上重问的 %d 次），实际 %d 次", spec.Lanes+busy, spec.Lanes, busy, got)
+	}
+	if s := res.Summary; s.Sent == 0 || s.Confirmed != s.Sent || s.Rejected != 0 {
+		t.Fatalf("预检过了之后照常运行：发出 %d，确认 %d，被拒 %d", s.Sent, s.Confirmed, s.Rejected)
+	}
+}
+
+// 预检同时在问的账户不超过 Workers 个，序列再多也一样。
+func TestRunPreflightBoundsConcurrentQueries(t *testing.T) {
+	spec := smallSpec(0, 0)
+	w := mustGenerate(t, spec)
+	real := startNode(t, w, 100*time.Millisecond)
+	const workers = 3
+	// 账户查询在转发之前停一下，同时在问的才数得出来。
+	var mu sync.Mutex
+	inFlight, most := 0, 0
+	proxy := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+		data, _ := io.ReadAll(req.Body)
+		var q struct{ Method string }
+		_ = json.Unmarshal(data, &q)
+		if q.Method == rpc.MethodAccount {
+			mu.Lock()
+			inFlight++
+			most = max(most, inFlight)
+			mu.Unlock()
+			time.Sleep(30 * time.Millisecond)
+			defer func() {
+				mu.Lock()
+				inFlight--
+				mu.Unlock()
+			}()
+		}
+		resp, err := http.Post(real, "application/json", bytes.NewReader(data))
+		if err != nil {
+			http.Error(rw, err.Error(), http.StatusBadGateway)
+			return
+		}
+		defer resp.Body.Close()
+		_, _ = io.Copy(rw, resp.Body)
+	}))
+	t.Cleanup(proxy.Close)
+
+	if _, err := Run(context.Background(), w, RunConfig{
+		RPC: []string{proxy.URL}, Workers: workers, Rate: 8, Duration: 500 * time.Millisecond, Drain: 3 * time.Second, Poll: 10 * time.Millisecond,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if most > workers {
+		t.Fatalf("同时在问的账户最多 %d 个，超过了上限 %d", most, workers)
+	}
+	if most < 2 {
+		t.Fatalf("场景没有搭起来：%d 条序列的账户应当是同时问的，实际同时最多 %d 个", spec.Lanes, most)
+	}
+}
+
+// 预检过了以后，运行当中有别的程序抢先提交了负载里的交易：它在本次运行提交之前
+// 就进了区块。这样的交易确认时间算出来是负的，这次运行作废，不留下结果。
+//
+// 场景：只有一条序列，每两秒发一笔。第 1 笔（签发）确认之后，测试自己把第 2 笔
+// （转让）交给节点，它在下一块就确认了；本次运行要到两秒那一刻才提交它。
+func TestRunFailsWhenConfirmedBeforeSubmit(t *testing.T) {
+	spec := smallSpec(0, 0)
+	spec.Lanes, spec.Txs = 1, 6
+	w := mustGenerate(t, spec)
+	url := startNode(t, w, 100*time.Millisecond)
+	c := rpc.NewClient(url)
+	first, err := types.DecodeTx(w.Entries[0].Raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	intruded := make(chan string, 1)
+	go func() {
+		// 等本次运行的第 1 笔确认，再抢在它前面提交第 2 笔，并等到第 2 笔确认。
+		for deadline := time.Now().Add(1500 * time.Millisecond); txStatus(c, first.ID()) != rpc.TxConfirmed; time.Sleep(5 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				intruded <- "第 1 笔没有按时确认"
+				return
+			}
+		}
+		var sub rpc.SubmitResult
+		if err := c.Call(rpc.MethodSubmit, rpc.SubmitParam{Tx: w.Entries[1].Raw}, &sub); err != nil {
+			intruded <- "抢先提交第 2 笔失败: " + err.Error()
+			return
+		}
+		for deadline := time.Now().Add(1500 * time.Millisecond); txStatus(c, sub.TxID) != rpc.TxConfirmed; time.Sleep(5 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				intruded <- "抢先提交的第 2 笔没有按时确认"
+				return
+			}
+		}
+		intruded <- ""
+	}()
+
+	began := time.Now()
+	_, err = Run(context.Background(), w, RunConfig{
+		RPC: []string{url}, Rate: 0.5, Duration: 2500 * time.Millisecond, Drain: 2 * time.Second, Poll: 10 * time.Millisecond,
+	})
+	if problem := <-intruded; problem != "" {
+		t.Fatalf("场景没有搭起来：%s", problem)
+	}
+	if time.Since(began) < 2*time.Second {
+		t.Fatalf("场景没有搭起来：运行只持续了 %s，第 2 笔还没有轮到提交", time.Since(began).Round(time.Millisecond))
+	}
+	if err == nil {
+		t.Fatal("第 2 笔在本次运行提交它之前就确认了，这次运行应当作废")
+	}
+	for _, want := range []string{"确认早于提交", "负载的第 1 笔", "序列 0", "账户 " + first.Body.Sender.String(), "这次运行作废"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("报错里应当有“%s”，实际 %v", want, err)
+		}
 	}
 }
 

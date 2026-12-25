@@ -138,7 +138,8 @@ func Run(ctx context.Context, w *Workload, cfg RunConfig) (*Result, error) {
 	for _, url := range cfg.RPC {
 		r.clients = append(r.clients, rpc.NewClient(url))
 	}
-	var firstSender types.Address
+	// laneSenders[l] 是序列 l 第一笔交易的发送账户。序列 l 的第 k 笔是负载的第 l+k*Lanes 笔。
+	var laneSenders []types.Address
 	for g := range w.Entries {
 		tx, err := types.DecodeTx(w.Entries[g].Raw)
 		if err != nil {
@@ -147,12 +148,12 @@ func Run(ctx context.Context, w *Workload, cfg RunConfig) (*Result, error) {
 		r.ids[tx.ID()] = g
 		r.fees[g] = tx.Body.Fee
 		r.tx[g].node = int(w.Entries[g].Lane) % len(cfg.RPC)
-		if g == 0 {
-			firstSender = tx.Body.Sender
+		if g < spec.Lanes {
+			laneSenders = append(laneSenders, tx.Body.Sender)
 		}
 	}
 
-	params, validators, err := r.preflight(firstSender)
+	params, validators, err := r.preflight(laneSenders)
 	if err != nil {
 		return nil, err
 	}
@@ -253,6 +254,9 @@ func Run(ctx context.Context, w *Workload, cfg RunConfig) (*Result, error) {
 	if err := r.sameChain(); err != nil {
 		return nil, err
 	}
+	if err := r.submittedFirst(); err != nil {
+		return nil, err
+	}
 	if metricsErr != nil {
 		return nil, fmt.Errorf("取节点指标失败: %w", metricsErr)
 	}
@@ -291,9 +295,45 @@ func (r *runner) sameChain() error {
 	return nil
 }
 
+// submittedFirst 在运行结束后确认：每一笔确认了的交易，都是本次运行先提交、
+// 后在区块里看到的。
+//
+// 确认时间从发出提交请求之前算到看到交易所在的区块。交易如果在本次运行提交它
+// 之前就已经进了区块——别的程序也在提交这份负载，或者链上留着上一次运行没有
+// 清掉的交易——这样算出来的确认时间是负的，吞吐里也混进了不是本次运行发出的
+// 交易。预检只看得到开始之前的账户状态，这里看的是运行当中实际发生的事。
+//
+// 只比较本机记下的两个时刻，不看节点对提交的答复：提交的答复丢了以后，同一笔
+// 交易再交一次，节点答“已确认”是正常的，不能凭它作废。
+func (r *runner) submittedFirst() error {
+	for g := range r.tx {
+		st := &r.tx[g]
+		if !st.sent || st.height == 0 {
+			continue
+		}
+		first := time.Duration(-1)
+		for _, t := range r.blocks[st.height].seen {
+			if t >= 0 && (first < 0 || t < first) {
+				first = t
+			}
+		}
+		if first < 0 || first >= st.submit {
+			continue
+		}
+		sender := "未知"
+		if tx, err := types.DecodeTx(r.w.Entries[g].Raw); err == nil {
+			sender = tx.Body.Sender.String()
+		}
+		return fmt.Errorf("负载的第 %d 笔（序列 %d，账户 %s）确认早于提交：本次运行在 %.1f 毫秒时才提交它，它所在的高度 %d 的区块在 %.1f 毫秒时就已经看到了。"+
+			"有别的程序在提交同一份负载，或者链上留着上一次运行的交易，这次运行作废",
+			g, r.w.Entries[g].Lane, sender, ms(st.submit), st.height, ms(first))
+	}
+	return nil
+}
+
 // preflight 确认各节点跑的是负载对应的那条链、是同一条链上的不同节点，
-// 而且链还没执行过这份负载。
-func (r *runner) preflight(firstSender types.Address) (types.Params, int, error) {
+// 而且链还没执行过这份负载。laneSenders 是各条序列第一笔交易的发送账户。
+func (r *runner) preflight(laneSenders []types.Address) (types.Params, int, error) {
 	spec := &r.w.Manifest.Spec
 	// 同一个节点列了两次的话，它的资源用量会算两遍，“全部节点确认”也少了一个节点。
 	urls, nodeIDs := map[string]int{}, map[string]int{}
@@ -351,17 +391,79 @@ func (r *runner) preflight(firstSender types.Address) (types.Params, int, error)
 	}
 	r.fetched, r.doneUpTo = r.base, r.base
 
-	var acc rpc.Account
-	if err := r.clients[0].Call(rpc.MethodAccount, rpc.AddressParam{Address: firstSender}, &acc); err != nil {
+	if err := r.checkLanes(laneSenders); err != nil {
 		return types.Params{}, 0, err
 	}
-	if !acc.Registered {
-		return types.Params{}, 0, errors.New("负载的账户不在这条链的创世分配里：创世时要用负载目录里的 accounts.json")
-	}
-	if acc.Nonce != 0 || acc.PendingNonce != 0 {
-		return types.Params{}, 0, errors.New("这条链已经执行过这份负载。每次运行要从创世重新启动")
-	}
 	return cp.Params, len(cp.Validators), nil
+}
+
+// checkLanes 确认每条序列都还没有用过：它第一笔交易的发送账户在创世分配里，
+// 序号是 0，交易池里也没有它的交易在等。
+//
+// 每条序列都要看。只看第一条的话，别的序列上留着以前提交的交易也会放行：那些
+// 交易要么早已确认，本次运行再提交时等不到它出现在新的区块里，记成超时；要么
+// 还在交易池里，先于本次运行的提交进了区块，确认时间算出来是负的。
+//
+// 序列的交易交给哪个节点，就问哪个节点：待处理序号是各节点自己交易池里的数。
+// 同时在问的不超过 Workers 个，全部问完才返回，之后才开始计时和发送。
+func (r *runner) checkLanes(laneSenders []types.Address) error {
+	accounts := make([]rpc.Account, len(laneSenders))
+	errs := make([]error, len(laneSenders))
+	limit := make(chan struct{}, r.cfg.Workers)
+	var wg sync.WaitGroup
+	for lane := range laneSenders {
+		limit <- struct{}{}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() { <-limit }()
+			accounts[lane], errs[lane] = r.account(lane%len(r.clients), laneSenders[lane])
+		}()
+	}
+	wg.Wait()
+
+	// 报最靠前的那一条，这样同一种情况每次报的都一样；别的只报条数。
+	bad, first := 0, -1
+	for lane, acc := range accounts {
+		if errs[lane] != nil {
+			return fmt.Errorf("查不到序列 %d 的账户 %s: %w", lane, laneSenders[lane], errs[lane])
+		}
+		if !acc.Registered || acc.Nonce != 0 || acc.PendingNonce != 0 {
+			if bad++; first < 0 {
+				first = lane
+			}
+		}
+	}
+	if first < 0 {
+		return nil
+	}
+	others := ""
+	if bad > 1 {
+		others = fmt.Sprintf("（另有 %d 条序列也不能用）", bad-1)
+	}
+	if acc := accounts[first]; acc.Registered {
+		return fmt.Errorf("这条链已经用过这份负载：序列 %d 的账户 %s 序号是 %d、待处理序号是 %d，应当都是 0%s。"+
+			"它的交易已经执行过，或者还在交易池里等着。每次运行要从创世重新启动",
+			first, laneSenders[first], acc.Nonce, acc.PendingNonce, others)
+	}
+	return fmt.Errorf("负载的账户不在这条链的创世分配里：序列 %d 的账户 %s 没有登记%s。创世时要用负载目录里的 accounts.json",
+		first, laneSenders[first], others)
+}
+
+// account 向节点 n 查一个账户。节点答“请求过于频繁”时等一会儿再问：预检要把
+// 每条序列问一遍，问得密，开着限速的节点可能一时答不过来。
+func (r *runner) account(n int, addr types.Address) (rpc.Account, error) {
+	var acc rpc.Account
+	var err error
+	for attempt := 0; attempt < 50; attempt++ {
+		err = r.clients[n].Call(rpc.MethodAccount, rpc.AddressParam{Address: addr}, &acc)
+		var limited *rpc.Error
+		if !errors.As(err, &limited) || limited.Code != rpc.CodeRateLimited {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return acc, err
 }
 
 // dispatch 按到达率把交易分给提交线程，直到测量窗口结束或负载发完。
