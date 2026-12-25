@@ -239,6 +239,32 @@ async fn pick_open_path(app: AppHandle, title: String) -> Option<String> {
         .map(|p| p.to_string_lossy().into_owned())
 }
 
+/// 让用户选几个文件当附件，什么类型都行。取消时返回空的列表。
+/// 只把位置交给界面，内容由钱包后台去读。
+#[tauri::command]
+async fn pick_open_paths(app: AppHandle, title: String) -> Vec<String> {
+    app.dialog()
+        .file()
+        .set_title(title)
+        .blocking_pick_files()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|p| p.into_path().ok())
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect()
+}
+
+/// 让用户选一个文件夹。取消时返回 null。
+#[tauri::command]
+async fn pick_folder(app: AppHandle, title: String) -> Option<String> {
+    app.dialog()
+        .file()
+        .set_title(title)
+        .blocking_pick_folder()
+        .and_then(|p| p.into_path().ok())
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
 /// 用系统浏览器打开一个网址。只认 http 和 https，别的一律不开。
 #[tauri::command]
 fn open_external(app: AppHandle, url: String) -> Result<(), String> {
@@ -259,6 +285,8 @@ fn main() {
             wallet_call,
             pick_save_path,
             pick_open_path,
+            pick_open_paths,
+            pick_folder,
             open_external
         ])
         .setup(|app| {

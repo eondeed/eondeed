@@ -26,6 +26,8 @@ type DocVerifyRequest struct {
 	Root string `json:"root,omitempty"`
 	// Out：校验通过后把明文资料（含盐）写到这个文件。
 	Out string `json:"out,omitempty"`
+	// FilesDir：校验通过后把附件解开存到这个目录。
+	FilesDir string `json:"files_dir,omitempty"`
 }
 
 // DocVerifyResult 是一次通过了的资料核验。没有通过时返回 CodeCheckFailed 错误。
@@ -38,8 +40,12 @@ type DocVerifyResult struct {
 	AnchorEN   string     `json:"anchor_en"`
 	// Document 是解密出来的资料。
 	Document json.RawMessage `json:"document"`
-	Package  string          `json:"package"`
-	Out      string          `json:"out,omitempty"`
+	// Files 是附件清单。每一个都已经解开，核对过与资料里登记的一致。
+	Files   []material.FileInfo `json:"files,omitempty"`
+	Package string              `json:"package"`
+	Out     string              `json:"out,omitempty"`
+	// SavedFiles 是按 FilesDir 存出的文件。
+	SavedFiles []string `json:"saved_files,omitempty"`
 }
 
 func (s *Service) packageFor(assetID, path string) (string, *material.Package, error) {
@@ -62,8 +68,8 @@ func (s *Service) packageFor(assetID, path string) (string, *material.Package, e
 			if err != nil {
 				return "", nil, err
 			}
-			if match, pkg := s.packageOf(id, as.Commitment); pkg != nil {
-				return match, pkg, nil
+			if match, _ := s.packageOf(id, as.Commitment); match != "" {
+				path = match
 			}
 		}
 	}
@@ -133,6 +139,17 @@ func (s *Service) DocVerify(req DocVerifyRequest) (*DocVerifyResult, error) {
 	if err != nil {
 		return nil, AsError(err)
 	}
+	// 资料已经和链上的承诺对上，再用资料里登记的 SHA3-384 核对每个附件。
+	files, err := pkg.OpenFiles(content, nil)
+	if err != nil {
+		return nil, errf(CodeCheckFailed, "校验失败：%v", err)
+	}
+	var saved []string
+	if req.FilesDir != "" {
+		if saved, err = pkg.SaveFiles(content, req.FilesDir); err != nil {
+			return nil, AsError(err)
+		}
+	}
 	if req.Out != "" {
 		plain, err := material.NewPlainFile(pkg.ChainID, assetID, content)
 		if err != nil {
@@ -145,7 +162,8 @@ func (s *Service) DocVerify(req DocVerifyRequest) (*DocVerifyResult, error) {
 	}
 	return &DocVerifyResult{
 		Valid: true, Asset: rpc.NewAsset(assetID, proof.Height, rec), Commitment: commitment,
-		StateRoot: proof.StateRoot, Anchor: anchor, AnchorEN: english(anchor), Document: docJSON, Package: path, Out: req.Out,
+		StateRoot: proof.StateRoot, Anchor: anchor, AnchorEN: english(anchor), Document: docJSON,
+		Files: files, SavedFiles: saved, Package: path, Out: req.Out,
 	}, nil
 }
 

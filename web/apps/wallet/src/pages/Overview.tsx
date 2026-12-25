@@ -1,91 +1,89 @@
-import { formatAmount, formatInt, retentionLabel } from "@eondeed/sdk";
-import { CopyButton, EmptyState, Skeleton, TierBadge } from "@eondeed/ui";
+import { formatAmount, retentionLabel, sigAlg } from "@eondeed/sdk";
+import { CopyButton, Skeleton, TierBadge } from "@eondeed/ui";
 import { useQuery } from "@tanstack/react-query";
 import { ArrowDownLeft, ArrowUpRight, FilePlus2 } from "lucide-react";
-import type { ComponentType } from "react";
-import { Link } from "react-router";
+import type { CSSProperties } from "react";
+import { Link, useNavigate } from "react-router";
 import { ActivityList } from "../activity";
 import { useM } from "../i18n";
-import { Notice, Section } from "../kit";
+import { Empty, ListSkeleton, Notice, Section } from "../kit";
 import { useOverlay } from "../overlay";
 import { useActive, useWallet } from "../store";
+import type { WalletAsset } from "../types";
 
-/** 余额下面的三个操作，图标在上、文字在下。 */
-function Action({ icon: I, label, disabled, onClick }: { icon: ComponentType<{ size?: number; className?: string }>; label: string; disabled?: boolean; onClick: () => void }) {
+/** 余额，全页最大的字。小数和单位小一档。 */
+function Balance({ value }: { value: string }) {
+  const { hidden } = useWallet();
+  const [whole = "", frac] = formatAmount(value).split(".");
+  const small = `${hidden || !frac ? "" : `.${frac}`} RWC`;
+  // 折合成多少个大字的宽度，样式照它定字号，再长的数也在一行里。小字是大字的 0.42 倍。
+  const chars = Math.max(hidden ? 6 : whole.length, 5) + small.length * 0.42;
   return (
-    <button
-      type="button"
-      disabled={disabled}
-      onClick={onClick}
-      className="card grid h-21 place-items-center content-center gap-2 font-medium transition-colors hover:not-disabled:bg-raised disabled:opacity-45"
-    >
-      <I size={20} className="text-fg-2" />
-      {label}
-    </button>
+    <p className="num heading hero-amount" style={{ "--chars": chars } as CSSProperties}>
+      {hidden ? "••••••" : whole}
+      <small>{small}</small>
+    </p>
   );
 }
 
 export function OverviewPage() {
   const m = useM();
   const me = useActive();
-  const { t, hidden, head } = useWallet();
+  const { t, head } = useWallet();
   const { openModal, openDrawer } = useOverlay();
+  const navigate = useNavigate();
   const acct = useQuery({ queryKey: ["account", me.address], queryFn: () => t.call("account.get", { account: me.address }) });
   const assets = useQuery({ queryKey: ["assets", me.address], queryFn: () => t.call("asset.list", { account: me.address }) });
   const activity = useQuery({ queryKey: ["activity", me.name], queryFn: () => t.call("activity.list", { account: me.name, limit: 6 }) });
   const now = head?.status?.time_ms ?? Date.now();
 
-  const [whole, frac] = acct.data ? formatAmount(acct.data.balance).split(".") : ["", ""];
   const held = assets.data?.held.filter((a) => a.status === "active") ?? [];
-  const unregistered = acct.data && !acct.data.registered;
+  const registered = !!acct.data?.registered;
 
   return (
-    <div className="grid gap-9">
-      <div>
+    <>
+      <section className="hero">
+        <h1 className="sr-only">{m.nav.overview}</h1>
         <p className="text-fg-2">{m.overview.balance}</p>
-        {acct.data ? (
-          <p className="num mt-1 flex items-baseline gap-2.5 text-[3.4rem] leading-tight font-semibold tracking-tight">
-            {hidden ? (
-              "••••••"
-            ) : (
-              <span>
-                {whole}
-                {frac && <span className="text-[2rem] text-fg-2">.{frac}</span>}
-              </span>
-            )}
-            <span className="text-xl font-normal text-fg-2">RWC</span>
-          </p>
-        ) : acct.isError ? (
-          <p className="mt-2 text-fg-2">{m.overview.balanceError}</p>
-        ) : (
-          <Skeleton className="mt-2 h-14 w-72" />
-        )}
-        <p className="mt-1.5 flex items-center gap-1.5 text-sm text-fg-2">
+        {acct.data ? <Balance value={acct.data.balance} /> : acct.isError ? <p className="heading t-2 my-4">{m.overview.balanceError}</p> : <Skeleton className="my-4 h-16 w-72" />}
+        <p className="flex items-center gap-1.5 text-fg-2">
           <span className="font-mono text-[0.92em]">
             {me.address.slice(0, 10)}…{me.address.slice(-8)}
           </span>
           <CopyButton value={me.address} label={m.common.copyAddress} />
         </p>
-        <div className="mt-6 grid grid-cols-3 gap-3">
-          <Action icon={ArrowUpRight} label={m.nav.send} disabled={!acct.data?.registered} onClick={() => openModal({ kind: "send" })} />
-          <Action icon={ArrowDownLeft} label={m.nav.receive} onClick={() => openModal({ kind: "receive" })} />
-          <Action icon={FilePlus2} label={m.assets.issue} disabled={!acct.data?.registered} onClick={() => openModal({ kind: "issue" })} />
+        <div className="mt-7 flex flex-wrap gap-3">
+          <button type="button" className="btn btn-primary btn-lg" disabled={!registered} onClick={() => openModal({ kind: "send" })}>
+            <ArrowUpRight size={20} />
+            {m.nav.send}
+          </button>
+          <button type="button" className="btn btn-lg" onClick={() => openModal({ kind: "receive" })}>
+            <ArrowDownLeft size={20} />
+            {m.nav.receive}
+          </button>
+          <button type="button" className="btn btn-lg" disabled={!registered} onClick={() => void navigate("/issue")}>
+            <FilePlus2 size={20} />
+            {m.assets.issue}
+          </button>
         </div>
-        {unregistered && (
-          <div className="mt-3">
-            <Notice tone="warn">
-              <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-2">
-                <span>{acct.data?.balance === "0" ? m.overview.unregisteredEmpty : m.overview.unregistered}</span>
+        {acct.data && !registered && (
+          <div className="mt-6">
+            <Notice
+              tone="warn"
+              action={
                 <button type="button" className="btn btn-sm btn-primary" onClick={() => openModal({ kind: "register" })}>
                   {m.overview.register}
                 </button>
-              </div>
+              }
+            >
+              {acct.data.balance === "0" ? m.overview.unregisteredEmpty : m.overview.unregistered}
             </Notice>
           </div>
         )}
-      </div>
+      </section>
 
       <Section
+        band
         title={m.overview.assets}
         aside={
           held.length > 3 && (
@@ -96,24 +94,14 @@ export function OverviewPage() {
         }
       >
         {!assets.data ? (
-          <div className="p-5">
-            <Skeleton className="h-24" />
-          </div>
+          <ListSkeleton />
         ) : held.length === 0 ? (
-          <EmptyState title={m.overview.noAssets} />
+          <Empty title={m.overview.noAssets} />
         ) : (
-          <ul className="divide-y divide-line">
+          <ul className="grid grid-cols-[repeat(auto-fill,minmax(17rem,1fr))] gap-3">
             {held.slice(0, 3).map((a) => (
               <li key={a.id}>
-                <button type="button" onClick={() => openDrawer({ kind: "asset", id: a.id })} className="flex w-full items-center gap-4 px-5 py-3.5 text-left hover:bg-line/50">
-                  <span className="min-w-0 flex-1">
-                    <span className="font-mono text-[0.92em]">
-                      {a.id.slice(0, 10)}…{a.id.slice(-8)}
-                    </span>
-                    <span className="mt-0.5 block text-sm text-fg-2">{m.overview.retention(retentionLabel(a.retention_days))}</span>
-                  </span>
-                  <TierBadge tier={a.tier} />
-                </button>
+                <ReceiptTile a={a} onOpen={() => openDrawer({ kind: "asset", id: a.id })} />
               </li>
             ))}
           </ul>
@@ -128,14 +116,38 @@ export function OverviewPage() {
           </Link>
         }
       >
-        {activity.data ? (
-          <ActivityList items={activity.data} now={now} />
-        ) : (
-          <div className="p-5">
-            <Skeleton className="h-32" />
-          </div>
-        )}
+        {activity.data ? <ActivityList items={activity.data} now={now} /> : <ListSkeleton />}
       </Section>
-    </div>
+    </>
+  );
+}
+
+const FILL: Record<string, string> = { "ML-DSA-44": "bg-mldsa", "SLH-DSA-SHA2-128s": "bg-slhdsa" };
+const ALL_SIGS = Object.keys(FILL).reduce((n, alg) => n + sigAlg(alg).sigBytes, 0);
+
+/**
+ * 一张仓单，和官网、浏览器首屏的区块同一种画法。存证期限是它最要紧的属性，字最大：期限决定了签名等级。
+ * 底边是每笔交易要带的签名，按字节画，双签填满一整条。
+ */
+function ReceiptTile({ a, onOpen }: { a: WalletAsset; onOpen: () => void }) {
+  const m = useM();
+  return (
+    <button type="button" onClick={onOpen} className="tile receipt-tile">
+      <span className="flex items-start justify-between gap-3">
+        <span>
+          <span className="num heading t-2 block">{retentionLabel(a.retention_days)}</span>
+          <span className="mt-1 block text-fg-2">{m.assets.retention}</span>
+        </span>
+        <TierBadge tier={a.tier} />
+      </span>
+      <span className="font-mono text-[0.86em] text-fg-2">
+        {a.id.slice(0, 10)}…{a.id.slice(-8)}
+      </span>
+      <span aria-hidden className="receipt-tile-bytes">
+        {a.required_sigs.map((alg) => (
+          <span key={alg} className={FILL[alg] ?? "bg-fg-3"} style={{ width: `${(sigAlg(alg).sigBytes / ALL_SIGS) * 100}%` }} />
+        ))}
+      </span>
+    </button>
   );
 }

@@ -8,6 +8,7 @@ import {
   type Activity,
   type Contact,
   type Events,
+  type FileInfo,
   type HistoryStep,
   type KeyEntry,
   type Method,
@@ -46,6 +47,20 @@ function rng(seed: number) {
 }
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/** 由文字算出一个固定的 96 位十六进制数，冒充哈希。 */
+function hashOf(text: string): string {
+  let seed = 2166136261;
+  for (const c of text) seed = Math.imul(seed ^ c.codePointAt(0)!, 16777619);
+  const next = rng(seed);
+  return Array.from({ length: 96 }, () => Math.floor(next() * 16).toString(16)).join("");
+}
+
+/** 假装读了一个附件。 */
+function fakeFile(path: string): FileInfo {
+  const name = path.slice(path.lastIndexOf("/") + 1);
+  return { name, size: 20_000 + (parseInt(hashOf(path).slice(0, 6), 16) % 900_000), sha3_384: hashOf(path) };
+}
 
 interface Acct {
   name: string;
@@ -119,7 +134,7 @@ export function createMockTransport(opts: { fresh?: boolean; lang?: Lang; drop?:
 
   const assets = new Map<string, WalletAsset>();
   const history = new Map<string, HistoryStep[]>();
-  const docs = new Map<string, unknown>();
+  const docs = new Map<string, { document: unknown; files?: FileInfo[] }>();
   const activity: Activity[] = [];
   let contacts: Contact[] = [
     { address: outsiders.bank, label: say("浦东发展银行 质押部", "Harbour Bank Collateral"), verified: true, note: say("合同附件里的地址", "From the contract appendix"), updated_ms: t0 - 86400_000 * 3 },
@@ -131,7 +146,7 @@ export function createMockTransport(opts: { fresh?: boolean; lang?: Lang; drop?:
   const sizeOf = (kind: keyof typeof BODY_BYTES, algs: string[]) =>
     BODY_BYTES[kind] + algs.reduce((n, a) => n + (SIG_BYTES[a] ?? 0), 0);
 
-  function seedAsset(issuer: Acct, holder: string, days: number, ageMin: number, doc: unknown, moves: string[] = [], redeemed = false) {
+  function seedAsset(issuer: Acct, holder: string, days: number, ageMin: number, doc: unknown, moves: string[] = [], redeemed = false, files: FileInfo[] = []) {
     const id = hex();
     const tier: Tier = days >= PARAMS.dual_sig_min_days ? "dual" : "single";
     const algs = sigsFor(tier);
@@ -159,14 +174,27 @@ export function createMockTransport(opts: { fresh?: boolean; lang?: Lang; drop?:
       package: `~/.rwa/packages/${id}.json`, recipients,
     });
     history.set(id, steps);
-    docs.set(id, doc);
+    docs.set(id, { document: files.length ? { ...(doc as object), attachments: files } : doc, files: files.length ? files : undefined });
     return id;
   }
 
+  /** 一张按模板填的仓单。 */
+  const receipt = (number: string, goods: Record<string, string>, storage: Record<string, string>, more: object = {}) => ({
+    schema: "eondeed/warehouse-receipt/1",
+    receipt: { number, issue_date: "2026-12-18", issue_place: say("上海", "Shanghai"), contract_date: "2026-12-01", contract_no: "SA-2026-0412" },
+    operator: { name: say("远洋仓储有限公司", "Farway Storage Ltd"), address: say("上海市洋山港示例路 1 号", "1 Example Road, Yangshan Port, Shanghai") },
+    depositor: { name: say("示例金属贸易有限公司", "Sample Metals Trading Ltd"), address: say("上海市示例大道 200 号", "200 Sample Avenue, Shanghai") },
+    goods,
+    storage: { address: say("上海市洋山港示例路 1 号", "1 Example Road, Yangshan Port, Shanghai"), ...storage },
+    ...more,
+  });
+
   const [zc, li] = accounts as [Acct, Acct];
-  seedAsset(zc, li.address, 365, 300, say<Record<string, string>>({ 品名: "电解铜", 牌号: "Cu-CATH-1", 数量: "25.000", 单位: "吨", 仓库: "上海洋山 3 号库", 垛位: "A-12-04" }, { Goods: "Copper cathode", Grade: "Cu-CATH-1", Quantity: "25.000", Unit: "t", Warehouse: "Yangshan No. 3, Shanghai", Stack: "A-12-04" }));
-  seedAsset(zc, li.address, 3650, 220, say<Record<string, string>>({ 品名: "铝锭", 牌号: "Al99.70", 数量: "120.000", 单位: "吨", 仓库: "无锡 1 号库", 垛位: "C-03-11", 备注: "长期质押" }, { Goods: "Aluminium ingot", Grade: "Al99.70", Quantity: "120.000", Unit: "t", Warehouse: "No. 1, Wuxi", Stack: "C-03-11", Note: "Long-term pledge" }));
-  seedAsset(zc, zc.address, 7300, 150, say<Record<string, string>>({ 品名: "锌锭", 牌号: "Zn99.995", 数量: "60.000", 单位: "吨", 仓库: "天津港 2 号库", 垛位: "B-07-02" }, { Goods: "Zinc ingot", Grade: "Zn99.995", Quantity: "60.000", Unit: "t", Warehouse: "Tianjin Port No. 2", Stack: "B-07-02" }));
+  const reportFiles = [say("质检报告.pdf", "inspection-report.pdf"), say("入库照片.jpg", "intake-photo.jpg")].map(fakeFile);
+  seedAsset(zc, li.address, 365, 300, receipt("WR-2026-0187", { name: say("电解铜", "Copper cathode"), spec: "Cu-CATH-1", quantity: "25.000", unit: "t", packaging: "bundle", pieces: "10", marks: "LOT 20261201", metering: "weighed", basis: "inspected", commingling: "separate", value: "1875000", currency: "CNY" }, { warehouse: say("3 号库", "Warehouse 3"), location: "A-12-04", start_date: "2026-12-15", end_date: "2027-06-15" }), [], false, reportFiles);
+  seedAsset(zc, li.address, 3650, 220, receipt("WR-2026-0188", { name: say("铝锭", "Aluminium ingot"), spec: "Al99.70", quantity: "120.000", unit: "t" }, { location: "C-03-11" }, { extra: [{ label: say("备注", "Note"), value: say("长期质押", "Long-term pledge") }] }));
+  seedAsset(zc, zc.address, 7300, 150, receipt("WR-2026-0189", { name: say("锌锭", "Zinc ingot"), spec: "Zn99.995", quantity: "60.000", unit: "t" }, { location: "B-07-02" }));
+  // 后两张是没有按模板填的旧资料。
   seedAsset(zc, outsiders.bank, 5475, 400, say<Record<string, string>>({ 品名: "阴极镍", 数量: "12.000", 单位: "吨", 仓库: "上海洋山 3 号库" }, { Goods: "Nickel cathode", Quantity: "12.000", Unit: "t", Warehouse: "Yangshan No. 3, Shanghai" }), [], false);
   seedAsset(zc, li.address, 180, 600, say<Record<string, string>>({ 品名: "螺纹钢", 规格: "HRB400E Φ20", 数量: "300.000", 单位: "吨", 仓库: "杭州 5 号库" }, { Goods: "Steel rebar", Spec: "HRB400E Φ20", Quantity: "300.000", Unit: "t", Warehouse: "No. 5, Hangzhou" }), [outsiders.bank, li.address], true);
 
@@ -245,6 +273,9 @@ export function createMockTransport(opts: { fresh?: boolean; lang?: Lang; drop?:
     let assetId: string | undefined;
     let tier: Tier | undefined;
     let omits = false;
+    let attached: FileInfo[] = [];
+    let document: unknown;
+    let docHash: string | undefined;
     switch (req.kind) {
       case "register":
         if (me.registered) fail("invalid", "这个账户已经登记过了", "This account is already registered");
@@ -260,6 +291,10 @@ export function createMockTransport(opts: { fresh?: boolean; lang?: Lang; drop?:
         if (!req.to) fail("invalid", "没有填持有人", "No holder given");
         if (!req.days || req.days < 1 || req.days > 36500) fail("invalid", "存证天数必须在 1 到 36500 之间", "Retention must be between 1 and 36500 days");
         if (!req.doc || typeof req.doc !== "object") fail("invalid", "没有填仓单资料", "No receipt document given");
+        attached = (req.files ?? []).map(fakeFile);
+        document = attached.length ? { ...(req.doc as object), attachments: attached } : req.doc;
+        docHash = hashOf(JSON.stringify(document));
+        if (req.doc_hash && req.doc_hash !== docHash) fail("invalid", "确认之后附件有改动，没有签名。请返回重新核对", "The attachments changed after you reviewed them, so nothing was signed. Go back and check again");
         to = resolve(req.to!);
         if (to !== acc.address && !state(to).registered) fail("invalid", "持有人还没有登记公钥，无法把资料授权给他", "The holder hasn't registered public keys, so the document can't be shared with them");
         tier = req.days! >= PARAMS.dual_sig_min_days ? "dual" : "single";
@@ -300,6 +335,7 @@ export function createMockTransport(opts: { fresh?: boolean; lang?: Lang; drop?:
       total: total.toString(), enough: me.balance >= total, asset_id: assetId, tier,
       retention_days: req.kind === "issue" ? req.days : asset?.retention_days,
       dual_sig_min_days: PARAMS.dual_sig_min_days, asset_version: asset?.version, omits_required_sig: omits || undefined,
+      document, doc_hash: docHash, files: attached.length ? attached : undefined,
     };
     const waiting = activity.filter((a) => a.no_reply && a.sender === acc.address);
     // 节点收到的那种，确认之前就已经查得到。
@@ -324,7 +360,7 @@ export function createMockTransport(opts: { fresh?: boolean; lang?: Lang; drop?:
             package: `~/.rwa/packages/${assetId}.json`, recipients: [...new Set([acc.address, to!])],
           });
           history.set(assetId!, [step("ISSUE", to)]);
-          docs.set(assetId!, req.doc);
+          docs.set(assetId!, { document, files: attached.length ? attached : undefined });
           break;
         case "transfer": {
           const s = history.get(asset!.id)!;
@@ -479,7 +515,7 @@ export function createMockTransport(opts: { fresh?: boolean; lang?: Lang; drop?:
         headers: steps.length + 1, out,
       };
     },
-    "doc.verify": async ({ asset_id, as: who, out }) => {
+    "doc.verify": async ({ asset_id, as: who, out, files_dir }) => {
       const acc = find(who);
       if (!acc.unlocked) fail("locked", `账户 ${acc.name} 已上锁，请先输入口令解锁`, `Account ${acc.name} is locked. Unlock it with its password first.`);
       const a = asset(asset_id ?? [...assets.keys()][0]!);
@@ -488,7 +524,8 @@ export function createMockTransport(opts: { fresh?: boolean; lang?: Lang; drop?:
       return {
         valid: true, asset: a, commitment: a.commitment, state_root: hex(),
         anchor: `节点 ${settings.rpc_url} 上高度 ${height} 的区块头`,
-        anchor_en: `Block header at height ${height} on node ${settings.rpc_url}`, document: docs.get(a.id), package: a.package ?? "", out,
+        anchor_en: `Block header at height ${height} on node ${settings.rpc_url}`, ...docs.get(a.id)!, package: a.package ?? "", out,
+        saved_files: files_dir ? docs.get(a.id)!.files?.map((f) => `${files_dir}/${f.name}`) : undefined,
       };
     },
     "doc.grant": async ({ asset_id, as: who, to }) => {
@@ -554,6 +591,8 @@ export function createMockTransport(opts: { fresh?: boolean; lang?: Lang; drop?:
     },
     pickSavePath: async (defaultName) => `~/Documents/${defaultName}`,
     pickOpenPath: async () => say("~/Documents/示例文件.json", "~/Documents/example.json"),
+    pickOpenPaths: async () => [say("~/Documents/质检报告.pdf", "~/Documents/inspection-report.pdf"), say("~/Documents/入库照片.jpg", "~/Documents/intake-photo.jpg")],
+    pickFolder: async () => "~/Downloads",
     openExternal: async (url) => {
       window.open(url, "_blank", "noopener");
     },

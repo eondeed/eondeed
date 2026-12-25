@@ -7,7 +7,8 @@ import { OverlayProvider, useExplorer } from "./overlay";
 import { AccountsPage } from "./pages/Accounts";
 import { AssetsPage } from "./pages/Assets";
 import { BookPage } from "./pages/Book";
-import { DocsPage } from "./pages/Docs";
+import { DocsPage, VerifyPage } from "./pages/Docs";
+import { IssuePage } from "./pages/Issue";
 import { Onboarding, Unlock } from "./pages/Gate";
 import { OverviewPage } from "./pages/Overview";
 import { SettingsPage } from "./pages/Settings";
@@ -37,12 +38,12 @@ export function Fatal({ title, detail }: { title: string; detail: string }) {
   return (
     <div role="alert" className="grid h-full place-items-center p-8">
       <DragStrip />
-      <div className="max-w-md text-center">
+      <div className="max-w-xl text-center">
         <div className="mx-auto w-fit">
           <Mark size={64} />
         </div>
-        <h1 className="mt-5 text-xl font-semibold tracking-tight">{title}</h1>
-        <p className="selectable mt-2 text-fg-2">{detail}</p>
+        <h1 className="heading t-1 mt-6">{title}</h1>
+        <p className="selectable lede mt-3">{detail}</p>
       </div>
     </div>
   );
@@ -65,7 +66,9 @@ export function App() {
             <Route index element={<OverviewPage />} />
             <Route path="accounts" element={<AccountsPage />} />
             <Route path="assets" element={<AssetsPage />} />
+            <Route path="issue" element={<IssuePage />} />
             <Route path="docs" element={<DocsPage />} />
+            <Route path="docs/verify/:id?" element={<VerifyPage />} />
             <Route path="book" element={<BookPage />} />
             <Route path="settings" element={<SettingsPage />} />
             <Route path="*" element={<OverviewPage />} />

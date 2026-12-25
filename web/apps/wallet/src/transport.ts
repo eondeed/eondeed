@@ -20,6 +20,10 @@ export interface Transport {
   pickSavePath(defaultName: string): Promise<string | null>;
   /** 让用户选一个已有的文件。取消时返回 null。 */
   pickOpenPath(title: string): Promise<string | null>;
+  /** 让用户选几个文件，什么类型都行。取消时返回空的列表。 */
+  pickOpenPaths(title: string): Promise<string[]>;
+  /** 让用户选一个文件夹。取消时返回 null。 */
+  pickFolder(title: string): Promise<string | null>;
   /** 用系统浏览器打开一个网址。 */
   openExternal(url: string): Promise<void>;
 }
@@ -33,7 +37,7 @@ function toWalletError(e: unknown): WalletError {
   return new WalletError("internal", e instanceof Error ? e.message : String(e));
 }
 
-/** 走 Tauri IPC 的实现。收发消息只用外壳定义的四个命令，不直接碰文件系统和网络。 */
+/** 走 Tauri IPC 的实现。收发消息只用外壳定义的几个命令，不直接碰文件系统和网络。 */
 export async function createTauriTransport(): Promise<Transport> {
   const { invoke } = await import("@tauri-apps/api/core");
   const { listen } = await import("@tauri-apps/api/event");
@@ -60,6 +64,8 @@ export async function createTauriTransport(): Promise<Transport> {
     },
     pickSavePath: (defaultName) => invoke<string | null>("pick_save_path", { defaultName }),
     pickOpenPath: (title) => invoke<string | null>("pick_open_path", { title }),
+    pickOpenPaths: (title) => invoke<string[]>("pick_open_paths", { title }),
+    pickFolder: (title) => invoke<string | null>("pick_folder", { title }),
     openExternal: (url) => invoke<void>("open_external", { url }),
   };
 }

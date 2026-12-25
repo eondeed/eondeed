@@ -1,9 +1,10 @@
 // 钱包界面的通用部件：弹窗、步骤条、侧边抽屉、表单项、金额。
 import { formatAmount, isHash, shortHash, splitHash } from "@eondeed/sdk";
-import { cx, Identicon } from "@eondeed/ui";
-import { BadgeCheck, Check, CircleAlert, X } from "lucide-react";
+import { cx, Identicon, Skeleton } from "@eondeed/ui";
+import { BadgeCheck, CircleAlert, X } from "lucide-react";
 import { useEffect, useId, useRef, type ReactNode, type RefObject } from "react";
 import { useQuery } from "@tanstack/react-query";
+import { errorText } from "./errors";
 import { useM } from "./i18n";
 import { useWallet } from "./store";
 
@@ -20,37 +21,89 @@ export function DragStrip() {
 /** 页面开头：大标题，最多一句说明，右边放主要操作。 */
 export function PageHead({ title, sub, children }: { title: string; sub?: string; children?: ReactNode }) {
   return (
-    <div className="mb-6 flex flex-wrap items-end justify-between gap-x-6 gap-y-3">
+    <div className="page-head">
       <div className="min-w-0">
-        <h1 className="text-[1.75rem] leading-tight font-semibold tracking-tight">{title}</h1>
-        {sub && <p className="mt-1.5 text-fg-2">{sub}</p>}
+        {/* 和按钮一样高，右边有没有按钮，各页的标题都在同一个高度上。 */}
+        <h1 className="heading t-1 flex min-h-11 items-center">{title}</h1>
+        {sub && <p className="lede mt-1">{sub}</p>}
       </div>
-      {children && <div className="flex items-center gap-2.5">{children}</div>}
+      {children && <div className="flex items-center gap-3">{children}</div>}
     </div>
   );
 }
 
-/** 一段内容：标题写在外面，内容放在一整块底色里。 */
-export function Section({ title, aside, children, pad = false, className }: { title?: string; aside?: ReactNode; children: ReactNode; pad?: boolean; className?: string }) {
+/** 页面里的一段。band 换一层底色，铺到内容区两边。 */
+export function Section({ title, aside, band = false, children }: { title?: string; aside?: ReactNode; band?: boolean; children: ReactNode }) {
   return (
-    <section className={cx("min-w-0", className)}>
+    <section className={cx("section", band && "section-band")}>
       {(title || aside) && (
-        <header className="mb-3 flex min-h-8 items-center justify-between gap-4">
-          <h2 className="text-[1.05rem] font-semibold">{title}</h2>
-          {aside && <div className="flex items-center gap-2 text-sm text-fg-2">{aside}</div>}
+        <header className="section-head">
+          <h2 className="heading t-2 min-w-0 truncate">{title}</h2>
+          {aside && <div className="flex flex-wrap items-center gap-2.5 text-fg-2">{aside}</div>}
         </header>
       )}
-      <div className={cx("card overflow-hidden", pad && "p-5")}>{children}</div>
+      {children}
     </section>
   );
 }
 
-function useEscape(onClose: () => void) {
+/** 字段列表：名称在左，值在右，一行一条线。 */
+export function Fields({ children, className }: { children: ReactNode; className?: string }) {
+  return <dl className={cx("fields", className)}>{children}</dl>;
+}
+
+export function Field({ label, children, hint }: { label: string; children: ReactNode; hint?: string }) {
+  return (
+    <div>
+      <dt title={hint}>
+        {/* 有解释的标签画一条虚线，提示可以悬停。 */}
+        <span className={hint ? "cursor-help underline decoration-dotted decoration-[var(--text-3)] underline-offset-4" : undefined}>{label}</span>
+      </dt>
+      <dd className="min-w-0">{children}</dd>
+    </div>
+  );
+}
+
+/** 没有内容时的说明。 */
+export function Empty({ title }: { title: string }) {
+  return <p className="py-3 text-fg-2">{title}</p>;
+}
+
+export function Failed({ title, error, onRetry }: { title: string; error: unknown; onRetry: () => void }) {
+  const m = useM().common;
+  return (
+    <div role="alert" className="py-3">
+      <p className="heading t-3">{title}</p>
+      <p className="selectable mt-2 text-fg-2">{errorText(error)}</p>
+      <button type="button" onClick={onRetry} className="btn mt-5">
+        {m.reload}
+      </button>
+    </div>
+  );
+}
+
+/** 列表还没取到时占位。 */
+export function ListSkeleton() {
+  return (
+    <div aria-busy className="grid gap-4 py-2">
+      {[0, 1, 2].map((i) => (
+        <Skeleton key={i} className="h-7" />
+      ))}
+    </div>
+  );
+}
+
+/** Esc 关掉最上面的一层，一次只关一层。输入法正在选字时的 Esc 是取消选字，不算。 */
+function useEscape(ref: RefObject<HTMLElement | null>, onClose: () => void) {
   useEffect(() => {
-    const h = (e: KeyboardEvent) => e.key === "Escape" && onClose();
+    const h = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented || e.isComposing || layers[layers.length - 1] !== ref.current) return;
+      e.preventDefault();
+      onClose();
+    };
     window.addEventListener("keydown", h);
     return () => window.removeEventListener("keydown", h);
-  }, [onClose]);
+  }, [ref, onClose]);
 }
 
 const FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
@@ -98,29 +151,31 @@ function useFocusTrap(ref: RefObject<HTMLElement | null>) {
   }, [ref]);
 }
 
-/**
- * 操作流程顶上的步骤条。流程确实是一步接一步的，所以带编号。
- * 步骤多的时候只写当前这一步的名字，其余只留编号，免得挤成省略号。
- */
+/** 流程走到哪一步：一步一段，走过的和正在走的填满。 */
 export function Stepper({ steps, current }: { steps: string[]; current: number }) {
-  const brief = steps.length > 5;
   return (
-    <ol className="flex items-center gap-1.5 border-b border-line px-6 py-3">
+    <ol className="steps">
       {steps.map((s, i) => (
-        <li key={s} title={s} aria-current={i === current ? "step" : undefined} className={cx("flex items-center gap-1.5", i === current ? "shrink-0" : "min-w-0")}>
-          {i > 0 && <span aria-hidden className={cx("h-px w-3 shrink-0", i <= current ? "bg-fg-2" : "bg-line-strong")} />}
-          <span
-            className={cx(
-              "num grid size-5 shrink-0 place-items-center rounded-full text-[0.7rem]",
-              i < current ? "bg-ok/20 text-ok" : i === current ? "bg-fg text-ink" : "bg-line text-fg-3",
-            )}
-          >
-            {i < current ? <Check size={12} /> : i + 1}
-          </span>
-          <span className={cx("truncate text-sm", i === current ? "font-medium text-fg" : brief ? "sr-only" : "text-fg-3")}>{s}</span>
+        <li key={s} data-reached={i <= current || undefined} aria-current={i === current ? "step" : undefined} className={i === current ? "font-semibold" : "text-fg-2"}>
+          {s}
         </li>
       ))}
     </ol>
+  );
+}
+
+function CloseButton({ onClick, disabled }: { onClick: () => void; disabled?: boolean }) {
+  const m = useM();
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      disabled={disabled}
+      aria-label={m.common.close}
+      className="-mr-2 grid size-9 shrink-0 place-items-center rounded-control text-fg-2 hover:bg-line hover:text-fg disabled:opacity-30"
+    >
+      <X size={20} />
+    </button>
   );
 }
 
@@ -144,12 +199,14 @@ export function Modal({
   /** 正在签名时不让关。 */
   locked?: boolean;
 }) {
-  const m = useM();
   const titleId = useId();
   const box = useRef<HTMLDivElement>(null);
-  useEscape(() => !locked && layers[layers.length - 1] === box.current && onClose());
+  const scroll = useRef<HTMLDivElement>(null);
+  useEscape(box, () => !locked && onClose());
   useFocusTrap(box);
   useEffect(() => {
+    // 每一步都从头看起，不停在上一步滚到的地方。
+    scroll.current?.scrollTo(0, 0);
     (box.current?.querySelector<HTMLElement>("input:not([disabled]):not([type=checkbox]), textarea:not([disabled]), [data-autofocus]") ?? box.current)?.focus();
   }, [step]);
   return (
@@ -160,38 +217,78 @@ export function Modal({
         aria-modal
         aria-labelledby={titleId}
         tabIndex={-1}
-        className={cx(
-          "animate-modal-in flex max-h-full w-full flex-col overflow-hidden rounded-panel border border-line-strong bg-surface shadow-panel outline-none",
-          wide ? "max-w-3xl" : "max-w-xl",
-        )}
+        data-wide={wide || undefined}
+        className="sheet animate-modal-in flex max-h-full flex-col overflow-hidden rounded-control border border-line-strong shadow-panel outline-none"
       >
-        <header className="flex items-center justify-between gap-4 px-6 pt-5 pb-4">
-          <h2 id={titleId} className="text-lg font-semibold tracking-tight">
+        <header className="flex items-start justify-between gap-4 px-7 pt-6 pb-4">
+          <h2 id={titleId} className="heading t-2 pt-0.5">
             {title}
           </h2>
-          <button
-            type="button"
-            onClick={onClose}
-            disabled={locked}
-            aria-label={m.common.close}
-            className="grid size-8 place-items-center rounded-control text-fg-2 hover:bg-line hover:text-fg disabled:opacity-30"
-          >
-            <X size={18} />
-          </button>
+          <CloseButton onClick={onClose} disabled={locked} />
         </header>
-        {steps && steps.length > 1 && <Stepper steps={steps} current={step} />}
-        <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5">{children}</div>
-        {footer && <footer className="flex items-center justify-end gap-2.5 border-t border-line px-6 py-4">{footer}</footer>}
+        {steps && steps.length > 1 && (
+          <div className="px-7 pt-1 pb-2">
+            <Stepper steps={steps} current={step} />
+          </div>
+        )}
+        <div ref={scroll} className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto px-7 pt-3 pb-6">
+          <div className="sheet-body">{children}</div>
+        </div>
+        {footer && <footer className="flex flex-wrap items-center justify-end gap-3 border-t border-line-strong px-7 py-4">{footer}</footer>}
       </div>
     </div>
   );
 }
 
+/** 内容多的流程不用弹窗，占整页。里面的分法与弹窗相同：步骤（只有一两步的不列）、内容、底部的按钮。 */
+export function PageFrame({
+  title,
+  actions,
+  steps,
+  step,
+  children,
+  footer,
+}: {
+  title: string;
+  /** 标题右边的按钮，放对这一页内容做的事。 */
+  actions?: ReactNode;
+  steps?: string[];
+  step: number;
+  children: ReactNode;
+  footer?: ReactNode;
+}) {
+  const box = useRef<HTMLDivElement>(null);
+  const seen = useRef(step);
+  useEffect(() => {
+    if (seen.current === step) return;
+    seen.current = step;
+    // 换了一步，从头看起。
+    box.current?.closest("main")?.scrollTo(0, 0);
+    (box.current?.querySelector<HTMLElement>("[data-autofocus]") ?? box.current)?.focus({ preventScroll: true });
+  }, [step]);
+  return (
+    <>
+      <PageHead title={title}>{actions}</PageHead>
+      <div ref={box} tabIndex={-1} className="section outline-none">
+        {steps && <Stepper steps={steps} current={step} />}
+        <div className={cx("mb-7", steps && "mt-7")}>{children}</div>
+        {/* 按钮和上面右边那一列对齐。 */}
+        {footer && (
+          <footer className="part">
+            <span />
+            <div className="flex flex-wrap items-center gap-3">{footer}</div>
+          </footer>
+        )}
+      </div>
+    </>
+  );
+}
+
 /** 从右侧滑出的详情抽屉。 */
 export function Drawer({ title, onClose, children, wide = false }: { title: ReactNode; onClose: () => void; children: ReactNode; wide?: boolean }) {
-  const m = useM();
+  const titleId = useId();
   const box = useRef<HTMLElement>(null);
-  useEscape(() => layers[layers.length - 1] === box.current && onClose());
+  useEscape(box, onClose);
   useFocusTrap(box);
   return (
     <div className="fixed inset-0 z-30 flex justify-end bg-[#060c14]/55" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
@@ -199,31 +296,51 @@ export function Drawer({ title, onClose, children, wide = false }: { title: Reac
         ref={box}
         role="dialog"
         aria-modal
+        aria-labelledby={titleId}
         tabIndex={-1}
-        className={cx("animate-drawer-in flex h-full w-full flex-col border-l border-line-strong bg-surface shadow-panel outline-none", wide ? "max-w-2xl" : "max-w-md")}
+        data-wide={wide || undefined}
+        className="sheet sheet-side animate-drawer-in flex h-full flex-col border-l border-line-strong shadow-panel outline-none"
       >
-        <header className="flex items-center justify-between gap-4 border-b border-line px-6 py-4">
-          <h2 className="min-w-0 text-lg font-semibold tracking-tight">{title}</h2>
-          <button type="button" onClick={onClose} aria-label={m.common.close} className="grid size-8 shrink-0 place-items-center rounded-control text-fg-2 hover:bg-line hover:text-fg">
-            <X size={18} />
-          </button>
+        <header className="flex items-start justify-between gap-4 px-7 pt-6 pb-4">
+          <h2 id={titleId} className="heading t-2 min-w-0 pt-0.5">
+            {title}
+          </h2>
+          <CloseButton onClick={onClose} />
         </header>
-        <div className="min-h-0 flex-1 overflow-y-auto">{children}</div>
+        <div className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto px-7 pt-1 pb-7">
+          <div className="sheet-body grid gap-7">{children}</div>
+        </div>
       </aside>
     </div>
   );
 }
 
-export function FormField({ label, hint, error, children }: { label: string; hint?: ReactNode; error?: string; children: ReactNode }) {
+export function FormField({
+  label,
+  required = false,
+  hint,
+  error,
+  children,
+}: {
+  label: ReactNode;
+  /** 标一个星号。只在有的必填、有的选填的表单里用。 */
+  required?: boolean;
+  hint?: ReactNode;
+  error?: string;
+  children: ReactNode;
+}) {
   return (
     <label className="block">
-      <span className="mb-1.5 block text-sm text-fg-2">{label}</span>
+      <span className="mb-1.5 block font-medium">
+        {label}
+        {required && (
+          <span aria-hidden className="ml-0.5 text-bad">
+            *
+          </span>
+        )}
+      </span>
       {children}
-      {error ? (
-        <FieldError>{error}</FieldError>
-      ) : (
-        hint && <span className="mt-1.5 block text-sm text-fg-3">{hint}</span>
-      )}
+      {error ? <FieldError>{error}</FieldError> : hint && <span className="mt-1.5 block text-fg-2">{hint}</span>}
     </label>
   );
 }
@@ -231,25 +348,37 @@ export function FormField({ label, hint, error, children }: { label: string; hin
 /** 填错时的说明。带图标，不只靠颜色。 */
 export function FieldError({ children }: { children: ReactNode }) {
   return (
-    <span role="alert" className="mt-1.5 flex items-start gap-1.5 text-sm text-bad">
-      <CircleAlert aria-hidden size={14} className="mt-[0.2em] shrink-0" />
+    <span role="alert" className="mt-1.5 flex items-start gap-1.5 text-[0.95rem] text-bad">
+      <CircleAlert aria-hidden size={15} className="mt-[0.28em] shrink-0" />
       <span className="min-w-0">{children}</span>
     </span>
   );
 }
 
-/** 一段提示。tone 决定颜色。 */
-export function Notice({ tone = "info", children }: { tone?: "info" | "warn" | "bad" | "ok"; children: ReactNode }) {
+/** 一段提示。平常的说明就是一段字，要人留意的才加底色和边框。 */
+export function Notice({ tone = "info", action, children }: { tone?: "info" | "warn" | "bad" | "ok"; action?: ReactNode; children: ReactNode }) {
+  if (tone === "info") {
+    return (
+      <div role="note" className="text-fg-2">
+        {children}
+      </div>
+    );
+  }
   const style = {
-    info: "border-line bg-sunken text-fg-2",
-    warn: "border-warn/35 bg-warn/10 text-fg",
-    bad: "border-bad/40 bg-bad/10 text-fg",
-    ok: "border-ok/35 bg-ok/10 text-fg",
+    warn: "border-warn/35 bg-warn/10",
+    bad: "border-bad/40 bg-bad/10",
+    ok: "border-ok/35 bg-ok/10",
   }[tone];
   return (
-    <div role={tone === "bad" ? "alert" : "note"} className={cx("flex gap-2.5 rounded-control border px-3.5 py-2.5 text-sm leading-relaxed", style)}>
-      {(tone === "warn" || tone === "bad") && <CircleAlert aria-hidden size={16} className={cx("mt-0.5 shrink-0", tone === "bad" ? "text-bad" : "text-warn")} />}
-      <div className="min-w-0 flex-1">{children}</div>
+    <div
+      role={tone === "bad" ? "alert" : "note"}
+      className={cx("flex flex-wrap items-center justify-between gap-x-6 gap-y-3 rounded-control border px-4 py-3", style)}
+    >
+      <div className="flex min-w-[min(100%,16rem)] flex-1 gap-3">
+        {tone !== "ok" && <CircleAlert aria-hidden size={18} className={cx("mt-[0.25em] shrink-0", tone === "bad" ? "text-bad" : "text-warn")} />}
+        <div className="min-w-0 flex-1">{children}</div>
+      </div>
+      {action}
     </div>
   );
 }
@@ -329,12 +458,17 @@ export function RecipientInput({
   onChange,
   exclude,
   label,
+  required = false,
+  missing,
 }: {
   value: string;
   onChange: (v: string) => void;
   /** 不该出现的地址（通常是自己）。 */
   exclude?: string;
   label: string;
+  required?: boolean;
+  /** 没填时的说明。给了才显示。 */
+  missing?: string;
 }) {
   const m = useM();
   const { t, accounts } = useWallet();
@@ -351,45 +485,43 @@ export function RecipientInput({
     <div className="grid gap-3">
       <FormField
         label={label}
-        error={v && !valid ? m.common.addressFormat : valid && v === exclude ? m.kit.selfAddress : undefined}
+        required={required}
+        error={v && !valid ? m.common.addressFormat : valid && v === exclude ? m.kit.selfAddress : !v ? missing : undefined}
       >
         <textarea
           data-single-line
+          data-field="recipient"
           value={value}
           onChange={(e) => onChange(e.target.value.replace(/\s+/g, ""))}
           rows={2}
           spellCheck={false}
-          aria-invalid={!!v && !valid}
+          aria-invalid={v ? !valid : !!missing}
+          aria-required={required}
           placeholder={m.common.addressPlaceholder}
-          className="input resize-none font-mono text-[0.84rem] break-all"
+          className="input resize-none font-mono text-[0.86em] break-all"
         />
       </FormField>
       {valid && v !== exclude && (!known || !known.verified) && (
         <Notice tone="warn">{known ? m.kit.notVerified(known.label) : m.kit.notInBook}</Notice>
       )}
       {options.length > 0 && (
-        <ul className="max-h-44 divide-y divide-line overflow-y-auto rounded-control border border-line">
+        <ul className="picker">
           {options.map((o) => (
             <li key={o.address}>
-              <button
-                type="button"
-                onClick={() => onChange(o.address)}
-                aria-pressed={o.address === v}
-                className={cx("flex w-full items-center gap-2.5 px-3 py-2 text-left text-sm hover:bg-line/60", o.address === v && "bg-line/60")}
-              >
+              <button type="button" onClick={() => onChange(o.address)} aria-pressed={o.address === v}>
                 <Identicon value={o.address} />
                 <span className="min-w-0 flex-1 truncate">{o.label}</span>
                 {o.own ? (
                   <span className="rounded-chip bg-line px-1.5 py-px text-xs text-fg-2">{m.common.own}</span>
                 ) : o.verified ? (
-                  <span className="inline-flex items-center gap-1 text-xs text-fg-2">
-                    <BadgeCheck size={13} className="text-ok" />
+                  <span className="inline-flex items-center gap-1 text-sm text-fg-2">
+                    <BadgeCheck size={14} className="text-ok" />
                     {m.common.verified}
                   </span>
                 ) : (
-                  <span className="text-xs text-warn">{m.common.unverified}</span>
+                  <span className="text-sm text-warn">{m.common.unverified}</span>
                 )}
-                <span className="font-mono text-[0.8rem] text-fg-3">{shortHash(o.address, 6, 4)}</span>
+                <span className="font-mono text-[0.86em] text-fg-2">{shortHash(o.address, 6, 4)}</span>
               </button>
             </li>
           ))}
@@ -402,16 +534,16 @@ export function RecipientInput({
 export function Toasts() {
   const { toasts } = useWallet();
   return (
-    <div aria-live="polite" className="pointer-events-none fixed right-5 bottom-5 z-50 grid w-80 gap-2">
+    <div aria-live="polite" className="pointer-events-none fixed right-5 bottom-5 z-50 grid w-88 gap-2">
       {toasts.map((x) => (
         <div
           key={x.id}
           className={cx(
-            "animate-fade-in pointer-events-auto flex items-start gap-2 rounded-control border bg-raised px-3.5 py-2.5 text-sm shadow-panel",
+            "animate-fade-in pointer-events-auto flex items-start gap-2.5 rounded-control border bg-raised px-4 py-3 shadow-panel",
             x.tone === "ok" ? "border-ok/40" : x.tone === "bad" ? "border-bad/50" : "border-line-strong",
           )}
         >
-          {x.tone === "bad" && <CircleAlert aria-hidden size={15} className="mt-[0.2em] shrink-0 text-bad" />}
+          {x.tone === "bad" && <CircleAlert aria-hidden size={17} className="mt-[0.28em] shrink-0 text-bad" />}
           <span className="min-w-0 break-words">{x.text}</span>
         </div>
       ))}

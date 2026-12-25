@@ -23,22 +23,22 @@ export function ReceiveModal({ onClose }: { onClose: () => void }) {
         </button>
       }
     >
-      <div className="grid gap-5 sm:grid-cols-[auto_1fr] sm:items-center">
+      <div className="grid grid-cols-[auto_1fr] items-center gap-7">
         {/* 二维码固定白底黑码，深色主题下也一样，这样别的设备才扫得出来。 */}
         <div className="w-fit rounded-control bg-white p-3">
           <QRCodeSVG value={me.address} size={168} level="M" bgColor="#ffffff" fgColor="#132337" />
         </div>
         <div className="min-w-0">
-          <p className="text-sm text-fg-2">{m.receive.of(me.name)}</p>
+          <p className="font-semibold">{m.receive.of(me.name)}</p>
           <AddressBlock address={me.address} className="mt-1.5" />
-          <button type="button" className="btn btn-sm mt-3" onClick={() => void copyText(me.address).then(() => toast("ok", m.receive.copied), () => toast("bad", m.receive.copyFailed))}>
-            <Copy size={14} />
+          <button type="button" className="btn btn-sm mt-4" onClick={() => void copyText(me.address).then(() => toast("ok", m.receive.copied), () => toast("bad", m.receive.copyFailed))}>
+            <Copy size={16} />
             {m.common.copyAddress}
           </button>
         </div>
       </div>
       {acct.data && !acct.data.registered && (
-        <div className="mt-5">
+        <div className="mt-6">
           <Notice tone="warn">
             {m.receive.needRegister}
             <button type="button" className="link ml-1.5" onClick={() => openModal({ kind: "register" })}>

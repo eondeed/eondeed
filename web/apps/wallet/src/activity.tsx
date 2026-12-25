@@ -1,14 +1,14 @@
 // 活动：本钱包提交过的交易。
 import { formatBytes, formatInt, formatTime, timeAgo, txTypeLabel, type TxType } from "@eondeed/sdk";
-import { cx, EmptyState, Field, Fields, HashText, SigAlgList, SizeBar, StatusPill, TierBadge, type Tone } from "@eondeed/ui";
+import { HashText, SigAlgList, SizeBar, StatusPill, TierBadge, type Tone } from "@eondeed/ui";
 import { ArrowRightLeft, ArrowUpRight, CircleCheckBig, ExternalLink, FilePlus2, KeyRound } from "lucide-react";
 import type { ComponentType } from "react";
 import { useM } from "./i18n";
-import { Drawer, Money, Notice, pickText, Who } from "./kit";
+import { Drawer, Empty, Field, Fields, Money, Notice, pickText, Who } from "./kit";
 import { useExplorer, useOverlay } from "./overlay";
 import type { Activity, ActivityStatus, TxKind } from "./types";
 
-const ICON: Record<TxKind, ComponentType<{ size?: number }>> = {
+const ICON: Record<TxKind, ComponentType<{ size?: number; className?: string }>> = {
   register: KeyRound,
   pay: ArrowUpRight,
   issue: FilePlus2,
@@ -18,47 +18,59 @@ const ICON: Record<TxKind, ComponentType<{ size?: number }>> = {
 
 const TONE: Record<ActivityStatus, Tone> = { pending: "warn", confirmed: "ok", rejected: "bad", unknown: "off" };
 
+const kindLabel = (kind: TxKind) => txTypeLabel(kind.toUpperCase() as TxType);
+
 export function ActivityList({ items, now, empty }: { items: Activity[]; now: number; empty?: string }) {
   const m = useM();
   const { openDrawer } = useOverlay();
-  if (items.length === 0) {
-    return <EmptyState title={empty ?? m.activity.empty} />;
-  }
+  if (items.length === 0) return <Empty title={empty ?? m.activity.empty} />;
+  const none = <span className="text-fg-3">—</span>;
   return (
-    <ul className="divide-y divide-line">
-      {items.map((a) => {
-        const I = ICON[a.kind];
-        return (
-          <li key={a.txid}>
-            <button
-              type="button"
-              onClick={() => openDrawer({ kind: "activity", item: a })}
-              className="flex w-full items-center gap-3.5 px-5 py-3 text-left hover:bg-line/50"
-            >
-              <span className={cx("grid size-9 shrink-0 place-items-center rounded-full bg-line", a.status === "rejected" ? "text-bad" : "text-fg-2")}>
-                <I size={16} />
-              </span>
-              <span className="min-w-0 flex-1">
-                <span className="flex min-w-0 items-center gap-2">
-                  <span className="shrink-0">{m.activity.verb[a.kind]}</span>
-                  {a.to && <Who address={a.to} className="min-w-0" />}
-                </span>
-                <span className="mt-0.5 flex items-center gap-3 text-sm text-fg-3">
-                  <span title={formatTime(a.time_ms)}>{timeAgo(a.time_ms, now)}</span>
-                  {a.status !== "confirmed" && <StatusPill tone={TONE[a.status]}>{m.activity.status[a.status]}</StatusPill>}
-                </span>
-              </span>
-              <span className="shrink-0 text-right">
-                {a.amount ? <Money value={a.amount} className="font-medium" /> : a.tier ? <TierBadge tier={a.tier} /> : null}
-                <span className="mt-0.5 block text-sm text-fg-3">
-                  {m.common.fee} <Money value={a.fee} unit={false} />
-                </span>
-              </span>
-            </button>
-          </li>
-        );
-      })}
-    </ul>
+    <div className="list-wrap">
+      <table className="list">
+        <caption className="sr-only">{m.accounts.activity}</caption>
+        <thead>
+          <tr>
+            <th scope="col">{m.flow.op}</th>
+            <th scope="col">{m.activity.party}</th>
+            <th scope="col">{m.activity.what}</th>
+            <th scope="col" className="minor">
+              {m.common.fee}
+            </th>
+            <th scope="col">{m.assets.status}</th>
+            <th scope="col">{m.activity.time}</th>
+          </tr>
+        </thead>
+        <tbody>
+          {items.map((a) => {
+            const I = ICON[a.kind];
+            return (
+              <tr key={a.txid} onClick={() => openDrawer({ kind: "activity", item: a })}>
+                <td>
+                  <span className="inline-flex items-center gap-2.5 whitespace-nowrap">
+                    <I size={17} className="text-fg-2" />
+                    <button type="button" className="link">
+                      {kindLabel(a.kind)}
+                    </button>
+                  </span>
+                </td>
+                <td>{a.to ? <Who address={a.to} brief className="max-w-[max(13rem,26cqi)]" /> : none}</td>
+                <td className="whitespace-nowrap">{a.amount ? <Money value={a.amount} className="font-semibold" /> : a.tier ? <TierBadge tier={a.tier} /> : none}</td>
+                <td className="minor">
+                  <Money value={a.fee} unit={false} className="text-fg-2" />
+                </td>
+                <td>
+                  <StatusPill tone={TONE[a.status]}>{m.activity.status[a.status]}</StatusPill>
+                </td>
+                <td className="whitespace-nowrap text-fg-2" title={formatTime(a.time_ms)}>
+                  {timeAgo(a.time_ms, now)}
+                </td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </div>
   );
 }
 
@@ -67,11 +79,11 @@ export function ActivityDrawer({ item: a, onClose }: { item: Activity; onClose: 
   const { openDrawer } = useOverlay();
   const explore = useExplorer();
   return (
-    <Drawer title={txTypeLabel(a.kind.toUpperCase() as TxType)} onClose={onClose}>
-      <div className="grid gap-4 p-6">
+    <Drawer title={kindLabel(a.kind)} onClose={onClose}>
+      <div className="grid gap-4">
         <div className="flex items-center justify-between gap-3">
           <StatusPill tone={TONE[a.status]}>{m.activity.status[a.status]}</StatusPill>
-          <span className="text-sm text-fg-2">{formatTime(a.time_ms)}</span>
+          <span className="num text-fg-2">{formatTime(a.time_ms)}</span>
         </div>
         {a.error && (
           <Notice tone="bad">
@@ -80,7 +92,7 @@ export function ActivityDrawer({ item: a, onClose }: { item: Activity; onClose: 
         )}
         {a.status === "unknown" && <Notice tone="warn">{m.activity.unknownNote}</Notice>}
       </div>
-      <Fields className="border-y border-line">
+      <Fields>
         <Field label={m.activity.txid}>
           <HashText value={a.txid} head={12} tail={10} />
         </Field>
@@ -124,12 +136,10 @@ export function ActivityDrawer({ item: a, onClose }: { item: Activity; onClose: 
         ) : null}
       </Fields>
       {a.status !== "rejected" && (
-        <div className="p-6">
-          <button type="button" className="btn" onClick={() => explore(`/tx/${a.txid}`)}>
-            <ExternalLink size={15} />
-            {m.common.viewInExplorer}
-          </button>
-        </div>
+        <button type="button" className="btn w-fit" onClick={() => explore(`/tx/${a.txid}`)}>
+          <ExternalLink size={17} />
+          {m.common.viewInExplorer}
+        </button>
       )}
     </Drawer>
   );

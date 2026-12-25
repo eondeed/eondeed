@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "界面收后台转来的事件；窗口没有系统标题栏，所以再加两项：按住顶部拖动窗口、双击顶部放大。调用钱包后台、选文件、开浏览器都走外壳自己定义的四个命令，不给别的权限。",
+  "description": "界面收后台转来的事件；窗口没有系统标题栏，所以再加两项：按住顶部拖动窗口、双击顶部放大。调用钱包后台、选文件、开浏览器都走外壳自己定义的六个命令，不给别的权限。",
   "windows": ["main"],
   "permissions": [
     "core:event:allow-listen",

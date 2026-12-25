@@ -6,8 +6,9 @@ import { useQueryClient } from "@tanstack/react-query";
 import { Check, CircleCheckBig, CircleX, ExternalLink, LoaderCircle } from "lucide-react";
 import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { useM } from "./i18n";
-import { errorText, Modal, Money, Notice, Who } from "./kit";
-import { useExplorer } from "./overlay";
+import { errorText, Field, Fields, Modal, Money, Notice, PageFrame, Who } from "./kit";
+import { useExplorer, useOverlay } from "./overlay";
+import { ReceiptView } from "./receiptview";
 import { useWallet } from "./store";
 import type { Activity, Confirmation, Preview, ProgressEvent, Sent, TxRequest, WalletError } from "./types";
 
@@ -16,6 +17,10 @@ export interface FormStep {
   body: ReactNode;
   /** 这一步填完了，可以继续。 */
   ready: boolean;
+  /** 点“继续”时再检查一次。返回 false 就留在这一步，由这一步自己指出哪里不对。 */
+  check?: () => boolean;
+  /** 放在按钮那一行另一头的次要操作。 */
+  aside?: ReactNode;
 }
 
 type Phase = "form" | "summary" | "signing" | "done" | "failed";
@@ -25,18 +30,27 @@ export function TxWizard({
   formSteps = [],
   request,
   onClose,
+  warning,
   summaryNote,
   doneNote,
+  onSent,
+  page = false,
 }: {
   title: string;
   formSteps?: FormStep[];
   /** 按当前填的内容组出请求。 */
   request: () => TxRequest;
   onClose: () => void;
-  /** 摘要页上额外的提醒。 */
+  /** 签之前一定要看到的警告，放在摘要最前面，窗口再矮也不用滚动。 */
+  warning?: string;
+  /** 摘要后面的补充说明。 */
   summaryNote?: ReactNode;
   /** 交易被节点接受之后显示的补充说明。 */
   doneNote?: (sent: Sent) => ReactNode;
+  /** 交易被节点接受之后调用一次，哪怕这时已经离开了这个流程。 */
+  onSent?: () => void;
+  /** 占整页，不用弹窗。 */
+  page?: boolean;
 }) {
   const m = useM();
   const { t, on, toast } = useWallet();
@@ -97,13 +111,22 @@ export function TxWizard({
     [on, sent],
   );
 
+  // 签名时不能走开，不然看不到结果。
+  const { setBusy: holdNav } = useOverlay();
+  const hold = page && phase === "signing";
+  useEffect(() => {
+    holdNav(hold);
+    return () => holdNav(false);
+  }, [hold, holdNav]);
+
   async function sign() {
     setPhase("signing");
     setStage("signing");
     setSignMs(null);
     setError(null);
     try {
-      const res = await t.call("tx.send", request(), { onRequestId: (id) => (requestId.current = id) });
+      const res = await t.call("tx.send", { ...request(), doc_hash: preview?.doc_hash }, { onRequestId: (id) => (requestId.current = id) });
+      onSent?.();
       setSent(res);
       setPhase("done");
     } catch (e) {
@@ -129,8 +152,12 @@ export function TxWizard({
   if (phase === "form") {
     const cur = formSteps[formAt]!;
     const last = formAt === formSteps.length - 1;
-    const next = () => (last ? void review() : (setError(null), setFormAt(formAt + 1)));
-    // 在输入框里按回车等于点“继续”。输入法正在选字时的回车不算。
+    const next = () => {
+      if (cur.check && !cur.check()) return;
+      if (last) void review();
+      else (setError(null), setFormAt(formAt + 1));
+    };
+    // 在输入框里按回车等于点“继续”。整页的表单项目多，回车不提交。输入法正在选字时的回车不算。
     const onEnter = (e: KeyboardEvent<HTMLDivElement>) => {
       if (e.key !== "Enter" || e.shiftKey || e.nativeEvent.isComposing || e.keyCode === 229) return;
       const el = e.target as HTMLElement;
@@ -142,7 +169,7 @@ export function TxWizard({
       if (cur.ready && !busy) next();
     };
     body = (
-      <div className="grid gap-4" onKeyDown={onEnter}>
+      <div className="grid gap-5" onKeyDown={page ? undefined : onEnter}>
         {cur.body}
         {error && <Notice tone="bad">{errorText(error)}</Notice>}
       </div>
@@ -162,27 +189,31 @@ export function TxWizard({
         >
           {busy ? m.flow.checking : m.common.next}
         </button>
+        {cur.aside && <span className="ml-auto">{cur.aside}</span>}
       </>
     );
   } else if (phase === "summary") {
+    const blocked = !preview || !preview.enough || (unresolved.length > 0 && !ack);
     body = preview ? (
-      <div className="grid gap-4">
+      <div className="grid gap-6">
         {unresolved.length > 0 && <Unresolved items={unresolved} ack={ack} onAck={setAck} />}
-        <Summary p={preview} />
-        {summaryNote}
-        {preview.omits_required_sig && (
-          <Notice tone="warn">{m.flow.omits}</Notice>
-        )}
         {!preview.enough && (
           <Notice tone="bad">
             {m.flow.notEnough(<Money value={preview.total} />, <Money value={preview.balance} />)}
           </Notice>
         )}
+        {preview.omits_required_sig && (
+          <Notice tone="warn">{m.flow.omits}</Notice>
+        )}
+        {warning && <Notice tone="warn">{warning}</Notice>}
+        <Summary p={preview} />
+        {preview.document !== undefined && <ReceiptView doc={preview.document} files={preview.files} />}
+        {summaryNote}
       </div>
     ) : error ? (
       <Notice tone="bad">{errorText(error)}</Notice>
     ) : (
-      <p className="py-10 text-center text-fg-2">{m.flow.fetching}</p>
+      <p className="py-6 text-fg-2">{m.flow.fetching}</p>
     );
     footer = (
       <>
@@ -195,53 +226,53 @@ export function TxWizard({
             {m.common.cancel}
           </button>
         )}
-        <button type="button" className="btn btn-primary" disabled={!preview || !preview.enough || (unresolved.length > 0 && !ack)} onClick={() => void sign()}>
+        <button type="button" className="btn btn-primary" disabled={blocked} onClick={() => void sign()}>
           {m.flow.signAndSubmit}
         </button>
+        {/* 整页的摘要很长，按钮为什么是灰的，原因在最上面。 */}
+        {page && preview && blocked && (
+          <button type="button" className="link text-fg-2" onClick={() => document.querySelector("main")?.scrollTo({ top: 0, behavior: "smooth" })}>
+            {m.flow.seeNotice}
+          </button>
+        )}
       </>
     );
   } else if (phase === "signing") {
     body = preview && <SignProgress sigs={preview.sigs.map((s) => s.alg)} stage={stage} signMs={signMs} />;
   } else if (phase === "done" && sent) {
     body = (
-      <div className="grid gap-4">
-        <div className="flex items-start gap-3">
-          {confirmed ? (
-            <CircleCheckBig aria-hidden size={28} className="mt-0.5 shrink-0 text-ok" />
-          ) : (
-            <LoaderCircle aria-hidden size={28} className="mt-0.5 shrink-0 animate-spin text-fg-2" />
-          )}
-          <div>
-            <p className="text-lg font-medium">{confirmed ? m.flow.confirmed : m.flow.waiting}</p>
-            <p className="mt-0.5 text-sm text-fg-2">
-              {confirmed ? m.flow.confirmedAt(confirmed.height ?? 0) : m.flow.canClose}
-            </p>
-          </div>
-        </div>
-        <dl className="grid gap-2.5 rounded-control border border-line bg-sunken p-4 text-sm">
-          <Row label={m.flow.txid}>
+      <div className="grid gap-6">
+        <Outcome
+          icon={
+            confirmed ? <CircleCheckBig aria-hidden size={30} className="text-ok" /> : <LoaderCircle aria-hidden size={30} className="animate-spin text-fg-2" />
+          }
+          title={confirmed ? m.flow.confirmed : m.flow.waiting}
+          text={confirmed ? m.flow.confirmedAt(confirmed.height ?? 0) : page ? m.flow.canLeave : m.flow.canClose}
+        />
+        <Fields>
+          <Field label={m.flow.txid}>
             <HashText value={sent.txid} head={14} tail={10} />
-          </Row>
+          </Field>
           {sent.asset_id && (
-            <Row label={m.flow.assetId}>
+            <Field label={m.flow.assetId}>
               <HashText value={sent.asset_id} head={14} tail={10} />
-            </Row>
+            </Field>
           )}
-          <Row label={m.flow.size}>
+          <Field label={m.flow.size}>
             <span className="num">{formatBytes(sent.size)}</span>
-            <span className="ml-2 text-fg-3">{m.flow.signTook(sent.sign_ms)}</span>
-          </Row>
-          <Row label={m.common.fee}>
+            <span className="ml-3 text-fg-2">{m.flow.signTook(sent.sign_ms)}</span>
+          </Field>
+          <Field label={m.common.fee}>
             <Money value={sent.fee} />
-          </Row>
-        </dl>
+          </Field>
+        </Fields>
         {doneNote?.(sent)}
       </div>
     );
     footer = (
       <>
         <button type="button" className="btn" onClick={() => explorer(`/tx/${sent.txid}`)}>
-          <ExternalLink size={15} />
+          <ExternalLink size={17} />
           {m.common.viewInExplorer}
         </button>
         <button type="button" className="btn btn-primary" data-autofocus onClick={close}>
@@ -252,18 +283,12 @@ export function TxWizard({
   } else {
     const rejected = error?.code === "rejected";
     body = (
-      <div className="grid gap-4">
-        <div className="flex items-start gap-3">
-          <CircleX aria-hidden size={28} className="mt-0.5 shrink-0 text-bad" />
-          <div>
-            <p className="text-lg font-medium">
-              {rejected ? m.flow.rejected : error?.code === "uncertain" ? m.flow.uncertain : m.flow.notSent}
-            </p>
-            <p className="mt-0.5 text-sm text-fg-2">
-              {rejected ? m.flow.rejectedText : error?.code === "uncertain" ? m.flow.uncertainText : m.flow.notSentText}
-            </p>
-          </div>
-        </div>
+      <div className="grid gap-6">
+        <Outcome
+          icon={<CircleX aria-hidden size={30} className="text-bad" />}
+          title={rejected ? m.flow.rejected : error?.code === "uncertain" ? m.flow.uncertain : m.flow.notSent}
+          text={rejected ? m.flow.rejectedText : error?.code === "uncertain" ? m.flow.uncertainText : m.flow.notSentText}
+        />
         <Notice tone="bad">
           <span className="selectable">{errorText(error)}</span>
         </Notice>
@@ -272,7 +297,8 @@ export function TxWizard({
     footer = (
       <>
         {error?.code !== "uncertain" && (
-          <button type="button" className="btn" onClick={() => (setError(null), setPhase(preview ? "summary" : "form"))}>
+          // 摘要重新取：没签成，可能正是因为序号、余额或附件在这期间变了。
+          <button type="button" className="btn" onClick={() => (setPreview(null), setPhase("summary"), void review())}>
             {m.flow.revise}
           </button>
         )}
@@ -283,6 +309,13 @@ export function TxWizard({
     );
   }
 
+  if (page) {
+    return (
+      <PageFrame title={title} steps={steps} step={at} footer={footer}>
+        {body}
+      </PageFrame>
+    );
+  }
   return (
     <Modal title={title} onClose={close} steps={steps} step={at} footer={footer} locked={phase === "signing"}>
       {body}
@@ -298,7 +331,7 @@ function Unresolved({ items, ack, onAck }: { items: Activity[]; ack: boolean; on
   const m = useM();
   return (
     <Notice tone="warn">
-      <p className="font-medium">{m.flow.earlier(items.length)}</p>
+      <p className="font-semibold">{m.flow.earlier(items.length)}</p>
       <ul className="mt-2 grid gap-2.5">
         {items.map((a) => (
           <li key={a.txid}>
@@ -314,19 +347,23 @@ function Unresolved({ items, ack, onAck }: { items: Activity[]; ack: boolean; on
           </li>
         ))}
       </ul>
-      <label className="mt-3 flex items-start gap-2.5 border-t border-warn/25 pt-2.5">
-        <input type="checkbox" checked={ack} onChange={(e) => onAck(e.target.checked)} className="mt-1 size-4 shrink-0 accent-[var(--text)]" />
+      <label className="mt-3.5 flex items-start gap-3 border-t border-warn/25 pt-3">
+        <input type="checkbox" checked={ack} onChange={(e) => onAck(e.target.checked)} className="mt-[0.3em] size-4 shrink-0 accent-[var(--text)]" />
         <span>{m.flow.earlierAck}</span>
       </label>
     </Notice>
   );
 }
 
-function Row({ label, children }: { label: string; children: ReactNode }) {
+/** 结果：图标、一句话的结论、一句说明。 */
+function Outcome({ icon, title, text }: { icon: ReactNode; title: string; text: string }) {
   return (
-    <div className="grid grid-cols-[7rem_1fr] items-baseline gap-3">
-      <dt className="text-fg-2">{label}</dt>
-      <dd className="min-w-0">{children}</dd>
+    <div className="flex items-start gap-3.5">
+      <span className="mt-px shrink-0">{icon}</span>
+      <div className="min-w-0">
+        <p className="heading t-2">{title}</p>
+        <p className="mt-1.5 text-fg-2">{text}</p>
+      </div>
     </div>
   );
 }
@@ -336,65 +373,64 @@ export function Summary({ p }: { p: Preview }) {
   const m = useM();
   const algs = p.sigs.map((s) => s.alg);
   return (
-    <dl className="grid gap-3 text-[0.95rem]">
-      <Row label={m.flow.op}>
-        <span className="font-medium">{txTypeLabel(p.type)}</span>
-      </Row>
-      <Row label={m.flow.account}>
+    <Fields>
+      <Field label={m.flow.op}>
+        <span className="font-semibold">{txTypeLabel(p.type)}</span>
+      </Field>
+      <Field label={m.flow.account}>
         <Who address={p.sender} className="max-w-full flex-wrap" />
-      </Row>
+      </Field>
       {p.to && (
-        <Row label={p.kind === "pay" ? m.flow.payee : p.kind === "issue" ? m.flow.holder : m.flow.transferee}>
+        <Field label={p.kind === "pay" ? m.flow.payee : p.kind === "issue" ? m.flow.holder : m.flow.transferee}>
           <Who address={p.to} className="max-w-full flex-wrap" />
-        </Row>
+        </Field>
       )}
       {p.amount && (
-        <Row label={m.flow.amount}>
-          <Money value={p.amount} className="text-lg font-medium" />
-        </Row>
+        <Field label={m.flow.amount}>
+          <Money value={p.amount} className="heading t-3" />
+        </Field>
       )}
       {p.asset_id && (
-        <Row label={m.flow.asset}>
+        <Field label={m.flow.asset}>
           <span className="inline-flex flex-wrap items-center gap-x-3 gap-y-1">
             <HashText value={p.asset_id} head={10} tail={8} />
             {p.tier && <TierBadge tier={p.tier} />}
           </span>
-        </Row>
+        </Field>
       )}
       {p.retention_days !== undefined && p.retention_days > 0 && (
-        <Row label={m.flow.retention}>
+        <Field label={m.flow.retention}>
           <span className="num">{m.flow.days(p.retention_days)}</span>
-          <span className="ml-2 text-fg-3">{m.flow.about(retentionLabel(p.retention_days))}</span>
-        </Row>
+          <span className="ml-3 text-fg-2">{m.flow.about(retentionLabel(p.retention_days))}</span>
+        </Field>
       )}
       {p.asset_version !== undefined && (
-        <Row label={m.flow.version}>
+        <Field label={m.flow.version}>
           <span className="num">{m.flow.versionChange(p.asset_version, p.asset_version + 1)}</span>
-        </Row>
+        </Field>
       )}
-      <div className="my-1 border-t border-line" />
-      <Row label={m.flow.sigs}>
+      <Field label={m.flow.sigs}>
         <ul className="grid gap-1">
           {p.sigs.map((s) => (
             <li key={s.alg} className="flex items-baseline gap-2">
               <span aria-hidden className={cx("size-2 shrink-0 rounded-full", s.alg === "ML-DSA-44" ? "bg-mldsa" : "bg-slhdsa")} />
               <span>{sigAlg(s.alg).short}</span>
-              <span className="num text-fg-3">{formatBytes(s.bytes)}</span>
+              <span className="num text-fg-2">{formatBytes(s.bytes)}</span>
             </li>
           ))}
         </ul>
-      </Row>
-      <Row label={m.flow.txSize}>
+      </Field>
+      <Field label={m.flow.txSize}>
         <div className="max-w-xs">
           <span className="num">{formatBytes(p.size)}</span>
           <SizeBar size={p.size} sigAlgs={algs} max={13_200} className="mt-1.5" />
         </div>
-      </Row>
-      <Row label={m.common.fee}>
+      </Field>
+      <Field label={m.common.fee}>
         <Money value={p.fee} />
-        <span className="ml-2 text-sm text-fg-3">{m.flow.feeNote}</span>
-      </Row>
-    </dl>
+        <span className="ml-3 text-fg-2">{m.flow.feeNote}</span>
+      </Field>
+    </Fields>
   );
 }
 
@@ -423,25 +459,25 @@ export function SignProgress({ sigs, stage, signMs }: { sigs: string[]; stage: P
     { key: "submit", label: m.flow.submitToNode, state: submitting },
   ];
   return (
-    <div className="py-2">
-      <ol className="grid gap-2">
+    <div>
+      <ol className="divide-y divide-line-strong border-y border-line-strong">
         {rows.map((r) => (
-          <li key={r.key} className="flex items-center gap-3 rounded-control border border-line bg-sunken px-4 py-3">
+          <li key={r.key} className="flex items-center gap-3.5 py-3.5">
             <span className="grid size-6 shrink-0 place-items-center">
               {r.state === "done" ? (
-                <Check size={18} className="text-ok" />
+                <Check size={20} className="text-ok" />
               ) : r.state === "doing" ? (
-                <LoaderCircle size={18} className="animate-spin text-fg" />
+                <LoaderCircle size={20} className="animate-spin" />
               ) : (
                 <span className="size-2 rounded-full bg-line-strong" />
               )}
             </span>
-            <span className={cx("flex-1", r.state === "todo" && "text-fg-3")}>{r.label}</span>
-            {r.note && <span className="text-sm text-fg-3">{r.note}</span>}
+            <span className={cx("flex-1", r.state === "todo" ? "text-fg-2" : "font-medium")}>{r.label}</span>
+            {r.note && <span className="text-fg-2">{r.note}</span>}
           </li>
         ))}
       </ol>
-      <p className="mt-3 h-5 text-sm text-fg-3" aria-live="polite">
+      <p className="mt-4 min-h-6 text-fg-2" aria-live="polite">
         {signMs !== null ? m.flow.signed(signMs) : sigs.length > 1 ? m.flow.slowSig : ""}
       </p>
     </div>

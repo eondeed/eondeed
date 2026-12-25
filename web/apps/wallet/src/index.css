@@ -1,5 +1,33 @@
 @import "@eondeed/ui/styles.css";
 
+/*
+ * 版式和官网、区块浏览器一致：不套卡片，靠分隔线和整条换底色分区，标题用粗体大字，字段一行一条线。
+ * 字号基准、标题字和字段行取自浏览器的 index.css（它又取自官网），改的时候三边一起改。
+ * 钱包左边多一列导航，标题按剩下的宽度比浏览器再收小一档。
+ */
+
+/* 标题字：Noto Sans SC 粗体，和官网、浏览器的标题同一款，只裁出词典里用到的字（scripts/heading-font.mjs）。 */
+@font-face {
+  font-family: "EonDeed Heading";
+  src: url("./fonts/heading.woff2") format("woff2");
+  font-weight: 700;
+  font-display: swap;
+  unicode-range: U+3000-303F, U+4E00-9FFF, U+FF00-FFEF;
+}
+
+:root {
+  --side: 15rem;
+  /* 欢迎页和新建账户左边那一栏。 */
+  --split: 24rem;
+  --pad: clamp(1.75rem, 3.4vw, 5.5rem);
+  /* 整条换的底色，和色块的底色。色块放在换过底色的地方时，反过来用深一层的。 */
+  --band: var(--surface);
+  --tile: var(--band);
+}
+[data-theme="light"] {
+  --band: var(--sunken);
+}
+
 /* 桌面应用：整窗不滚动，各区域自己滚。文字默认不可选，数据处再放开。 */
 html,
 body,
@@ -9,6 +37,15 @@ body,
 }
 
 @layer base {
+  /* 字号跟着窗口走：1240×820 时约 16px，1920×1080 时约 19px，矮窗口上收小一些。 */
+  html {
+    font-size: clamp(100%, min(0.42vw + 70%, 2.05svh), 160%);
+    line-height: 1.6;
+  }
+  p,
+  dd {
+    text-wrap: pretty;
+  }
   * {
     scrollbar-width: thin;
     scrollbar-color: var(--line-strong) transparent;
@@ -35,16 +72,44 @@ body,
 }
 
 @layer components {
+  .heading {
+    font-family: "IBM Plex Sans Variable", "EonDeed Heading", var(--font-sans);
+    font-weight: 700;
+    line-height: 1.15;
+  }
+  :lang(en) .heading {
+    letter-spacing: -0.025em;
+    line-height: 1.08;
+  }
+  .t-1 {
+    font-size: clamp(2rem, 2.9vw, 4.4rem);
+  }
+  :lang(en) .t-1 {
+    font-size: clamp(1.85rem, 2.65vw, 4rem);
+  }
+  .t-2 {
+    font-size: clamp(1.4rem, 1.7vw, 2.5rem);
+  }
+  .t-3 {
+    font-size: clamp(1.125rem, 1.3vw, 1.9rem);
+    line-height: 1.3;
+  }
+  .lede {
+    max-width: 44rem;
+    color: var(--text-2);
+    font-size: 1.0625rem;
+  }
+
   .btn {
     display: inline-flex;
-    height: 2.5rem;
+    min-height: 2.75rem;
     align-items: center;
     justify-content: center;
-    gap: 0.5rem;
-    border-radius: var(--radius-control);
+    gap: 0.55rem;
     border: 1px solid var(--line-strong);
-    padding: 0 1rem;
-    font-size: 0.93rem;
+    border-radius: var(--radius-control);
+    padding-inline: 1.25rem;
+    font-weight: 600;
     white-space: nowrap;
     transition:
       background-color 120ms,
@@ -61,61 +126,74 @@ body,
     border-color: transparent;
     background: var(--text);
     color: var(--ink);
-    font-weight: 500;
   }
   .btn-primary:hover:not(:disabled) {
-    background: var(--text);
-    opacity: 0.88;
+    background: color-mix(in srgb, var(--text) 85%, transparent);
   }
   .btn-primary:disabled {
     background: var(--line-strong);
     color: var(--text-2);
     opacity: 1;
   }
-  /* 一整块底色。深色下靠明暗分层，不画边框；浅色下底色差别小，补一道细边。 */
-  .card {
-    border-radius: var(--radius-panel);
-    border: 1px solid transparent;
-    background: var(--surface);
-  }
-  [data-theme="light"] .card {
-    border-color: var(--line);
-  }
   .btn-lg {
-    height: 3rem;
-    padding: 0 1.25rem;
-    font-size: 1rem;
+    min-height: 3.4rem;
+    gap: 0.75rem;
+    padding-inline: 1.75rem;
+    font-size: 1.075rem;
+  }
+  .btn-sm {
+    min-height: 2.25rem;
+    padding-inline: 0.95rem;
+    font-size: 0.95rem;
   }
   .btn-danger {
     border-color: color-mix(in srgb, var(--bad) 55%, transparent);
     color: var(--bad);
   }
-  .btn-sm {
-    height: 2rem;
-    padding: 0 0.75rem;
-    font-size: 0.875rem;
+  /* 只有图标的按钮，和官网、浏览器顶栏上切换主题的那个一样。 */
+  .icon-btn {
+    display: grid;
+    width: 2.25rem;
+    height: 2.25rem;
+    flex: none;
+    place-items: center;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-control);
+    color: var(--text-2);
+    transition:
+      border-color 120ms,
+      color 120ms;
+  }
+  .icon-btn:hover:not(:disabled),
+  .icon-btn[aria-current="page"] {
+    border-color: var(--line-strong);
+    color: var(--text);
   }
 
   .input {
-    height: 2.5rem;
     width: 100%;
+    height: 2.75rem;
+    border: 1px solid var(--line-strong);
     border-radius: var(--radius-control);
-    border: 1px solid var(--line);
     background: var(--sunken);
-    padding: 0 0.75rem;
-    font-size: 0.93rem;
+    padding: 0 1rem;
   }
   textarea.input {
     display: block;
     height: auto;
-    padding: 0.6rem 0.75rem;
+    padding: 0.65rem 1rem;
     line-height: 1.5;
+  }
+  .input-lg {
+    height: 3.4rem;
+    padding-inline: 1.25rem;
+    font-size: 1.075rem;
   }
   .input::placeholder {
     color: var(--text-3);
   }
-  .input:hover {
-    border-color: var(--line-strong);
+  .input:hover:not(:disabled) {
+    border-color: color-mix(in srgb, var(--text) 32%, transparent);
   }
   /* 正在输入的框只把边框提亮，不另画外框。 */
   .input:focus {
@@ -125,11 +203,11 @@ body,
   /* 下拉选择：用系统的列表，只换外观。 */
   .select {
     appearance: none;
-    padding-right: 2.25rem;
+    padding-right: 2.5rem;
     background-image: linear-gradient(45deg, transparent 50%, var(--text-2) 50%), linear-gradient(-45deg, transparent 50%, var(--text-2) 50%);
     background-position:
-      right 1.2rem center,
-      right 0.9rem center;
+      right 1.35rem center,
+      right 1.05rem center;
     background-size: 0.32rem 0.32rem;
     background-repeat: no-repeat;
   }
@@ -140,6 +218,333 @@ body,
   .input[aria-invalid="true"] {
     border-color: var(--bad);
   }
+  /* 日期没填时，系统 WebKit 拿今天的日期当占位，看着像已经填了。没在填的时候就空着。 */
+  .input[data-empty]:not(:focus-within)::-webkit-datetime-edit {
+    opacity: 0;
+  }
+  .section-band .input {
+    background-color: var(--ink);
+  }
+
+  /* 填色的块，不描边，和官网首屏的区块一样。能点的按下后提亮一层。 */
+  .tile {
+    min-width: 0;
+    border-radius: var(--radius-control);
+    background: var(--tile);
+    padding: 1.1rem 1.25rem;
+    text-align: left;
+  }
+  button.tile {
+    transition: background-color 120ms;
+  }
+  button.tile:hover,
+  .tile[aria-current="true"],
+  .tile[aria-pressed="true"] {
+    background: color-mix(in srgb, var(--text) 14%, var(--tile));
+  }
+  /* 贴在滚动区里，焦点框往里画，不被切掉。 */
+  button.tile:focus-visible {
+    outline-offset: -2px;
+  }
+}
+
+/* 左边一列导航。当前项和官网、浏览器顶栏的一样，用一道 3px 的线标出来，压在分界线上。 */
+.side {
+  display: flex;
+  width: var(--side);
+  flex: none;
+  flex-direction: column;
+  border-right: 1px solid var(--line-strong);
+}
+.side-link {
+  position: relative;
+  display: flex;
+  width: 100%;
+  align-items: center;
+  gap: 0.9rem;
+  padding: 0.6rem 1.5rem;
+  color: var(--text-2);
+  font-weight: 500;
+  text-align: left;
+  transition: color 120ms;
+}
+.side-link:hover,
+.side-link[aria-current="page"] {
+  color: var(--text);
+}
+.side-link[aria-current="page"]::after {
+  content: "";
+  position: absolute;
+  top: 0.4rem;
+  right: -2px;
+  bottom: 0.4rem;
+  width: 3px;
+  background: var(--text);
+}
+.side-link:focus-visible,
+.side-account:focus-visible {
+  outline-offset: -2px;
+}
+.side-account {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.9rem 1.25rem 1rem 1.5rem;
+  text-align: left;
+  transition: background-color 120ms;
+}
+.side-account:hover {
+  background: var(--line);
+}
+
+/* 一页：标题，然后一段接一段。最后一段换了底色的话，一直铺到窗口底。 */
+.page {
+  display: flex;
+  width: calc(100vw - var(--side));
+  min-height: 100%;
+  flex-direction: column;
+}
+.page-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem 2rem;
+  padding: 1rem var(--pad) 0;
+}
+.section {
+  padding: clamp(1.75rem, 4svh, 3.5rem) var(--pad);
+}
+.section-band {
+  --tile: var(--ink);
+  background: var(--band);
+}
+.page > .section-band:last-child {
+  flex: 1;
+}
+.section-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem 2rem;
+  margin-bottom: 1.25rem;
+}
+
+/*
+ * 弹窗和抽屉的底，--w 是它的宽。里面滚动的内容按 --w 定宽，滚动条占的是右边的留白：
+ * 出不出滚动条，分隔线都和标题、步骤对齐。页面的宽也是这样定的。
+ */
+.sheet {
+  --tile: var(--sunken);
+  --w: min(36rem, 100vw - 3rem);
+  width: var(--w);
+  background: var(--surface);
+}
+.sheet[data-wide] {
+  --w: min(48rem, 100vw - 3rem);
+}
+.sheet-side {
+  --w: min(32rem, 100vw);
+}
+.sheet-side[data-wide] {
+  --w: min(44rem, 100vw);
+}
+.sheet-body {
+  width: calc(var(--w) - 3.5rem - 2px);
+}
+
+/* 名称在左、值在右，一行一条线，和浏览器的详情页一样。弹窗和抽屉里窄，名称那一列收一收。 */
+.fields > div {
+  display: grid;
+  grid-template-columns: minmax(10rem, 17%) minmax(0, 1fr);
+  align-items: baseline;
+  gap: 0.2rem 2rem;
+  border-top: 1px solid var(--line-strong);
+  padding: 0.85rem 0;
+}
+.fields > div > dt {
+  color: var(--text-2);
+}
+.sheet .fields > div,
+.part .fields > div {
+  grid-template-columns: minmax(8rem, 28%) minmax(0, 1fr);
+}
+.sheet .fields > div {
+  column-gap: 1.25rem;
+  padding: 0.55rem 0;
+}
+/* 右边是开关、按钮组这类控件的行。 */
+.fields-controls > div {
+  align-items: center;
+}
+
+/* 表单和资料的一节：小标题在左，内容在右，一节一条线。弹窗里窄，标题排到上面。 */
+.part {
+  display: grid;
+  grid-template-columns: minmax(10rem, 17%) minmax(0, 1fr);
+  gap: 0.9rem 2rem;
+  border-top: 1px solid var(--line-strong);
+  padding: 1.75rem 0;
+}
+.part > :last-child {
+  max-width: 56rem;
+}
+.sheet .part {
+  grid-template-columns: minmax(0, 1fr);
+  padding: 1.25rem 0;
+}
+.part:last-child {
+  padding-bottom: 0;
+}
+/* 节里的字段：头一行不再画线，节的边线已经有了。 */
+.part .fields > div {
+  border-color: var(--line);
+  padding: 0.6rem 0;
+}
+.part .fields > div:first-child {
+  border-top: 0;
+  padding-top: 0;
+}
+.part .fields > div:last-child {
+  padding-bottom: 0;
+}
+
+/* 列表，一行一条线，和浏览器的表格一样。带 onClick 的整行都能点，行里的按钮给键盘用。 */
+.list-wrap {
+  container-type: inline-size;
+}
+.list {
+  width: 100%;
+  /* 不用 collapse：合并边框时系统 WebKit 会把半透明的线画两遍，深浅不一。 */
+  border-collapse: separate;
+  border-spacing: 0;
+  text-align: left;
+}
+.list :is(th, td) {
+  border-top: 1px solid var(--line-strong);
+  padding: 0.8rem 0 0.8rem 1.5rem;
+}
+.list :is(th, td):first-child {
+  padding-left: 0;
+}
+.list :is(th, td):last-child:not(:first-child) {
+  text-align: right;
+}
+.list thead :is(th, td) {
+  border-top: 0;
+  padding-top: 0;
+  color: var(--text-2);
+  font-weight: 400;
+  white-space: nowrap;
+}
+.list td > * {
+  vertical-align: middle;
+}
+.list tbody tr:hover .link {
+  text-decoration-color: currentColor;
+}
+/* 窗口窄时先让出次要的列。 */
+@container (max-width: 50rem) {
+  .list .minor {
+    display: none;
+  }
+  .list :is(th, td):not(:first-child) {
+    padding-left: 1rem;
+  }
+}
+
+/* 几件可以做的事，一行一件：名称、说明、按钮。 */
+.tools > li {
+  display: grid;
+  grid-template-columns: minmax(11rem, 27%) minmax(0, 1fr) minmax(7rem, auto);
+  align-items: center;
+  gap: 0.25rem 2rem;
+  border-top: 1px solid var(--line-strong);
+  padding: 1.25rem 0;
+}
+
+/* 挑一个：本机账户、地址簿、有资料包的仓单。太长就在里面滚。 */
+.picker {
+  max-height: 12.5rem;
+  overflow-y: auto;
+  border-block: 1px solid var(--line-strong);
+}
+/* 整页上只有这一张清单，可以高一些。 */
+.picker[data-tall] {
+  max-height: max(12.5rem, 45svh);
+}
+.picker > li + li {
+  border-top: 1px solid var(--line);
+}
+.picker button {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.6rem 0.75rem;
+  text-align: left;
+  transition: background-color 120ms;
+}
+.picker button:hover,
+.picker button[aria-pressed="true"] {
+  background: var(--line);
+}
+.picker button:focus-visible {
+  outline-offset: -2px;
+}
+
+/* 流程走到哪一步：一段一步，和浏览器首屏“下一个区块”的进度同一种画法。 */
+.steps {
+  display: grid;
+  grid-auto-columns: minmax(0, 1fr);
+  grid-auto-flow: column;
+  gap: 0.4rem;
+}
+.steps > li::before {
+  content: "";
+  display: block;
+  height: 6px;
+  margin-bottom: 0.5rem;
+  background: var(--line-strong);
+  transition: background-color 200ms;
+}
+.steps > li[data-reached]::before {
+  background: var(--text);
+}
+
+/* 总览开头：余额是全页最大的字，位数越多字越小，总是一行放得下。 */
+.hero {
+  padding: 1.25rem var(--pad) clamp(1.5rem, 3.5svh, 3rem);
+}
+.hero-amount {
+  margin: 0.5rem 0 0.9rem -0.04em;
+  font-size: min(5.25rem, 13svh, (100vw - var(--side) - 2 * var(--pad)) / (var(--chars) * 0.62));
+  letter-spacing: -0.045em;
+  line-height: 1;
+}
+.hero-amount small {
+  color: var(--text-2);
+  font-size: 0.42em;
+  letter-spacing: 0;
+}
+
+/* 一张仓单。底边是每笔要带的签名，按字节分段：双签多出来的那一段是朱红。 */
+.receipt-tile {
+  position: relative;
+  display: grid;
+  width: 100%;
+  gap: 1rem;
+  overflow: hidden;
+  padding-bottom: 1.6rem;
+}
+.receipt-tile-bytes {
+  position: absolute;
+  inset: auto 0 0;
+  display: flex;
+  height: 6px;
+  background: var(--line);
 }
 
 @keyframes drawer-in {
@@ -177,7 +582,7 @@ body,
   place-items: center;
   overflow: hidden;
   background: var(--sunken);
-  font-size: min(calc((100vw - 386px) / 50), calc(100vh / 46));
+  font-size: min(calc((100vw - var(--split)) / 50), calc(100vh / 46));
 }
 [data-theme="light"] .receipt-scene {
   --shade: 0.13;

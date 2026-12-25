@@ -24,6 +24,20 @@ logo 用 `@eondeed/ui` 的 `Mark`（只有图形）和 `Logo`（横版，中文�
 
 钱包图标改 `apps/wallet/src-tauri/icons/source.svg`，再用 `pnpm --filter @eondeed/wallet exec tauri icon src-tauri/icons/source.svg` 重新生成。它会多生成手机和 Windows 商店用的尺寸，仓库里只留 `tauri.conf.json` 列出的几个。
 
+## 版式
+
+钱包的版式和区块浏览器一致：不套卡片，靠 1px 的横线和整条换底色分区；标题用粗体大字；字段是名称在左、值在右，一行一条线；填色的块不描边；字号跟着窗口走。规则写在各应用的 `src/index.css` 里，改字号基准、标题字或字段行时两边一起改。
+
+钱包里内容多的流程（签发仓单、核验资料包）占一整页，弹窗只放几步就完的操作。签之前一定要看到的警告放在摘要最前面。
+
+钱包窗口用的是系统 WebKit（和 Safari 同一个），改完要在那里看一遍，有些差别在 Chrome 里看不出来：合并边框的表格会把半透明的线画两遍，没填的日期框会显示今天的日期。
+
+中文标题用 Noto Sans SC 粗体，和 logo 里的“恒契链”同一款字，只裁出词典里用到的字，放在 `src/fonts/heading.woff2`。钱包的词典里有了新的字，`src/fonts/heading.test.ts` 会列出缺哪些，这时重新裁一次。需要 `pip install fonttools brotli` 和 Noto Sans SC 的可变字体：
+
+```bash
+pnpm --filter @eondeed/wallet font <字体文件.ttf>
+```
+
 ## 中英文
 
 界面文字都在词典里：两个应用各有 `src/i18n/zh.tsx` 和 `en.tsx`，共用包在 `src/text.ts`。英文的类型取自中文，漏译一条类型检查就过不去；词典以外写了中文，`apps/wallet/src/language.test.ts` 会失败。
@@ -77,7 +91,7 @@ go run ./cmd/rwascan --rpc http://127.0.0.1:8545 --static web/apps/explorer/dist
 钱包分三层，密钥只在最里面一层：
 
 ```
-界面（WebView）       不能联网，不能读写文件，只能调外壳的四个命令，以及拖动和放大窗口
+界面（WebView）       不能联网，不能读写文件，只能调外壳的六个命令，以及拖动和放大窗口
    ⇅ Tauri IPC
 外壳（Rust）          启动并看管钱包后台，来回转发消息，弹选文件的对话框
    ⇅ 标准输入输出，一行一条 JSON

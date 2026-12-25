@@ -41,21 +41,26 @@ func (a *app) docVerify(args []string) error {
 	proofPath := fs.String("proof", "", "使用已保存的仓单证明文件，不向节点取")
 	show := fs.Bool("show", false, "校验通过后显示资料内容")
 	outPath := fs.String("out", "", "校验通过后把明文资料写入文件")
+	filesDir := fs.String("files-dir", "", "校验通过后把附件存到这个目录")
 	_ = fs.Parse(args)
 	if (*pkgPath == "") == (*plainPath == "") {
 		return errors.New("--package 和 --plain 必须给且只给一个")
+	}
+	if *filesDir != "" && *pkgPath == "" {
+		return errors.New("附件在资料包里，--files-dir 要和 --package 一起用")
 	}
 
 	// 第一步：取得资料和盐。
 	var chainID string
 	var assetID codec.Hash
 	var content *material.Content
+	var pkg *material.Package
 	if *pkgPath != "" {
 		if *as == "" {
 			return errors.New("--as 必填：用哪个账户解密资料包")
 		}
-		pkg, err := material.LoadPackage(*pkgPath)
-		if err != nil {
+		var err error
+		if pkg, err = material.LoadPackage(*pkgPath); err != nil {
 			return err
 		}
 		acc, err := a.loadAccount(*as)
@@ -149,6 +154,26 @@ func (a *app) docVerify(args []string) error {
 		return errors.New("校验失败：资料与链上的承诺不一致，资料被改动过，或者不是签发时的那一份")
 	}
 
+	// 第四步：资料可信之后，用其中登记的 SHA3-384 核对每个附件。
+	var files []material.FileInfo
+	var saved []string
+	unchecked := 0
+	if pkg == nil {
+		// 明文资料里只有附件的清单，没有附件本身。
+		if listed, err := material.ListFiles(content.Doc); err == nil {
+			unchecked = len(listed)
+		}
+	} else {
+		if files, err = pkg.OpenFiles(content, nil); err != nil {
+			return fmt.Errorf("校验失败：%w", err)
+		}
+		if *filesDir != "" {
+			if saved, err = pkg.SaveFiles(content, *filesDir); err != nil {
+				return err
+			}
+		}
+	}
+
 	view := rpc.NewAsset(assetID, proof.Height, rec)
 	docJSON, err := material.ToJSON(content.Doc)
 	if err != nil {
@@ -178,12 +203,30 @@ func (a *app) docVerify(args []string) error {
 		if *show {
 			out["document"] = json.RawMessage(docJSON)
 		}
+		if len(files) > 0 {
+			out["files"] = files
+		}
+		if unchecked > 0 {
+			out["files_unchecked"] = unchecked
+		}
+		if len(saved) > 0 {
+			out["saved_files"] = saved
+		}
 		return a.printJSON(out)
 	}
 	fmt.Println("校验通过：资料与链上的承诺一致")
 	a.printAsset(&view)
 	fmt.Printf("状态根      %s\n", proof.StateRoot)
 	fmt.Printf("状态根来源  %s\n", anchor)
+	for _, f := range files {
+		fmt.Printf("附件        %s（%d 字节，SHA3-384 %s）\n", f.Name, f.Size, f.SHA3)
+	}
+	if unchecked > 0 {
+		fmt.Printf("附件        登记了 %d 个，都没有核对：附件在资料包里，要用 --package 核验\n", unchecked)
+	}
+	for _, path := range saved {
+		fmt.Printf("附件已存到  %s\n", path)
+	}
 	if *outPath != "" {
 		fmt.Printf("明文资料    已写入 %s（含盐，请妥善保管）\n", *outPath)
 	}

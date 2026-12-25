@@ -38,6 +38,15 @@ const (
 //
 // 字符串按原样比较，不做 Unicode 归一化。
 func Canonicalize(jsonDoc []byte) ([]byte, error) {
+	obj, err := parseDoc(jsonDoc)
+	if err != nil {
+		return nil, err
+	}
+	return encodeDoc(obj)
+}
+
+// parseDoc 读出资料最外层的对象。
+func parseDoc(jsonDoc []byte) (map[string]any, error) {
 	dec := json.NewDecoder(bytes.NewReader(jsonDoc))
 	dec.UseNumber()
 	v, err := parseValue(dec, "", 0)
@@ -54,6 +63,10 @@ func Canonicalize(jsonDoc []byte) ([]byte, error) {
 	if !ok {
 		return nil, errors.New("资料的最外层必须是一个 JSON 对象")
 	}
+	return obj, nil
+}
+
+func encodeDoc(obj map[string]any) ([]byte, error) {
 	norm, err := normalize(obj, 0)
 	if err != nil {
 		return nil, err

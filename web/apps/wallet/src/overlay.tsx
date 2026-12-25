@@ -7,13 +7,11 @@ import type { Activity, Contact, WalletAsset } from "./types";
 export type ModalState =
   | { kind: "send"; to?: string }
   | { kind: "receive" }
-  | { kind: "issue" }
   | { kind: "register" }
   | { kind: "transfer"; asset: WalletAsset }
   | { kind: "redeem"; asset: WalletAsset }
   | { kind: "unlock"; name: string }
   | { kind: "create" }
-  | { kind: "verify"; assetId?: string }
   | { kind: "grant"; assetId?: string }
   | { kind: "audit"; assetId?: string }
   | { kind: "proof-check" }
@@ -28,6 +26,9 @@ interface Overlay {
   openDrawer: (d: DrawerState) => void;
   closeModal: () => void;
   closeDrawer: () => void;
+  /** 整页的流程正在签名，这时不让从导航离开。弹窗自己会挡住后面，用不到它。 */
+  busy: boolean;
+  setBusy: (v: boolean) => void;
 }
 
 const Ctx = createContext<Overlay | null>(null);
@@ -35,6 +36,7 @@ const Ctx = createContext<Overlay | null>(null);
 export function OverlayProvider({ children }: { children: ReactNode }) {
   const [modal, setModal] = useState<ModalState | null>(null);
   const [drawer, setDrawer] = useState<DrawerState | null>(null);
+  const [busy, setBusy] = useState(false);
   const value = useMemo<Overlay>(
     () => ({
       modal,
@@ -43,8 +45,10 @@ export function OverlayProvider({ children }: { children: ReactNode }) {
       openDrawer: setDrawer,
       closeModal: () => setModal(null),
       closeDrawer: () => setDrawer(null),
+      busy,
+      setBusy,
     }),
-    [modal, drawer],
+    [modal, drawer, busy],
   );
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
 }

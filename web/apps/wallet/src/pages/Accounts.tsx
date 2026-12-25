@@ -1,11 +1,11 @@
 import { formatBytes } from "@eondeed/sdk";
-import { cx, Field, Fields, HashText, Identicon, Skeleton, StatusPill } from "@eondeed/ui";
+import { cx, HashText, Identicon, Skeleton, StatusPill } from "@eondeed/ui";
 import { useQuery } from "@tanstack/react-query";
 import { Lock, LockOpen, Plus } from "lucide-react";
 import { useState } from "react";
 import { ActivityList } from "../activity";
 import { useM } from "../i18n";
-import { errorText, Money, PageHead, Section } from "../kit";
+import { errorText, Field, Fields, ListSkeleton, Money, PageHead, Section } from "../kit";
 import { useOverlay } from "../overlay";
 import { useActive, useWallet } from "../store";
 import type { KeyEntry } from "../types";
@@ -22,42 +22,32 @@ export function AccountsPage() {
     <>
       <PageHead title={m.accounts.title}>
         <button type="button" className="btn" onClick={() => openModal({ kind: "create" })}>
-          <Plus size={16} />
+          <Plus size={18} />
           {m.nav.newAccount}
         </button>
       </PageHead>
-      <div className="@container">
-      <div className="grid items-start gap-6 @4xl:grid-cols-[16rem_1fr]">
-        <ul className="grid grid-cols-2 gap-1 @4xl:grid-cols-1">
+      <section className="section">
+        <ul className="grid grid-cols-[repeat(auto-fill,minmax(16.5rem,1fr))] gap-3">
           {accounts.map((a) => (
             <li key={a.name}>
-              <button
-                type="button"
-                onClick={() => setPicked(a.name)}
-                aria-current={a.name === current.name}
-                className={cx(
-                  "flex w-full items-center gap-3 rounded-control px-3.5 py-3 text-left",
-                  a.name === current.name ? "bg-line" : "hover:bg-line/50",
-                )}
-              >
-                <Identicon value={a.address} size={28} />
+              <button type="button" onClick={() => setPicked(a.name)} aria-current={a.name === current.name} className="tile flex w-full items-center gap-3.5">
+                <Identicon value={a.address} size={32} />
                 <span className="min-w-0 flex-1">
                   <span className="flex items-center gap-2">
-                    <span className="truncate font-medium">{a.name}</span>
+                    <span className="truncate font-semibold">{a.name}</span>
                     {a.name === me.name && <span className="shrink-0 rounded-chip bg-line px-1.5 py-px text-xs text-fg-2">{m.nav.current}</span>}
                   </span>
-                  <span className="block font-mono text-[0.8rem] text-fg-3">
+                  <span className="block font-mono text-[0.86em] text-fg-2">
                     {a.address.slice(0, 8)}…{a.address.slice(-6)}
                   </span>
                 </span>
-                {a.unlocked ? <LockOpen size={15} className="shrink-0 text-fg-3" aria-label={m.nav.unlocked} /> : <Lock size={15} className="shrink-0 text-fg-3" aria-label={m.nav.locked} />}
+                {a.unlocked ? <LockOpen size={17} className="shrink-0 text-fg-2" aria-label={m.nav.unlocked} /> : <Lock size={17} className="shrink-0 text-fg-2" aria-label={m.nav.locked} />}
               </button>
             </li>
           ))}
         </ul>
-        <AccountDetail key={current.name} a={current} isActive={current.name === me.name} />
-      </div>
-      </div>
+      </section>
+      <AccountDetail key={current.name} a={current} isActive={current.name === me.name} />
     </>
   );
 }
@@ -88,8 +78,9 @@ function AccountDetail({ a, isActive }: { a: KeyEntry; isActive: boolean }) {
   }
 
   return (
-    <div className="grid min-w-0 gap-8">
+    <>
       <Section
+        band
         title={a.name}
         aside={
           <>
@@ -117,19 +108,19 @@ function AccountDetail({ a, isActive }: { a: KeyEntry; isActive: boolean }) {
           <Field label={m.accounts.address}>
             <HashText value={a.address} full className="text-fg" />
           </Field>
-          <Field label={m.accounts.balance}>{acct.data ? <Money value={acct.data.balance} className="text-lg font-medium" /> : <Skeleton className="h-6 w-32" />}</Field>
+          <Field label={m.accounts.balance}>{acct.data ? <Money value={acct.data.balance} className="heading t-3" /> : <Skeleton className="h-6 w-32" />}</Field>
           <Field label={m.accounts.registration}>
             {acct.data ? (
               acct.data.registered ? (
                 <span className="inline-flex flex-wrap items-center gap-x-4">
                   <StatusPill tone="ok">{m.accounts.registered}</StatusPill>
-                  <span className="text-sm text-fg-2">{m.accounts.sentCount(acct.data.nonce)}</span>
+                  <span className="text-fg-2">{m.accounts.sentCount(acct.data.nonce)}</span>
                 </span>
               ) : (
                 <span className="inline-flex flex-wrap items-center gap-x-4 gap-y-1">
                   <StatusPill tone="warn">{m.accounts.notRegistered}</StatusPill>
                   {isActive && (
-                    <button type="button" className="link text-sm" onClick={() => openModal({ kind: "register" })}>
+                    <button type="button" className="link" onClick={() => openModal({ kind: "register" })}>
                       {m.common.registerNow}
                     </button>
                   )}
@@ -141,7 +132,7 @@ function AccountDetail({ a, isActive }: { a: KeyEntry; isActive: boolean }) {
           </Field>
           <Field label={m.accounts.keys}>
             {keys.data ? (
-              <ul className="grid gap-1 text-sm">
+              <ul className="grid gap-1.5">
                 {[
                   { dot: "bg-mldsa", name: "ML-DSA-44", bytes: keys.data.mldsa44_bytes, use: m.accounts.keyUse.mldsa },
                   { dot: "bg-slhdsa", name: "SLH-DSA-128s", bytes: keys.data.slhdsa_sha2_128s_bytes, use: m.accounts.keyUse.slhdsa },
@@ -149,9 +140,9 @@ function AccountDetail({ a, isActive }: { a: KeyEntry; isActive: boolean }) {
                 ].map((k) => (
                   <li key={k.name} className="flex items-baseline gap-2.5">
                     <span aria-hidden className={cx("size-2 shrink-0 rounded-full", k.dot)} />
-                    <span className="w-28 shrink-0">{k.name}</span>
-                    <span className="num w-16 shrink-0 text-fg-2">{formatBytes(k.bytes)}</span>
-                    <span className="text-fg-3">{k.use}</span>
+                    <span className="w-32 shrink-0">{k.name}</span>
+                    <span className="num w-20 shrink-0 text-fg-2">{formatBytes(k.bytes)}</span>
+                    <span className="text-fg-2">{k.use}</span>
                   </li>
                 ))}
               </ul>
@@ -160,13 +151,13 @@ function AccountDetail({ a, isActive }: { a: KeyEntry; isActive: boolean }) {
             )}
           </Field>
           <Field label={m.accounts.file}>
-            <span className="selectable font-mono text-[0.8rem] break-all text-fg-2">{keys.data?.file ?? "…"}</span>
+            <span className="selectable font-mono text-[0.86em] break-all">{keys.data?.file ?? "…"}</span>
           </Field>
         </Fields>
       </Section>
       <Section title={m.accounts.activity}>
-        {activity.data ? <ActivityList items={activity.data} now={now} empty={m.accounts.noActivity} /> : <div className="p-5"><Skeleton className="h-24" /></div>}
+        {activity.data ? <ActivityList items={activity.data} now={now} empty={m.accounts.noActivity} /> : <ListSkeleton />}
       </Section>
-    </div>
+    </>
   );
 }

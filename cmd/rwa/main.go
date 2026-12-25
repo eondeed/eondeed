@@ -74,9 +74,11 @@ func usage() {
 
 仓单:
   asset issue --from <发行人> --holder <名字或地址> --days <存证天数>
-              --doc <资料.json> [--out 资料包] [--tip N] [--wait]
+              --doc <资料.json> [--file 附件]... [--out 资料包] [--tip N] [--wait]
       签发仓单。资料只留在链下：链上写入承诺，资料加密成资料包，
-      授权给发行人和持有人。存证天数达到链的阈值时自动双签
+      授权给发行人和持有人。存证天数达到链的阈值时自动双签。
+      --file 可以给多次：文件的 SHA3-384 写进资料，随承诺签名上链，
+      文件本身加密后放在资料包里
   asset transfer --from <持有人> --id <资产 ID> --to <名字或地址> [--tip N] [--wait]
   asset redeem --from <持有人> --id <资产 ID> [--tip N] [--wait]
   asset show <资产 ID> [--height H]
@@ -88,9 +90,10 @@ func usage() {
 
 资料:
   doc verify --package <资料包> --as <名字> [--height H] [--root <状态根>]
-             [--proof 证明文件] [--show] [--out 明文文件]
+             [--proof 证明文件] [--show] [--out 明文文件] [--files-dir 目录]
   doc verify --plain <明文文件> [--height H] [--root <状态根>] [--proof 证明文件] [--show]
-      解密资料并对照指定高度的链上承诺，改动一个字段即失败
+      解密资料并对照指定高度的链上承诺，改动一个字段即失败。
+      附件逐个核对，--files-dir 把它们存出来
   doc grant --package <资料包> --as <名字> --to <名字或地址> [--out 新资料包]
       把资料包追加授权给另一个账户，例如受让人或审计方
 

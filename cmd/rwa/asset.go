@@ -13,6 +13,7 @@ import (
 	"eondeed/internal/audit"
 	"eondeed/internal/codec"
 	"eondeed/internal/crypto"
+	"eondeed/internal/doctemplate"
 	"eondeed/internal/material"
 	"eondeed/internal/rpc"
 	"eondeed/internal/smt"
@@ -141,6 +142,11 @@ func (a *app) assetIssue(args []string) error {
 	holder := fs.String("holder", "", "初始持有人的账户名或地址")
 	days := fs.Uint("days", 0, "存证天数")
 	docPath := fs.String("doc", "", "仓单资料（JSON 文件）")
+	var filePaths []string
+	fs.Func("file", "随仓单附上的文件，可以给多次", func(p string) error {
+		filePaths = append(filePaths, p)
+		return nil
+	})
 	outPath := fs.String("out", "", "资料包的保存位置，默认在钱包目录的 packages 下")
 	tip := fs.Uint64("tip", 0, "在最低手续费之上多付的数额（最小单位）")
 	wait := fs.Bool("wait", false, "等待交易确认")
@@ -156,7 +162,14 @@ func (a *app) assetIssue(args []string) error {
 	if err != nil {
 		return err
 	}
-	doc, err := material.Canonicalize(raw)
+	if err := doctemplate.Check(raw); err != nil {
+		return fmt.Errorf("仓单资料不合规范：%w", err)
+	}
+	files, err := material.ReadFiles(filePaths)
+	if err != nil {
+		return err
+	}
+	doc, err := material.CanonicalizeWithFiles(raw, files)
 	if err != nil {
 		return err
 	}
@@ -172,6 +185,7 @@ func (a *app) assetIssue(args []string) error {
 	if err != nil {
 		return err
 	}
+	// 附件的 SHA3-384 在资料里，所以换了附件也算不同的请求。
 	// 同一份资料、同一个持有人、同样的天数算同一个请求。上一次发出后结果未知时，
 	// 接着处理那一笔（连同它的资料包），不另造一张仓单。
 	intent := intentOf("issue", holderAddr, *days, codec.Sum("rwa/wallet/intent", doc))
@@ -212,7 +226,7 @@ func (a *app) assetIssue(args []string) error {
 		return err
 	}
 	content := &material.Content{Salt: salt, Doc: doc}
-	pkg, err := material.Seal(ctx.chainID, id, content, recipients...)
+	pkg, err := material.SealWithFiles(ctx.chainID, id, content, files, recipients...)
 	if err != nil {
 		return err
 	}
@@ -240,6 +254,7 @@ func (a *app) assetIssue(args []string) error {
 		field{"retention_days", "存证天数  ", *days},
 		field{"tier", "签名等级  ", tier.String()},
 		field{"commitment", "资料承诺  ", pkg.Commitment},
+		field{"files", "附件个数  ", len(files)},
 		field{"package", "资料包    ", path},
 	)
 	switch {

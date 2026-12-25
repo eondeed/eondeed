@@ -61,10 +61,10 @@ func (s *Service) packagePaths(id codec.Hash) []string {
 	return append(out, more...)
 }
 
-// packageOf 找出与链上承诺相符的那份资料包。没有时返回空。
-func (s *Service) packageOf(id, commitment codec.Hash) (string, *material.Package) {
+// packageOf 找出与链上承诺相符的那份资料包，只读它的开头。没有时返回空。
+func (s *Service) packageOf(id, commitment codec.Hash) (string, *material.Header) {
 	for _, path := range s.packagePaths(id) {
-		if pkg, err := material.LoadPackage(path); err == nil && pkg.AssetID == id && pkg.Commitment == commitment {
+		if pkg, err := material.LoadHeader(path); err == nil && pkg.AssetID == id && pkg.Commitment == commitment {
 			return path, pkg
 		}
 	}

@@ -59,8 +59,19 @@ export interface TxRequest {
   asset_id?: string;
   days?: number;
   doc?: unknown;
+  /** 签发时要附上的文件在本机的位置。 */
+  files?: string[];
+  /** 摘要里给出的 Preview.doc_hash。带上它，附件在确认之后被改动过就不会签名。 */
+  doc_hash?: Hex;
   tip?: number;
   omit_slhdsa?: boolean;
+}
+
+/** 资料里登记的一个附件。 */
+export interface FileInfo {
+  name: string;
+  size: number;
+  sha3_384: Hex;
 }
 
 export interface SigInfo {
@@ -86,6 +97,10 @@ export interface Preview {
   tier?: Tier;
   retention_days?: number;
   dual_sig_min_days: number;
+  /** 签发时将要承诺的整份资料，由后台给出。 */
+  document?: unknown;
+  doc_hash?: Hex;
+  files?: FileInfo[];
   asset_version?: number;
   omits_required_sig?: boolean;
   /** 这个账户之前提交后没有等到答复的交易，status 是现在向节点问到的结果。用户看过之后才能签名。 */
@@ -190,8 +205,11 @@ export interface DocVerifyResult {
   anchor: string;
   anchor_en?: string;
   document: unknown;
+  /** 附件清单，每一个都已经核对过。 */
+  files?: FileInfo[];
   package: string;
   out?: string;
+  saved_files?: string[];
 }
 
 export interface DocGrantResult {
@@ -294,7 +312,7 @@ export interface Methods {
   "asset.history": [{ id: string }, HistoryStep[]];
   "asset.audit": [{ asset_id?: string; file?: string; height?: number; root?: string; out?: string }, AuditResult];
   "doc.verify": [
-    { asset_id?: string; package?: string; as: string; height?: number; root?: string; out?: string },
+    { asset_id?: string; package?: string; as: string; height?: number; root?: string; out?: string; files_dir?: string },
     DocVerifyResult,
   ];
   "doc.grant": [{ asset_id?: string; package?: string; as: string; to: string; out?: string }, DocGrantResult];

@@ -9,6 +9,7 @@ import (
 
 	"eondeed/internal/codec"
 	"eondeed/internal/crypto"
+	"eondeed/internal/doctemplate"
 	"eondeed/internal/material"
 	"eondeed/internal/rpc"
 	"eondeed/internal/types"
@@ -38,6 +39,11 @@ type TxRequest struct {
 	Days uint32 `json:"days,omitempty"`
 	// Doc 是签发时的仓单资料（JSON）。
 	Doc json.RawMessage `json:"doc,omitempty"`
+	// Files 是签发时要附上的文件在本机的位置。
+	Files []string `json:"files,omitempty"`
+	// DocHash 是预览时给出的 Preview.DocHash。发送时带上它，附件在用户确认之后
+	// 又被改动过的话就不会签名。
+	DocHash string `json:"doc_hash,omitempty"`
 	// Tip 是在最低手续费之上多付的数额。
 	Tip uint64 `json:"tip,omitempty"`
 	// OmitSLHDSA 是演示开关：转让、核销时即使仓单要求双签也只带 ML-DSA-44 签名。
@@ -73,6 +79,12 @@ type Preview struct {
 	RetentionDays uint32      `json:"retention_days,omitempty"`
 	// DualSigMinDays 是链的双签阈值，签发时给出，界面用它解释档位。
 	DualSigMinDays uint64 `json:"dual_sig_min_days"`
+	// Document 是签发时将要承诺的整份资料，附件清单已经写在里面。界面照它显示给用户核对，
+	// 而不是照表单里填的显示。
+	Document json.RawMessage `json:"document,omitempty"`
+	DocHash  *codec.Hash     `json:"doc_hash,omitempty"`
+	// Files 是附件清单。
+	Files []material.FileInfo `json:"files,omitempty"`
 	// AssetVersion 是转让、核销作用的资产版本。
 	AssetVersion *uint64 `json:"asset_version,omitempty"`
 	// OmitsRequired 表示这笔交易按演示开关少带了仓单要求的签名，节点应当拒绝。
@@ -101,10 +113,14 @@ type plan struct {
 	assetID *codec.Hash
 	tier    types.SigTier
 	doc     []byte // 规范化后的资料
+	files   []material.File
 	// holderKeys 是签发时持有人的公钥（持有人不是发行人自己时）。
 	holderKeys *types.AccountKeys
 	omits      bool
 }
+
+// docHash 是整份资料的哈希，只用来比对预览和发送的是不是同一份，不上链。
+func docHash(doc []byte) codec.Hash { return codec.Sum("rwa/wallet/doc", doc) }
 
 func (s *Service) plan(req TxRequest) (*plan, error) {
 	entry, err := s.entry(req.From)
@@ -167,9 +183,19 @@ func (s *Service) plan(req TxRequest) (*plan, error) {
 		if len(req.Doc) == 0 {
 			return nil, errf(CodeInvalid, "没有填仓单资料")
 		}
-		doc, err := material.Canonicalize(req.Doc)
+		if err := doctemplate.Check(req.Doc); err != nil {
+			return nil, errf(CodeInvalid, "仓单资料不合规范：%v", err)
+		}
+		files, err := material.ReadFiles(req.Files)
+		if err != nil {
+			return nil, errf(CodeInvalid, "%v", err)
+		}
+		doc, err := material.CanonicalizeWithFiles(req.Doc, files)
 		if err != nil {
 			return nil, errf(CodeInvalid, "仓单资料不合规范：%v", err)
+		}
+		if req.DocHash != "" && req.DocHash != docHash(doc).String() {
+			return nil, errf(CodeInvalid, "确认之后附件有改动，没有签名。请返回重新核对")
 		}
 		holder, err := s.resolve(req.To)
 		if err != nil {
@@ -189,7 +215,7 @@ func (s *Service) plan(req TxRequest) (*plan, error) {
 		}
 		// 资产 ID 由发行人和 Nonce 决定，签名前就能算出。
 		id := types.NewAssetID(p.chainID, entry.Address, nonce)
-		p.to, p.assetID, p.doc = &holder, &id, doc
+		p.to, p.assetID, p.doc, p.files = &holder, &id, doc, files
 		p.tier = types.TierFor(req.Days, p.params.DualSigMinDays)
 		p.body.Type = types.TxIssue
 		// 承诺要到封装资料时才有。它的长度是固定的，估算长度和手续费时用全零代替。
@@ -265,7 +291,7 @@ func (s *Service) plan(req TxRequest) (*plan, error) {
 
 func (p *plan) total() uint64 { return p.fee + p.amount }
 
-func (p *plan) preview() *Preview {
+func (p *plan) preview() (*Preview, error) {
 	out := &Preview{
 		Kind: p.req.Kind, Type: p.body.Type.String(), From: p.entry.Name, Sender: p.entry.Address,
 		To: p.to, Nonce: p.body.Nonce, Fee: Amount(p.fee), Size: p.size,
@@ -284,13 +310,22 @@ func (p *plan) preview() *Preview {
 	}
 	if p.req.Kind == KindIssue {
 		out.RetentionDays = p.req.Days
+		j, err := material.ToJSON(p.doc)
+		if err != nil {
+			return nil, AsError(err)
+		}
+		h := docHash(p.doc)
+		out.Document, out.DocHash = j, &h
+		for _, f := range p.files {
+			out.Files = append(out.Files, f.FileInfo)
+		}
 	}
 	if p.asset != nil {
 		v := p.asset.Version
 		out.AssetVersion = &v
 		out.RetentionDays = p.asset.RetentionDays
 	}
-	return out
+	return out, nil
 }
 
 // PreviewTx 检查一笔交易能不能发，并给出签名之前就能确定的摘要：
@@ -300,7 +335,10 @@ func (s *Service) PreviewTx(req TxRequest) (*Preview, error) {
 	if err != nil {
 		return nil, err
 	}
-	out := p.preview()
+	out, err := p.preview()
+	if err != nil {
+		return nil, err
+	}
 	if out.Unresolved, err = s.unresolved(p); err != nil {
 		return nil, err
 	}
@@ -400,7 +438,7 @@ func (s *Service) SendTx(req TxRequest, progress Progress) (*Sent, error) {
 		if serr != nil {
 			return nil, AsError(serr)
 		}
-		if pkg, err = material.Seal(p.chainID, *p.assetID, &material.Content{Salt: salt, Doc: p.doc}, recipients...); err != nil {
+		if pkg, err = material.SealWithFiles(p.chainID, *p.assetID, &material.Content{Salt: salt, Doc: p.doc}, p.files, recipients...); err != nil {
 			return nil, AsError(err)
 		}
 		tx, err = acc.Issue(p.chainID, nonce, types.IssuePayload{

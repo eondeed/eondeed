@@ -17,8 +17,12 @@ import (
 	"eondeed/internal/types"
 )
 
-// PackageVersion 是资料包格式版本。
-const PackageVersion = 1
+// 资料包的格式版本。没有附件的资料包仍用版本 1，旧版钱包打得开。
+const (
+	PackageVersion = 1
+	// PackageVersionFiles 是带附件的资料包，见 files.go。
+	PackageVersionFiles = 2
+)
 
 const (
 	dekSize   = 32
@@ -56,6 +60,9 @@ type Package struct {
 	Nonce      codec.HexBytes `json:"nonce"`
 	Ciphertext codec.HexBytes `json:"ciphertext"`
 	Recipients []Recipient    `json:"recipients"`
+	// Files 是逐个加密的附件，次序与资料里的附件清单相同。它必须是最后一个字段：
+	// LoadHeader 读到这里就停，列仓单时不用把附件读进来。
+	Files [][]byte `json:"files,omitempty"`
 }
 
 // Content 是资料包里的明文：承诺用的盐和规范化资料。
@@ -63,6 +70,8 @@ type Content struct {
 	_    struct{} `cbor:",toarray"`
 	Salt []byte
 	Doc  []byte
+	// fileKey 是附件的密钥，只有带附件的资料包才有。它单独编码，见 contentWithFiles。
+	fileKey []byte
 }
 
 // RecipientKey 是授权对象的地址和 ML-KEM-768 公钥。
@@ -90,6 +99,10 @@ func newGCM(key []byte) (cipher.AEAD, error) {
 
 // Seal 把盐和规范化资料加密成资料包，授权给 to 里的每个账户。
 func Seal(chainID string, assetID codec.Hash, c *Content, to ...RecipientKey) (*Package, error) {
+	return seal(PackageVersion, chainID, assetID, c, codec.MustMarshal(c), to)
+}
+
+func seal(version int, chainID string, assetID codec.Hash, c *Content, plain []byte, to []RecipientKey) (*Package, error) {
 	if len(c.Salt) != SaltSize {
 		return nil, fmt.Errorf("盐应为 %d 字节，实际 %d", SaltSize, len(c.Salt))
 	}
@@ -100,7 +113,7 @@ func Seal(chainID string, assetID codec.Hash, c *Content, to ...RecipientKey) (*
 		return nil, errors.New("资料包至少要授权给一个账户")
 	}
 	p := &Package{
-		Version:    PackageVersion,
+		Version:    version,
 		ChainID:    chainID,
 		AssetID:    assetID,
 		Commitment: Commitment(assetID, c.Salt, c.Doc),
@@ -119,7 +132,7 @@ func Seal(chainID string, assetID codec.Hash, c *Content, to ...RecipientKey) (*
 		return nil, err
 	}
 	p.Nonce = nonce
-	p.Ciphertext = gcm.Seal(nil, nonce, codec.MustMarshal(c), p.aad())
+	p.Ciphertext = gcm.Seal(nil, nonce, plain, p.aad())
 	for _, r := range to {
 		if err := p.addRecipient(dek, r); err != nil {
 			return nil, err
@@ -176,9 +189,17 @@ func (p *Package) addRecipient(dek []byte, r RecipientKey) error {
 
 // Validate 检查资料包的结构：版本、各字段长度、授权名单不为空且不重复。
 func (p *Package) Validate() error {
-	if p.Version != PackageVersion {
+	switch {
+	case p.Version != PackageVersion && p.Version != PackageVersionFiles:
 		return fmt.Errorf("不支持的资料包版本 %d", p.Version)
+	case (p.Version == PackageVersionFiles) != (len(p.Files) > 0):
+		return errors.New("资料包的附件不全")
 	}
+	return p.validateHeader()
+}
+
+// validateHeader 检查附件以外的部分。
+func (p *Package) validateHeader() error {
 	if len(p.ChainID) == 0 || len(p.ChainID) > types.MaxChainIDLen {
 		return errors.New("资料包的链 ID 无效")
 	}
@@ -241,7 +262,12 @@ func (p *Package) openWith(dek []byte) (*Content, error) {
 		return nil, ErrOpenFailed
 	}
 	var c Content
-	if err := codec.Unmarshal(plain, &c); err != nil {
+	if p.Version == PackageVersionFiles {
+		err = c.unmarshalWithFiles(plain)
+	} else {
+		err = codec.Unmarshal(plain, &c)
+	}
+	if err != nil {
 		return nil, fmt.Errorf("资料包内容格式错误: %w", err)
 	}
 	if len(c.Salt) != SaltSize {
@@ -250,6 +276,15 @@ func (p *Package) openWith(dek []byte) (*Content, error) {
 	// 资料包自己声明的承诺必须与内容相符。它是否等于链上的承诺由调用方核对。
 	if Commitment(p.AssetID, c.Salt, c.Doc) != p.Commitment {
 		return nil, errors.New("资料包的内容与它声明的承诺不符")
+	}
+	if p.Version == PackageVersionFiles {
+		listed, err := ListFiles(c.Doc)
+		if err != nil {
+			return nil, err
+		}
+		if len(listed) != len(p.Files) {
+			return nil, errors.New("资料包里的附件与资料登记的个数不同")
+		}
 	}
 	return &c, nil
 }

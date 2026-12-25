@@ -53,6 +53,23 @@ describe("假后台", () => {
     expect(issuer!.unlocked).toBe(false);
   });
 
+  it("签发带附件：预览给出要承诺的整份资料，附件变了就不签，核验时看到同一份", async () => {
+    const t = createMockTransport();
+    const seen = collect(t);
+    const [issuer, holder] = await t.call("keys.list");
+    await t.call("session.unlock", { name: issuer!.name, password: MOCK_PASSWORD });
+    const req = { kind: "issue" as const, from: issuer!.name, to: holder!.address, days: 365, doc: { 品名: "铜" }, files: ["/a/报告.pdf"] };
+    const pre = await t.call("tx.preview", req);
+    expect(pre.files).toMatchObject([{ name: "报告.pdf" }]);
+    expect(pre.document).toEqual({ 品名: "铜", attachments: pre.files });
+    await expect(t.call("tx.send", { ...req, files: ["/a/别的.pdf"], doc_hash: pre.doc_hash })).rejects.toMatchObject({ code: "invalid" });
+    const sent = await t.call("tx.send", { ...req, doc_hash: pre.doc_hash });
+    await waitFor(() => seen.find((e) => e.event === "tx.confirmed"));
+    const res = await t.call("doc.verify", { asset_id: sent.asset_id, as: issuer!.name, files_dir: "/out" });
+    expect(res.document).toEqual(pre.document);
+    expect(res.saved_files).toEqual(["/out/报告.pdf"]);
+  });
+
   it("没解锁不能签名", async () => {
     const t = createMockTransport();
     const [a, b] = await t.call("keys.list");

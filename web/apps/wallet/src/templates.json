@@ -1,0 +1,86 @@
+[
+  {
+    "id": "eondeed/warehouse-receipt/1",
+    "sections": [
+      {
+        "key": "receipt",
+        "fields": [
+          { "key": "number", "type": "text", "required": true, "max": 64 },
+          { "key": "issue_date", "type": "date", "required": true },
+          { "key": "issue_place", "type": "text", "required": true, "max": 120 },
+          { "key": "contract_date", "type": "date", "required": true },
+          { "key": "contract_no", "type": "text", "max": 64 },
+          { "key": "issued_to", "type": "text", "max": 120 },
+          { "key": "issued_by", "type": "text", "max": 80 }
+        ]
+      },
+      {
+        "key": "operator",
+        "fields": [
+          { "key": "name", "type": "text", "required": true, "max": 120 },
+          { "key": "registration_no", "type": "text", "max": 64 },
+          { "key": "address", "type": "text", "required": true, "max": 240 }
+        ]
+      },
+      {
+        "key": "depositor",
+        "fields": [
+          { "key": "name", "type": "text", "required": true, "max": 120 },
+          { "key": "registration_no", "type": "text", "max": 64 },
+          { "key": "address", "type": "text", "required": true, "max": 240 }
+        ]
+      },
+      {
+        "key": "goods",
+        "fields": [
+          { "key": "name", "type": "text", "required": true, "max": 120 },
+          { "key": "spec", "type": "text", "max": 120 },
+          { "key": "quantity", "type": "decimal", "required": true },
+          { "key": "unit", "type": "choice", "required": true, "options": ["t", "kg", "g", "lb", "oz_troy", "carat", "short_ton", "m3", "l", "bbl", "gal", "bu", "m2", "m", "piece", "pair", "set", "box", "bag", "drum", "roll", "pallet", "container", "head"] },
+          { "key": "quality", "type": "text", "max": 120 },
+          { "key": "packaging", "type": "choice", "options": ["bare", "bundle", "bag", "box", "drum", "pallet", "container", "bulk", "other"] },
+          { "key": "pieces", "type": "integer" },
+          { "key": "metering", "type": "choice", "options": ["weighed", "theoretical", "marked", "counted", "volume"] },
+          { "key": "marks", "type": "text", "max": 240 },
+          { "key": "basis", "type": "choice", "options": ["inspected", "depositor", "sealed"] },
+          { "key": "commingling", "type": "choice", "options": ["separate", "commingled"] },
+          { "key": "origin", "type": "text", "max": 120 },
+          { "key": "code", "type": "text", "max": 64 },
+          { "key": "loss_standard", "type": "text", "max": 240 },
+          { "key": "value", "type": "decimal" },
+          { "key": "currency", "type": "currency", "required": true, "only_with": "value" }
+        ]
+      },
+      {
+        "key": "storage",
+        "fields": [
+          { "key": "address", "type": "text", "required": true, "max": 240 },
+          { "key": "warehouse", "type": "text", "max": 120 },
+          { "key": "location", "type": "text", "max": 120 },
+          { "key": "start_date", "type": "date" },
+          { "key": "end_date", "type": "date", "not_before": "start_date" },
+          { "key": "conditions", "type": "text", "max": 240 },
+          { "key": "fee", "type": "text", "max": 240 }
+        ]
+      },
+      {
+        "key": "insurance",
+        "fields": [
+          { "key": "insurer", "type": "text", "max": 120 },
+          { "key": "policy_no", "type": "text", "max": 64 },
+          { "key": "amount", "type": "decimal" },
+          { "key": "currency", "type": "currency", "required": true, "only_with": "amount" },
+          { "key": "start_date", "type": "date" },
+          { "key": "end_date", "type": "date", "not_before": "start_date" }
+        ]
+      },
+      {
+        "key": "rights",
+        "fields": [
+          { "key": "liens", "type": "text", "max": 500 },
+          { "key": "operator_interest", "type": "text", "max": 500 }
+        ]
+      }
+    ]
+  }
+]

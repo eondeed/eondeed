@@ -71,10 +71,10 @@ export function CreateAccount({
 
   if (created) {
     return (
-      <div className="grid gap-5">
-        {!inModal && <h2 className="text-2xl font-semibold tracking-tight">{m.gate.backupTitle}</h2>}
+      <div className="grid gap-6">
+        {!inModal && <h2 className="heading t-1">{m.gate.backupTitle}</h2>}
         <div>
-          <p className="mb-1.5 text-sm text-fg-2">{created.name}</p>
+          <p className="mb-1.5 font-semibold">{created.name}</p>
           <div className="flex items-start gap-2">
             <AddressBlock address={created.address} />
             <CopyButton value={created.address} label={m.common.copyAddress} />
@@ -84,14 +84,14 @@ export function CreateAccount({
         {backup && (
           <Notice tone="ok">
             <span className="inline-flex items-center gap-1.5">
-              <Check size={15} className="text-ok" />
+              <Check size={18} className="text-ok" />
               {m.gate.backupSaved}
             </span>
-            <span className="selectable mt-0.5 block font-mono text-[0.8rem] break-all">{backup}</span>
+            <span className="selectable mt-0.5 block font-mono text-[0.86em] break-all">{backup}</span>
           </Notice>
         )}
         {error !== null && <Notice tone="bad">{errorText(error)}</Notice>}
-        <div className="grid gap-2.5">
+        <div className="grid gap-3">
           {backup ? (
             <button type="button" className="btn btn-primary btn-lg" onClick={() => onDone(created.name)}>
               {inModal ? m.common.done : m.gate.enter}
@@ -109,9 +109,10 @@ export function CreateAccount({
     );
   }
 
+  const field = cx("input", !inModal && "input-lg");
   return (
-    <form onSubmit={(e) => void create(e)} className="grid gap-4">
-      {!inModal && <h2 className="mb-1 text-2xl font-semibold tracking-tight">{m.gate.createTitle}</h2>}
+    <form onSubmit={(e) => void create(e)} className="grid gap-5">
+      {!inModal && <h2 className="heading t-1 mb-2">{m.gate.createTitle}</h2>}
       <FormField label={m.gate.name} error={name && !nameOk ? m.gate.nameInvalid : taken ? m.gate.nameTaken : undefined}>
         <input
           value={name}
@@ -121,21 +122,21 @@ export function CreateAccount({
           spellCheck={false}
           autoComplete="off"
           placeholder={m.gate.namePlaceholder}
-          className="input"
+          className={field}
         />
       </FormField>
       <FormField label={m.gate.password} error={pw && !pwOk ? m.gate.passwordMin(info.min_password_len) : undefined}>
-        <input type="password" value={pw} onChange={(e) => setPw(e.target.value)} aria-invalid={!!pw && !pwOk} autoComplete="new-password" className="input" />
+        <input type="password" value={pw} onChange={(e) => setPw(e.target.value)} aria-invalid={!!pw && !pwOk} autoComplete="new-password" className={field} />
       </FormField>
       <FormField label={m.gate.passwordAgain} error={pw2 && !same ? m.gate.passwordMismatch : undefined}>
-        <input type="password" value={pw2} onChange={(e) => setPw2(e.target.value)} aria-invalid={!!pw2 && !same} autoComplete="new-password" className="input" />
+        <input type="password" value={pw2} onChange={(e) => setPw2(e.target.value)} aria-invalid={!!pw2 && !same} autoComplete="new-password" className={field} />
       </FormField>
-      <label className="flex items-start gap-2.5 py-1 text-sm">
-        <input type="checkbox" checked={ack} onChange={(e) => setAck(e.target.checked)} className="mt-0.5 size-4 shrink-0 accent-[var(--text)]" />
+      <label className="flex items-start gap-3">
+        <input type="checkbox" checked={ack} onChange={(e) => setAck(e.target.checked)} className="mt-[0.3em] size-4 shrink-0 accent-[var(--text)]" />
         <span>{m.gate.ack}</span>
       </label>
       {error !== null && <Notice tone="bad">{errorText(error)}</Notice>}
-      <div className={inModal ? "flex justify-end gap-2.5" : "grid gap-2.5"}>
+      <div className={inModal ? "mt-1 flex justify-end gap-3" : "mt-1 grid"}>
         {inModal && onCancel && (
           <button type="button" className="btn" onClick={onCancel}>
             {m.common.cancel}
@@ -194,22 +195,22 @@ export function UnlockForm({ name, onDone }: { name: string; onDone?: () => void
           placeholder={m.gate.password}
           autoComplete="current-password"
           autoFocus
-          className="input h-[46px] flex-1"
+          className="input input-lg flex-1"
         />
         <button
           type="submit"
           aria-label={busy ? m.gate.unlocking : m.gate.unlock}
           title={m.gate.unlock}
           disabled={!pw || busy}
-          className="btn btn-primary size-[46px] shrink-0 p-0"
+          className="btn btn-primary size-[3.4rem] shrink-0 p-0"
         >
-          {busy ? <LoaderCircle size={19} className="animate-spin" /> : <ArrowRight size={19} />}
+          {busy ? <LoaderCircle size={22} className="animate-spin" /> : <ArrowRight size={22} />}
         </button>
       </div>
       {error !== null ? (
         <FieldError>{errorText(error)}</FieldError>
       ) : (
-        import.meta.env.VITE_MOCK === "1" && <span className="mt-1.5 block text-sm text-fg-3">{m.gate.mockPassword(MOCK_PASSWORD)}</span>
+        import.meta.env.VITE_MOCK === "1" && <span className="mt-2 block text-fg-2">{m.gate.mockPassword(MOCK_PASSWORD)}</span>
       )}
     </form>
   );
@@ -230,7 +231,7 @@ function Split({ left, children }: { left: ReactNode; children: ReactNode }) {
   return (
     <div className="relative flex h-full">
       <DragStrip />
-      <div className="flex w-[386px] shrink-0 flex-col bg-surface p-10 pt-20">{left}</div>
+      <div className="flex w-(--split) shrink-0 flex-col border-r border-line-strong p-10 pt-20">{left}</div>
       <div className="relative min-w-0 flex-1">{children}</div>
     </div>
   );
@@ -245,25 +246,21 @@ function CreateStage({ onDone, onBack }: { onDone: () => void; onBack: () => voi
       left={
         <>
           <Logo height={42} className="-ml-1 self-start" />
-          <ol className="mt-12 grid">
+          <ol className="mt-12 border-b border-line-strong">
             {m.gate.steps.map((s, i) => (
-              <li key={s} aria-current={i === step ? "step" : undefined} className="relative flex items-center gap-3.5 pb-8 last:pb-0">
-                {i < m.gate.steps.length - 1 && <span aria-hidden className={cx("absolute top-7 bottom-0 left-3.5 w-px", i < step ? "bg-fg-2" : "bg-line-strong")} />}
-                <span
-                  className={cx(
-                    "num grid size-7 shrink-0 place-items-center rounded-full text-sm",
-                    i < step ? "bg-ok/20 text-ok" : i === step ? "bg-fg text-ink" : "border border-line-strong text-fg-3",
-                  )}
-                >
-                  {i < step ? <Check size={15} /> : i + 1}
-                </span>
-                <span className={i === step ? "font-medium" : "text-fg-2"}>{s}</span>
+              <li
+                key={s}
+                aria-current={i === step ? "step" : undefined}
+                className={cx("flex items-center justify-between gap-4 border-t border-line-strong py-4", i === step ? "heading t-3" : "text-fg-2")}
+              >
+                {s}
+                {i < step && <Check aria-hidden size={19} className="text-ok" />}
               </li>
             ))}
           </ol>
           {step === 0 && (
-            <button type="button" className="mt-auto flex w-fit items-center gap-2 text-fg-2 hover:text-fg" onClick={onBack}>
-              <ArrowLeft size={16} />
+            <button type="button" className="btn mt-auto w-fit" onClick={onBack}>
+              <ArrowLeft size={18} />
               {m.gate.back}
             </button>
           )}
@@ -272,7 +269,7 @@ function CreateStage({ onDone, onBack }: { onDone: () => void; onBack: () => voi
     >
       <LangCorner />
       <div className="grid h-full overflow-y-auto px-8 py-16">
-        <div className="m-auto w-full max-w-[400px]">
+        <div className="m-auto w-full max-w-md">
           <CreateAccount onDone={onDone} onCreated={() => setStep(1)} />
         </div>
       </div>
@@ -290,8 +287,8 @@ export function Onboarding({ onDone }: { onDone: () => void }) {
       left={
         <>
           <Logo height={42} className="-ml-1 self-start" />
-          <h1 className="mt-12 text-[2rem] leading-tight font-semibold tracking-tight text-balance">{m.gate.welcomeTitle}</h1>
-          <p className="mt-4 text-fg-2">{m.gate.welcomeText}</p>
+          <h1 className="heading mt-12 text-[2.4rem] text-balance whitespace-pre-line">{m.gate.welcomeTitle}</h1>
+          <p className="lede mt-5 whitespace-pre-line">{m.gate.welcomeText}</p>
           <button type="button" autoFocus className="btn btn-primary btn-lg mt-auto w-full" onClick={() => setStarted(true)}>
             {m.gate.start}
           </button>
@@ -317,17 +314,17 @@ export function Unlock() {
     <div className="relative grid h-full overflow-y-auto">
       <DragStrip />
       <LangCorner />
-      <main className="z-[1] m-auto flex w-[336px] flex-col items-center py-16">
+      <main className="z-[1] m-auto flex w-[23rem] flex-col items-center py-16">
         <Mark size={76} />
-        <h1 className="mt-6 text-2xl font-semibold tracking-tight">{m.gate.welcomeBack}</h1>
+        <h1 className="heading t-1 mt-5">{m.gate.welcomeBack}</h1>
         {accounts.length > 1 ? (
-          <div className="relative mt-6 w-full">
+          <div className="relative mt-8 w-full">
             {current && (
-              <span className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2">
-                <Identicon value={current.address} size={24} />
+              <span className="pointer-events-none absolute top-1/2 left-4 -translate-y-1/2">
+                <Identicon value={current.address} size={26} />
               </span>
             )}
-            <select aria-label={m.gate.account} value={name} onChange={(e) => setName(e.target.value)} className="input select h-[46px] pl-12 font-medium">
+            <select aria-label={m.gate.account} value={name} onChange={(e) => setName(e.target.value)} className="input input-lg select pl-14 font-semibold">
               {accounts.map((a) => (
                 <option key={a.name} value={a.name}>
                   {a.name}
@@ -343,10 +340,10 @@ export function Unlock() {
             </p>
           )
         )}
-        <div className={cx("w-full", accounts.length > 1 ? "mt-2.5" : "mt-6")}>
+        <div className={cx("w-full", accounts.length > 1 ? "mt-3" : "mt-8")}>
           <UnlockForm key={name} name={name} />
         </div>
-        <button type="button" className="mt-8 text-sm text-fg-2 hover:text-fg" onClick={() => setCreating(true)}>
+        <button type="button" className="link mt-9 text-fg-2 hover:text-fg" onClick={() => setCreating(true)}>
           {m.gate.newAccount}
         </button>
       </main>

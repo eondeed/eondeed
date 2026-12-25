@@ -1,10 +1,10 @@
 import { isHash, timeAgo } from "@eondeed/sdk";
-import { CopyButton, EmptyState, Identicon, Skeleton } from "@eondeed/ui";
+import { CopyButton, Identicon } from "@eondeed/ui";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowUpRight, BadgeCheck, Pencil, Plus, Trash2 } from "lucide-react";
 import { useState, type ReactNode } from "react";
 import { useM } from "../i18n";
-import { errorText, FormField, Modal, Notice, PageHead } from "../kit";
+import { Empty, errorText, FormField, ListSkeleton, Modal, Notice, PageHead } from "../kit";
 import { useOverlay } from "../overlay";
 import { useWallet } from "../store";
 import type { Contact } from "../types";
@@ -32,59 +32,85 @@ export function BookPage() {
     <>
       <PageHead title={m.book.title}>
         <button type="button" className="btn btn-primary" onClick={() => openModal({ kind: "contact" })}>
-          <Plus size={16} />
+          <Plus size={18} />
           {m.book.add}
         </button>
       </PageHead>
-      <div className="card overflow-hidden">
+      <section className="section">
         {!book.data ? (
-          <div className="p-5">
-            <Skeleton className="h-24" />
-          </div>
+          <ListSkeleton />
         ) : book.data.length === 0 ? (
-          <EmptyState title={m.book.empty} />
+          <Empty title={m.book.empty} />
         ) : (
-          <ul className="divide-y divide-line">
-            {book.data.map((c) => (
-              <li key={c.address} className="flex items-center gap-3.5 px-5 py-3">
-                <Identicon value={c.address} size={28} />
-                <div className="min-w-0 flex-1">
-                  <p className="flex items-center gap-2">
-                    <span className="truncate font-medium">{c.label}</span>
-                    {c.verified ? (
-                      <span className="inline-flex shrink-0 items-center gap-1 text-sm text-fg-2">
-                        <BadgeCheck size={14} className="text-ok" />
-                        {m.common.verified}
+          <div className="list-wrap">
+            <table className="list">
+              <caption className="sr-only">{m.book.title}</caption>
+              <thead>
+                <tr>
+                  <th scope="col">{m.book.label}</th>
+                  <th scope="col">{m.book.address}</th>
+                  <th scope="col">{m.book.check}</th>
+                  <th scope="col" className="minor">
+                    {m.book.changed}
+                  </th>
+                  <td />
+                </tr>
+              </thead>
+              <tbody>
+                {book.data.map((c) => (
+                  <tr key={c.address}>
+                    <td>
+                      <span className="inline-flex max-w-72 items-center gap-3">
+                        <Identicon value={c.address} size={28} />
+                        <span className="min-w-0">
+                          <span className="block truncate font-semibold">{c.label}</span>
+                          {c.note && (
+                            <span className="block truncate text-fg-2" title={c.note}>
+                              {c.note}
+                            </span>
+                          )}
+                        </span>
                       </span>
-                    ) : (
-                      <span className="shrink-0 text-sm text-warn">{m.common.unverified}</span>
-                    )}
-                  </p>
-                  <p className="mt-0.5 flex items-center gap-1 text-sm text-fg-3">
-                    <span className="font-mono text-[0.8rem]">
-                      {c.address.slice(0, 12)}…{c.address.slice(-10)}
-                    </span>
-                    <CopyButton value={c.address} label={m.common.copyAddress} />
-                    {c.note && <span className="ml-2 truncate">{c.note}</span>}
-                  </p>
-                </div>
-                <span className="hidden shrink-0 text-sm text-fg-3 lg:block">{m.book.edited(timeAgo(c.updated_ms))}</span>
-                <div className="flex shrink-0 gap-1">
-                  <IconButton label={m.book.sendTo(c.label)} onClick={() => openModal({ kind: "send", to: c.address })}>
-                    <ArrowUpRight size={16} />
-                  </IconButton>
-                  <IconButton label={m.book.editOne(c.label)} onClick={() => openModal({ kind: "contact", contact: c })}>
-                    <Pencil size={15} />
-                  </IconButton>
-                  <IconButton label={m.book.removeOne(c.label)} onClick={() => setRemoving(c)}>
-                    <Trash2 size={15} />
-                  </IconButton>
-                </div>
-              </li>
-            ))}
-          </ul>
+                    </td>
+                    <td>
+                      <span className="inline-flex items-center gap-1 whitespace-nowrap">
+                        <span className="font-mono text-[0.86em]" title={c.address}>
+                          {c.address.slice(0, 8)}…{c.address.slice(-6)}
+                        </span>
+                        <CopyButton value={c.address} label={m.common.copyAddress} />
+                      </span>
+                    </td>
+                    <td className="whitespace-nowrap">
+                      {c.verified ? (
+                        <span className="inline-flex items-center gap-1.5">
+                          <BadgeCheck size={16} className="text-ok" />
+                          {m.common.verified}
+                        </span>
+                      ) : (
+                        <span className="text-warn">{m.common.unverified}</span>
+                      )}
+                    </td>
+                    <td className="minor whitespace-nowrap text-fg-2">{timeAgo(c.updated_ms)}</td>
+                    <td>
+                      <span className="inline-flex gap-2">
+                        <IconButton label={m.book.sendTo(c.label)} onClick={() => openModal({ kind: "send", to: c.address })}>
+                          <ArrowUpRight size={18} />
+                        </IconButton>
+                        <IconButton label={m.book.editOne(c.label)} onClick={() => openModal({ kind: "contact", contact: c })}>
+                          <Pencil size={16} />
+                        </IconButton>
+                        <IconButton label={m.book.removeOne(c.label)} onClick={() => setRemoving(c)}>
+                          <Trash2 size={16} />
+                        </IconButton>
+                      </span>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         )}
-      </div>
+      </section>
       {removing && (
         <Modal
           title={m.book.removeTitle}
@@ -109,7 +135,7 @@ export function BookPage() {
 
 function IconButton({ label, onClick, children }: { label: string; onClick: () => void; children: ReactNode }) {
   return (
-    <button type="button" aria-label={label} title={label} onClick={onClick} className="grid size-8 place-items-center rounded-control text-fg-2 hover:bg-line hover:text-fg">
+    <button type="button" aria-label={label} title={label} onClick={onClick} className="icon-btn">
       {children}
     </button>
   );
@@ -157,7 +183,7 @@ export function ContactModal({ contact, address: initial, onClose }: { contact?:
         </>
       }
     >
-      <div className="grid gap-4">
+      <div className="grid gap-5">
         <FormField label={m.book.address} error={addr && !isHash(addr) ? m.common.addressFormat : own ? m.book.ownAddress(own.name) : undefined}>
           <textarea
             value={address}
@@ -167,7 +193,7 @@ export function ContactModal({ contact, address: initial, onClose }: { contact?:
             spellCheck={false}
             aria-invalid={!!addr && !isHash(addr)}
             placeholder={m.common.addressPlaceholder}
-            className="input resize-none font-mono text-[0.84rem] break-all read-only:text-fg-2"
+            className="input resize-none font-mono text-[0.86em] break-all read-only:text-fg-2"
           />
         </FormField>
         <FormField label={m.book.label}>
@@ -176,8 +202,8 @@ export function ContactModal({ contact, address: initial, onClose }: { contact?:
         <FormField label={m.book.note}>
           <input value={note} onChange={(e) => setNote(e.target.value)} maxLength={120} placeholder={m.book.notePlaceholder} className="input" />
         </FormField>
-        <label className="flex items-start gap-2.5 text-sm">
-          <input type="checkbox" checked={verified} onChange={(e) => setVerified(e.target.checked)} className="mt-0.5 size-4 shrink-0 accent-[var(--text)]" />
+        <label className="flex items-start gap-3">
+          <input type="checkbox" checked={verified} onChange={(e) => setVerified(e.target.checked)} className="mt-[0.3em] size-4 shrink-0 accent-[var(--text)]" />
           <span>{m.book.verified}</span>
         </label>
         {error !== null && <Notice tone="bad">{errorText(error)}</Notice>}
