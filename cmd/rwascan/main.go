@@ -35,7 +35,7 @@ func usage() {
                        第一个用来建索引；全部都会出现在“节点”页上。
                        每一项可以写成 名字=URL，不写名字时依次叫 node0、node1……
   --listen ADDR        HTTP 监听地址，默认 127.0.0.1:8088
-  --static DIR         前端构建产物的目录（web/apps/explorer/dist）。不给时只提供接口
+  --static DIR         前端构建产物的目录（eondeed/explorer 仓库的 dist）。不给时只提供接口
   --simulation-dir DIR 模拟器导出的公开目录，只读取账户名单和仓单摘要。不设置时关闭标记
   --cors-origin LIST   允许跨域访问接口的来源，用逗号分隔，* 表示任何来源
   --poll DURATION      追上链头后查询节点的间隔，默认 500ms

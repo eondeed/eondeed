@@ -21,8 +21,9 @@ import (
 	"eondeed/internal/state"
 	"eondeed/internal/types"
 	"eondeed/internal/wallet"
-	"eondeed/internal/walletapp"
 )
+
+const defaultRPC = "http://127.0.0.1:8545"
 
 // app 保存全局选项。
 type app struct {
@@ -42,7 +43,7 @@ func main() {
 	fs := flag.NewFlagSet("rwa", flag.ExitOnError)
 	fs.Usage = usage
 	fs.StringVar(&a.home, "home", envOr("RWA_HOME", defaultHome()), "钱包目录")
-	fs.StringVar(&a.rpcURL, "rpc", envOr("RWA_RPC", walletapp.DefaultRPC), "节点 JSON-RPC 地址")
+	fs.StringVar(&a.rpcURL, "rpc", envOr("RWA_RPC", defaultRPC), "节点 JSON-RPC 地址")
 	fs.BoolVar(&a.jsonOut, "json", false, "查询结果以 JSON 输出")
 	_ = fs.Parse(os.Args[1:])
 	args := fs.Args()
@@ -61,7 +62,7 @@ func usage() {
 
 全局选项:
   --home DIR    钱包目录，默认 ~/.rwa，也可用环境变量 RWA_HOME
-  --rpc URL     节点地址，默认 `+walletapp.DefaultRPC+`，也可用 RWA_RPC
+  --rpc URL     节点地址，默认 `+defaultRPC+`，也可用 RWA_RPC
   --json        查询结果以 JSON 输出
 
 密钥:
@@ -120,9 +121,6 @@ func usage() {
   proof verify --file <文件> [--root <状态根>]
       不给 --root 时向节点查询该高度的区块头并比对状态根
 
-图形钱包:
-  serve --stdio              在标准输入输出上提供服务，由图形钱包启动，不需要手工执行
-
 口令从环境变量 RWA_PASSWORD 读取，未设置时在终端提示输入。
 `)
 }
@@ -167,8 +165,6 @@ func (a *app) run(cmd string, args []string) error {
 		return a.asset(args)
 	case "doc":
 		return a.doc(args)
-	case "serve":
-		return a.serve(args)
 	case "help", "-h", "--help":
 		usage()
 		return nil

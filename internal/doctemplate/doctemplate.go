@@ -1,7 +1,7 @@
 // Package doctemplate 规定结构化的链下资料有哪些项目，并在签发之前检查填得对不对。
 //
 // 一份资料用 schema 字段说明自己按哪个模板填。模板写在 templates.json 里，图形钱包的
-// 表单也由同一份内容生成（web/apps/wallet/src/templates.json，测试保证两份相同）。
+// 表单也由同一份内容生成（eondeed/wallet 仓库的 src/templates.json，那边的测试保证两份相同）。
 // 目前只有仓单一种。
 //
 // 仓单模板不跟某一国的法律走。必填的是联合国贸法会和统法协会《仓单示范法》（2024）第 10 条

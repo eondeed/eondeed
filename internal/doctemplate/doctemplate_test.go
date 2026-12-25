@@ -1,10 +1,8 @@
 package doctemplate
 
 import (
-	"bytes"
 	"encoding/json"
 	"maps"
-	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -35,17 +33,6 @@ func encode(t *testing.T, s sections, more map[string]any) []byte {
 		t.Fatal(err)
 	}
 	return data
-}
-
-// 图形钱包的表单和这里的检查必须按同一份模板来。
-func TestSameAsWeb(t *testing.T) {
-	web, err := os.ReadFile("../../web/apps/wallet/src/templates.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(web, source) {
-		t.Fatal("web/apps/wallet/src/templates.json 与 internal/doctemplate/templates.json 不同，改了一份要把另一份也换掉")
-	}
 }
 
 // 模板自身：名字不重复，条件和日期引用的项目要在同一节里、排在前面。
