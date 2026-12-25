@@ -1,10 +1,10 @@
-import { apiErrorText, formatBytes, formatInt, type ValidatorRow } from "@eondeed/sdk";
-import { AddressTag, DataTable, EmptyState, ErrorState, Meter, Panel, type Column } from "@eondeed/ui";
+import { formatBytes, formatInt, type ValidatorRow } from "@eondeed/sdk";
+import { AddressTag, DataTable, Meter, type Column } from "@eondeed/ui";
 import { useQuery } from "@tanstack/react-query";
 import { useApi } from "../api";
 import { useM } from "../i18n";
+import { Empty, Failed, PageTitle, Section } from "../layout";
 import { to } from "../routes";
-import { PageTitle } from "../shell";
 
 export function ValidatorsPage() {
   const m = useM().validators;
@@ -18,7 +18,7 @@ export function ValidatorsPage() {
     {
       key: "power",
       header: m.power,
-      className: "w-52",
+      className: "sm:w-52",
       cell: (v) => (
         <span className="grid grid-cols-[auto_1fr] items-center gap-3">
           <span className="num">
@@ -27,7 +27,9 @@ export function ValidatorsPage() {
               {data && data.total_power > 0 ? `${((v.power / data.total_power) * 100).toFixed(0)}%` : ""}
             </span>
           </span>
-          <Meter value={v.power} max={data?.total_power ?? 0} label={m.share} />
+          <span className="max-sm:hidden">
+            <Meter value={v.power} max={data?.total_power ?? 0} label={m.share} />
+          </span>
         </span>
       ),
     },
@@ -76,22 +78,20 @@ export function ValidatorsPage() {
             : m.subLoading
         }
       />
-      <Panel flush>
+      <Section>
         {q.isError ? (
-          <ErrorState title={m.loadError} detail={apiErrorText(q.error)} onRetry={() => void q.refetch()} />
+          <Failed title={m.loadError} error={q.error} onRetry={() => void q.refetch()} />
         ) : (
           <DataTable
             caption={m.caption}
             columns={columns}
             rows={data?.items}
             rowKey={(v) => v.operator}
-            empty={<EmptyState title={m.empty} />}
+            empty={<Empty title={m.empty} />}
           />
         )}
-      </Panel>
-      <p className="mt-4 max-w-[72ch] text-sm text-fg-2">
-        {m.note}
-      </p>
+        <p className="lede mt-8">{m.note}</p>
+      </Section>
     </>
   );
 }

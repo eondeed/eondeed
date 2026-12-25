@@ -1,5 +1,4 @@
 import {
-  apiErrorText,
   consensusStepLabel,
   formatBytes,
   formatDuration,
@@ -9,11 +8,11 @@ import {
   sigAlg,
   type NodeInfo,
 } from "@eondeed/sdk";
-import { EmptyState, ErrorState, Panel, Skeleton, StatusPill } from "@eondeed/ui";
+import { Skeleton, StatusPill } from "@eondeed/ui";
 import { useQuery } from "@tanstack/react-query";
 import { useApi } from "../api";
 import { useM } from "../i18n";
-import { PageTitle } from "../shell";
+import { Empty, Failed, PageTitle, Section, Stat } from "../layout";
 
 export function NodesPage() {
   const m = useM().nodes;
@@ -33,31 +32,29 @@ export function NodesPage() {
             : m.subLoading
         }
       />
-      {q.isError ? (
-        <Panel>
-          <ErrorState title={m.loadError} detail={apiErrorText(q.error)} onRetry={() => void q.refetch()} />
-        </Panel>
-      ) : !nodes ? (
-        <div className="grid gap-5 lg:grid-cols-2">
-          <Skeleton className="h-72 w-full rounded-panel" />
-          <Skeleton className="h-72 w-full rounded-panel" />
-        </div>
-      ) : nodes.length === 0 ? (
-        <Panel>
-          <EmptyState title={m.none} hint={m.noneHint} />
-        </Panel>
-      ) : (
-        <div className="grid gap-5 lg:grid-cols-2">
-          {nodes.map((n) => (
-            <NodeCard key={n.url} n={n} top={top} />
-          ))}
-        </div>
-      )}
+      <Section>
+        {q.isError ? (
+          <Failed title={m.loadError} error={q.error} onRetry={() => void q.refetch()} />
+        ) : !nodes ? (
+          <div className="grid gap-4 lg:grid-cols-2">
+            <Skeleton className="h-96 w-full rounded-control" />
+            <Skeleton className="h-96 w-full rounded-control" />
+          </div>
+        ) : nodes.length === 0 ? (
+          <Empty title={m.none} hint={m.noneHint} />
+        ) : (
+          <div className="grid gap-4 lg:grid-cols-2">
+            {nodes.map((n) => (
+              <NodeTile key={n.url} n={n} top={top} />
+            ))}
+          </div>
+        )}
+      </Section>
     </>
   );
 }
 
-function NodeCard({ n, top }: { n: NodeInfo; top: number }) {
+function NodeTile({ n, top }: { n: NodeInfo; top: number }) {
   const { common, nodes: t } = useM();
   const s = n.status;
   const c = n.consensus;
@@ -65,36 +62,33 @@ function NodeCard({ n, top }: { n: NodeInfo; top: number }) {
   const behind = s ? top - s.height : 0;
   const connected = n.net?.peers.filter((p) => p.connected).length ?? s?.peers ?? 0;
   return (
-    <Panel
-      title={
-        <span className="flex items-baseline gap-2.5">
-          {n.name}
-          <span className="font-mono text-xs font-normal text-fg-3">{n.url.replace(/^https?:\/\//, "")}</span>
+    <section aria-label={n.name} className="tile">
+      <header className="mb-5 flex flex-wrap items-baseline gap-x-4 gap-y-1">
+        <h2 className="heading t-2">{n.name}</h2>
+        <span className="font-mono text-sm text-fg-2">{n.url.replace(/^https?:\/\//, "")}</span>
+        <span className="ml-auto">
+          {n.ok ? (
+            <StatusPill tone={behind > 2 ? "warn" : "ok"}>{behind > 2 ? t.behind(behind) : t.online}</StatusPill>
+          ) : (
+            <StatusPill tone="bad">{t.unreachable}</StatusPill>
+          )}
         </span>
-      }
-      aside={
-        n.ok ? (
-          <StatusPill tone={behind > 2 ? "warn" : "ok"}>{behind > 2 ? t.behind(behind) : t.online}</StatusPill>
-        ) : (
-          <StatusPill tone="bad">{t.unreachable}</StatusPill>
-        )
-      }
-    >
+      </header>
       {!n.ok || !s ? (
-        <p className="text-sm text-fg-2">{n.error ? nodeErrorText(n.error) : t.noReply}</p>
+        <p className="text-fg-2">{n.error ? nodeErrorText(n.error) : t.noReply}</p>
       ) : (
-        <div className="grid gap-5">
+        <div className="grid gap-6">
           <dl className="grid grid-cols-3 gap-4">
-            <Num label={common.height} value={formatInt(s.height)} />
-            <Num label={t.peers} value={t.peerCount(connected)} />
-            <Num label={t.mempool} value={common.txCount(s.mempool_txs)} />
+            <Stat label={common.height} value={formatInt(s.height)} />
+            <Stat label={t.peers} value={t.peerCount(connected)} />
+            <Stat label={t.mempool} value={common.txCount(s.mempool_txs)} />
           </dl>
 
-          <dl className="grid gap-2 text-sm">
+          <dl className="grid gap-2">
             {c && (
               <Row label={t.consensus}>
                 {t.consensusText(c.height, c.round, consensusStepLabel(c.step))}
-                <span className="ml-2 text-fg-3">{c.validator ? t.votes : t.follows}</span>
+                <span className="ml-2 text-fg-2">{c.validator ? t.votes : t.follows}</span>
               </Row>
             )}
             {n.net && (
@@ -127,8 +121,8 @@ function NodeCard({ n, top }: { n: NodeInfo; top: number }) {
 
           {m?.sig_verify && m.sig_verify.length > 0 && (
             <div>
-              <h3 className="text-sm text-fg-2">{t.verify}</h3>
-              <table className="mt-1.5 w-full text-sm">
+              <h3 className="font-semibold">{t.verify}</h3>
+              <table className="mt-2 w-full">
                 <thead className="sr-only">
                   <tr>
                     <th scope="col">{t.alg}</th>
@@ -136,14 +130,14 @@ function NodeCard({ n, top }: { n: NodeInfo; top: number }) {
                     <th scope="col">{t.avg}</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-line">
+                <tbody>
                   {m.sig_verify.map((v) => (
-                    <tr key={v.alg}>
-                      <th scope="row" className="py-1.5 text-left font-normal">
+                    <tr key={v.alg} className="border-t border-line-strong">
+                      <th scope="row" className="py-2 text-left font-normal">
                         {sigAlg(v.alg).short}
                       </th>
-                      <td className="num py-1.5 text-right text-fg-2">{t.times(v.count)}</td>
-                      <td className="num w-28 py-1.5 text-right">
+                      <td className="num py-2 text-right text-fg-2">{t.times(v.count)}</td>
+                      <td className="num w-28 py-2 text-right">
                         {v.count > 0 ? t.us((v.total_us / v.count).toFixed(0)) : "—"}
                       </td>
                     </tr>
@@ -154,16 +148,7 @@ function NodeCard({ n, top }: { n: NodeInfo; top: number }) {
           )}
         </div>
       )}
-    </Panel>
-  );
-}
-
-function Num({ label, value }: { label: string; value: string }) {
-  return (
-    <div>
-      <dt className="text-sm text-fg-2">{label}</dt>
-      <dd className="num mt-0.5 text-xl font-medium">{value}</dd>
-    </div>
+    </section>
   );
 }
 

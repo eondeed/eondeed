@@ -49,7 +49,7 @@ export function HashText({ value, href, full = false, head = 8, tail = 6, copy =
   const text = full ? (
     <span className="break-all">
       {splitHash(value).map((line, i) => (
-        <span key={i} className="block">
+        <span key={i} className="sm:block">
           {line}
         </span>
       ))}

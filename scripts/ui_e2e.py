@@ -25,9 +25,13 @@ class Failed(Exception):
 
 
 class WalletError(Exception):
-    def __init__(self, code, message):
+    def __init__(self, code, message, message_en=""):
         super().__init__(f"{code}: {message}")
-        self.code, self.message = code, message
+        self.code, self.message, self.message_en = code, message, message_en
+
+
+def has_han(text):
+    return any("\u4e00" <= ch <= "\u9fff" for ch in text)
 
 
 class Backend:
@@ -41,6 +45,7 @@ class Backend:
         self.last_id = 0
         self.replies = {}
         self.events = []
+        self.errors = []
         self.cond = threading.Condition()
         threading.Thread(target=self._read, daemon=True).start()
 
@@ -80,7 +85,9 @@ class Backend:
             msg = self.replies.pop(rid)
         err = msg.get("error")
         if err:
-            raise WalletError(err.get("code", "?"), err.get("message", ""))
+            e = WalletError(err.get("code", "?"), err.get("message", ""), err.get("message_en", ""))
+            self.errors.append((method, e))
+            raise e
         return msg.get("result")
 
     def fails(self, code, method, params=None):
@@ -134,6 +141,15 @@ def ok(msg):
 def check(cond, msg):
     if not cond:
         raise Failed(msg)
+
+
+PROBLEMS = []
+
+
+def problem(msg):
+    """记下一处不对的地方，但接着往下跑，最后一起算失败。用在不影响后面步骤的问题上。"""
+    PROBLEMS.append(msg)
+    print(f"    问题：{msg}", flush=True)
 
 
 def main():
@@ -196,6 +212,16 @@ def main():
             check(not keys[name]["unlocked"], f"{name} 一开始应当是锁着的")
         addr = {n: k["address"] for n, k in keys.items()}
         ok(f"链 {chain['status'].get('chain_id', '')} 高度 {chain['status']['height']}，命令行和后台共用一套密钥库")
+
+        step("设置里的界面语言")
+        before = b.call("settings.get")
+        check(before.get("lang") == "", f"没选过语言时 lang 应为空（界面按英文显示），实际 {before.get('lang')!r}")
+        check(b.call("settings.set", dict(before, lang="zh"))["lang"] == "zh", "lang 没有存成 zh")
+        after = b.call("settings.get")
+        check(after == dict(before, lang="zh"), "改语言时其他设置不应变化")
+        check(b.call("settings.set", dict(before, lang="fr"))["lang"] == "", "不认识的语言应当存成空")
+        check(b.call("settings.set", before) == before, "设置没有恢复原样")
+        ok("lang 可以存 zh，不认识的值存成空，其他设置不受影响")
 
         step("解锁：口令不对不放行")
         b.fails("bad_password", "session.unlock", {"name": "alice", "password": password + "x"})
@@ -260,7 +286,8 @@ def main():
         v = b.call("doc.verify", {"asset_id": long["asset_id"], "as": "alice"})
         check(v["valid"] and v["document"] == long_doc, "持有人解密出的资料和签发时的不一样")
         check(v["commitment"] == long["commitment"], "重算的承诺和签发时的不一样")
-        denied = b.fails("check_failed", "doc.verify", {"asset_id": long["asset_id"], "as": "bob"})
+        # 没被授权不算“核验没通过”（那是资料被改动），后台按选错了账户处理。
+        denied = b.fails("invalid", "doc.verify", {"asset_id": long["asset_id"], "as": "bob"})
         g = b.call("doc.grant", {"asset_id": long["asset_id"], "as": "alice", "to": "bob"})
         check(addr["bob"] in g["recipients"], "授权之后收件人里没有 bob")
         check(b.call("doc.verify", {"asset_id": long["asset_id"], "as": "bob"})["valid"], "bob 获授权后核验没有通过")
@@ -289,7 +316,8 @@ def main():
         gone = b.call("asset.get", {"id": short["asset_id"]})
         check(gone["status"] == "redeemed" and gone["version"] == 2, f"核销之后应为已核销、版本 2，实际 {gone['status']}、{gone['version']}")
         check(cli("asset", "show", short["asset_id"])["status"] == "redeemed", "命令行看到的状态不是已核销")
-        b.fails("rejected", "tx.send", {"kind": "transfer", "from": "bob", "to": "alice", "asset_id": short["asset_id"]})
+        # 后台在签名之前就看到仓单已核销，不会把交易发给节点，所以是 invalid 而不是 rejected。
+        b.fails("invalid", "tx.send", {"kind": "transfer", "from": "bob", "to": "alice", "asset_id": short["asset_id"]})
         ok(f"单签转让 {m2['size']} 字节，核销 {r['size']} 字节；已核销的仓单不能再转让")
 
         step("流转历史、审计和状态证明")
@@ -298,16 +326,26 @@ def main():
         check(hist[0]["to"] == addr["alice"] and hist[1]["to"] == addr["bob"], "历史里每一步的接收人不对")
         check(hist[0]["txid"] == long["txid"] and hist[1]["txid"] == moved["txid"], "历史里的交易 ID 和实际提交的不一样")
         check(all(h["time_ms"] > 0 for h in hist) and hist[0]["height"] < hist[1]["height"], "历史里的时间或高度不对")
-        audit = b.call("asset.audit", {"asset_id": long["asset_id"]})
+        bundle_file = os.path.join(args.work, "long.audit.json")
+        audit = b.call("asset.audit", {"asset_id": long["asset_id"], "out": bundle_file})
         check(audit["valid"] and len(audit["steps"]) == 2, "审计应当通过，共两步")
         check(audit["sig_bytes"] >= 2 * SLHDSA_SIG_BYTES, "两步都是双签，签名总长度不该这么小")
         check(audit["steps"][-1]["holder_after"] == addr["bob"], "审计得出的最终持有人不是 bob")
         wrong = audit["state_root"][:-1] + ("1" if audit["state_root"][-1] == "0" else "0")
-        try:
-            bad = b.call("asset.audit", {"asset_id": long["asset_id"], "root": wrong})
-            check(not bad["valid"], "给了一个错的状态根，审计却通过了")
-        except WalletError as e:
-            check(e.code == "check_failed", f"状态根对不上时的错误码应为 check_failed，实际 {e.code}")
+        # 证据包存成文件之后再核验：不给状态根时逐个区块头和节点比对，给了就和它比对。
+        check(os.path.isfile(bundle_file), "证据包没有写到文件")
+        again = b.call("asset.audit", {"file": bundle_file})
+        check(again["valid"] and again["state_root"] == audit["state_root"], "从文件核验证据包的结果和刚才不一样")
+        check(b.call("asset.audit", {"file": bundle_file, "root": audit["state_root"]})["valid"], "给了正确的状态根，证据包却没通过")
+        b.fails("check_failed", "asset.audit", {"file": bundle_file, "root": wrong})
+        # 按仓单 ID 审计时给了状态根也必须比对，不能因为证据刚从节点取来就略过。
+        # 不给高度时比的是链头的状态根，所以对的状态根要连同它的高度一起给。
+        at = audit["asset"]["height"]
+        same = b.call("asset.audit", {"asset_id": long["asset_id"], "height": at, "root": audit["state_root"]})
+        check(same["valid"] and same["state_root"] == audit["state_root"], "按仓单 ID 审计，给了对的状态根和高度却没通过")
+        b.fails("check_failed", "asset.audit", {"asset_id": long["asset_id"], "height": at, "root": wrong})
+        b.fails("check_failed", "asset.audit", {"asset_id": long["asset_id"], "root": wrong})
+        b.fails("invalid", "asset.audit", {"asset_id": long["asset_id"], "root": "zz"})
         proof_file = os.path.join(args.work, "long.proof.json")
         p = b.call("proof.get", {"asset_id": long["asset_id"], "out": proof_file})
         check(p["valid"] and p["exists"] and os.path.isfile(proof_file), "没有取到仓单的状态证明")
@@ -336,7 +374,7 @@ def main():
         acct = scan("/accounts/" + addr["alice"])
         mine = b.call("account.get", {"account": "alice"})
         check(acct["balance"] == mine["balance"] and acct["registered"] and acct["nonce"] == mine["nonce"], "rwascan 里 alice 的余额、登记状态或 Nonce 不对")
-        for q, kind in ((long["asset_id"], "asset"), (moved["txid"], "tx"), (addr["bob"], "account"), ("1", "block")):
+        for q, kind in ((long["asset_id"], "asset"), (moved["txid"], "tx"), (addr["bob"], "address"), ("1", "block")):
             got_kind = scan("/search?q=" + q)["kind"]
             check(got_kind == kind, f"搜索 {q[:12]} 应当认出是 {kind}，实际 {got_kind}")
         ok(f"索引到高度 {summary['indexed']}；交易、仓单、地址、搜索都对得上")
@@ -348,11 +386,27 @@ def main():
         code = b.close()
         check(code == 0, f"钱包后台的退出码应为 0，实际 {code}")
         ok("上锁后不能再签名；关掉标准输入，后台自己退出")
+
+        step("错误说明的英文")
+        check(b.errors, "这一遍里没有出现过错误，前面的拒绝演示没有跑到")
+        missing = [(m, e) for m, e in b.errors if not e.message_en or has_han(e.message_en)]
+        for method, e in b.errors:
+            print(f"    {method} [{e.code}] {e.message}\n      -> {e.message_en}", flush=True)
+        if missing:
+            problem(f"{len(missing)} 条错误没有完整的英文说明，英文界面上会露出中文：\n" + "\n".join(
+                f"      {m} [{e.code}] {e.message} -> {e.message_en!r}" for m, e in missing))
+        else:
+            ok(f"{len(b.errors)} 条错误都带英文说明")
     except (Failed, WalletError, KeyError, IndexError, TypeError) as e:
         print(f"    失败：{type(e).__name__} {e}", file=sys.stderr, flush=True)
         if b.proc.poll() is None:
             b.proc.kill()
         return 1
+    if PROBLEMS:
+        print(f"\n各步都跑到了，但有 {len(PROBLEMS)} 处问题：", file=sys.stderr, flush=True)
+        for i, msg in enumerate(PROBLEMS, 1):
+            print(f"  {i}. {msg}", file=sys.stderr, flush=True)
+        return 3
     return 0
 
 

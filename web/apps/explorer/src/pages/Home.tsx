@@ -1,138 +1,192 @@
-import { apiErrorText, formatBytes, formatDuration, formatInt, nodeErrorText, retentionLabel, sigAlg, type Summary } from "@eondeed/sdk";
-import {
-  BlockRibbon,
-  ConsensusSteps,
-  DataTable,
-  EmptyState,
-  ErrorState,
-  Panel,
-  SizeLegend,
-  Skeleton,
-  TierBadge,
-} from "@eondeed/ui";
+import { formatBytes, formatDuration, formatInt, nodeErrorText, retentionLabel, sigAlg, timeAgo, type BlockRow, type Summary } from "@eondeed/sdk";
+import { BlockRibbon, cx, DataTable, SizeLegend, Skeleton, TierBadge } from "@eondeed/ui";
 import { useQuery } from "@tanstack/react-query";
+import type { CSSProperties } from "react";
 import { Link } from "react-router";
 import { useApi, useNow } from "../api";
 import { useM } from "../i18n";
-import { blockColumns, txColumns } from "../lists";
+import { BytesBar, Empty, Failed, Section, Stat } from "../layout";
+import { txColumns } from "../lists";
+import { NextBlock } from "../next-block";
 import { to } from "../routes";
+import { LiveStatus, SearchBox } from "../shell";
 
 const ML = "ML-DSA-44";
 const SLH = "SLH-DSA-SHA2-128s";
+/** 宽屏放 6 个，窄一些的屏幕少放几个（index.css 的 .chain）。 */
+const CHAIN = 6;
 
 export function HomePage() {
-  const { common, home: m, blocks: mb, txs: mt } = useM();
+  const { shell, home: m, txs: mt } = useM();
   const api = useApi();
   const now = useNow();
   const summary = useQuery({ queryKey: ["summary"], queryFn: () => api.summary() });
   const series = useQuery({ queryKey: ["series", 84], queryFn: () => api.series(84) });
-  const blocks = useQuery({ queryKey: ["blocks", "home"], queryFn: () => api.blocks({ limit: 7 }) });
-  const txs = useQuery({ queryKey: ["txs", "home"], queryFn: () => api.txs({ limit: 7 }) });
+  const txs = useQuery({ queryKey: ["txs", "home"], queryFn: () => api.txs({ limit: 8 }) });
+  const validators = useQuery({ queryKey: ["validators"], queryFn: () => api.validators() });
   // 共识状态变得比出块快，单独每秒取一次。
   const nodes = useQuery({ queryKey: ["nodes"], queryFn: () => api.nodes(), refetchInterval: 1000, staleTime: 0 });
 
   if (summary.isError) {
     return (
-      <Panel>
-        <ErrorState title={m.backendDown} detail={apiErrorText(summary.error)} onRetry={() => void summary.refetch()} />
-      </Panel>
+      <Section>
+        <Failed page title={m.backendDown} error={summary.error} onRetry={() => void summary.refetch()} />
+      </Section>
     );
   }
   const s = summary.data;
   const consensus = nodes.data?.items.find((n) => n.consensus)?.consensus;
+  const blocks = series.data?.items;
+  // 没有交易时柱子都是一条线，不留一大片空白，也不放用不上的图例。
+  const quiet = blocks?.every((b) => b.tx_count === 0);
 
   return (
-    <div className="grid gap-5">
-      <section className="grid items-end gap-x-10 gap-y-6 rounded-panel border border-line bg-surface p-6 shadow-panel lg:grid-cols-[auto_1fr]">
-        <div>
-          <p className="text-fg-2">{m.head(s ? s.chain_id : <Skeleton className="inline-block h-4 w-24 align-middle" />)}</p>
-          <p className="num mt-1 w-fit text-[4.25rem] leading-none font-semibold tracking-tight">
-            {s ? formatInt(s.height) : "—"}
-          </p>
-          <p className="mt-3 text-fg-2">
-            {s ? (
-              m.pace(s.avg_interval_ms > 0 ? formatDuration(s.avg_interval_ms) : "—", s.validators)
+    <>
+      <h1 className="sr-only">{shell.docTitle}</h1>
+      <div className="hero">
+        <div className="my-auto grid gap-(--hero-gap)">
+          <div className="hero-top">
+            <Head s={s} />
+            {s && consensus && validators.data && blocks ? (
+              <NextBlock state={consensus} summary={s} validators={validators.data.items} blocks={blocks} />
+            ) : !s || nodes.isPending || validators.isPending || series.isPending ? (
+              <Skeleton className="min-h-48 w-full" />
             ) : (
-              <Skeleton className="h-5 w-56" />
+              <p className="self-end text-fg-2">{m.noConsensus}</p>
             )}
-          </p>
-          {s && s.indexed < s.height && (
-            <p className="mt-1 text-sm text-warn">{m.behind(s.height - s.indexed)}</p>
-          )}
-          {s?.sync_error && <p className="mt-1 text-sm text-bad">{m.nodeDown(nodeErrorText(s.sync_error))}</p>}
-        </div>
-        <div className="min-w-0">
-          <div className="mb-2 flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
-            <h2 className="text-sm text-fg-2">{m.ribbon}</h2>
-            <SizeLegend />
           </div>
-          {series.data ? (
-            <BlockRibbon blocks={series.data.items} hrefOf={to.block} />
-          ) : (
-            <Skeleton className="h-[132px] w-full" />
-          )}
+          <SearchBox large />
+          <Numbers s={s} />
         </div>
-      </section>
+        <LatestBlocks blocks={blocks} />
+      </div>
 
-      <dl className="grid grid-cols-2 gap-px overflow-hidden rounded-panel border border-line bg-line lg:grid-cols-4">
-        <Stat label={m.mempool} value={s && common.txCount(s.mempool_txs)} note={s && formatBytes(s.mempool_bytes)} />
-        <Stat label={m.tps} value={s && m.tpsValue(s.tps.toFixed(s.tps < 10 ? 2 : 1))} note={m.tpsNote} />
-        <Stat label={m.totalTxs} value={s && common.txCount(s.totals.txs)} note={s && formatBytes(s.totals.tx_bytes)} />
-        <Stat
-          label={m.assets}
-          value={s && m.active(s.totals.assets_active)}
-          note={s && m.redeemed(s.totals.assets_redeemed)}
+      <Section tone="band" title={m.ribbon} aside={!quiet && <SizeLegend />}>
+        <p className="-mt-4 mb-6 text-fg-2">{quiet ? m.ribbonEmpty(blocks?.length ?? 0) : m.ribbonNote}</p>
+        {blocks ? (
+          <BlockRibbon blocks={blocks} hrefOf={to.block} height={quiet ? 12 : 150} className="ribbon" />
+        ) : (
+          <Skeleton className="h-[150px] w-full" />
+        )}
+      </Section>
+
+      {s ? (
+        <SigPolicy s={s} />
+      ) : (
+        <Section title={m.policy}>
+          <Skeleton className="h-40 w-full" />
+        </Section>
+      )}
+
+      <Section tone="band" title={m.latestTxs} aside={<Link to={to.txs()} className="link">{m.allTxs}</Link>}>
+        <DataTable
+          caption={m.latestTxs}
+          columns={txColumns(now)}
+          rows={txs.data?.items}
+          rowKey={(t) => t.txid}
+          empty={<Empty title={mt.empty} hint={mt.emptyHint} />}
         />
-      </dl>
+      </Section>
+    </>
+  );
+}
 
-      <div className="grid gap-5 lg:grid-cols-[minmax(0,5fr)_minmax(0,7fr)]">
-        <Panel title={m.consensus}>
-          {consensus ? (
-            <ConsensusSteps state={consensus} />
-          ) : nodes.isPending ? (
-            <Skeleton className="h-32 w-full" />
-          ) : (
-            <p className="text-sm text-fg-2">{m.noConsensus}</p>
-          )}
-        </Panel>
-        <Panel title={m.policy} aside={<Link to={to.params()} className="link">{m.params}</Link>}>
-          {s ? <SigPolicy s={s} /> : <Skeleton className="h-32 w-full" />}
-        </Panel>
-      </div>
-
-      <div className="grid gap-5 xl:grid-cols-2">
-        <Panel title={m.latestBlocks} aside={<Link to={to.blocks()} className="link">{m.allBlocks}</Link>} flush>
-          <DataTable
-            caption={m.latestBlocks}
-            columns={blockColumns(now).filter((c) => c.key !== "proposer")}
-            rows={blocks.data?.items}
-            rowKey={(b) => b.height}
-            empty={<EmptyState title={mb.empty} hint={mb.emptyHint} />}
-          />
-        </Panel>
-        <Panel title={m.latestTxs} aside={<Link to={to.txs()} className="link">{m.allTxs}</Link>} flush>
-          <DataTable
-            caption={m.latestTxs}
-            columns={txColumns(now).filter((c) => c.key !== "parties" && c.key !== "what")}
-            rows={txs.data?.items}
-            rowKey={(t) => t.txid}
-            empty={<EmptyState title={mt.empty} hint={mt.emptyHint} />}
-          />
-        </Panel>
-      </div>
+/** 首屏左上：当前高度。 */
+function Head({ s }: { s?: Summary }) {
+  const m = useM().home;
+  const height = s ? formatInt(s.height) : "—";
+  return (
+    <div>
+      <p className="flex flex-wrap items-center gap-x-5 gap-y-1 text-fg-2">
+        <span>{m.head(s ? s.chain_id : <Skeleton className="inline-block h-4 w-24 align-middle" />)}</span>
+        <LiveStatus />
+      </p>
+      <p className="num heading hero-height" style={{ "--digits": Math.max(height.length, 5) } as CSSProperties}>
+        {height}
+      </p>
+      {s ? (
+        <p className="text-fg-2">{m.pace(s.avg_interval_ms > 0 ? formatDuration(s.avg_interval_ms) : "—", s.validators)}</p>
+      ) : (
+        <Skeleton className="h-6 w-56" />
+      )}
+      {s && s.indexed < s.height && <p className="mt-1 text-warn">{m.behind(s.height - s.indexed)}</p>}
+      {s?.sync_error && <p className="mt-1 text-bad">{m.nodeDown(nodeErrorText(s.sync_error))}</p>}
     </div>
   );
 }
 
-function Stat({ label, value, note }: { label: string; value?: string; note?: string }) {
+/** 搜索框下面的一行数字。 */
+function Numbers({ s }: { s?: Summary }) {
+  const { common, home: m } = useM();
   return (
-    <div className="bg-surface px-5 py-4">
-      <dt className="text-sm text-fg-2">{label}</dt>
-      <dd className="mt-1">
-        {value ? <span className="num text-xl font-medium">{value}</span> : <Skeleton className="h-7 w-24" />}
-        {note && <span className="num mt-0.5 block text-sm text-fg-3">{note}</span>}
-      </dd>
-    </div>
+    <dl className="stats">
+      <Stat label={m.mempool} value={s && common.txCount(s.mempool_txs)} note={s && formatBytes(s.mempool_bytes)} />
+      <Stat label={m.tps} value={s && m.tpsValue(s.tps.toFixed(s.tps < 10 ? 2 : 1))} note={m.tpsNote} />
+      <Stat label={m.totalTxs} value={s && common.txCount(s.totals.txs)} note={s && formatBytes(s.totals.tx_bytes)} />
+      <Stat label={m.assets} value={s && m.active(s.totals.assets_active)} note={s && m.redeemed(s.totals.assets_redeemed)} />
+    </dl>
+  );
+}
+
+/** 首屏底边：最新的几个区块，新的在前，用线连着。和官网首页是同一种画法。 */
+function LatestBlocks({ blocks }: { blocks?: BlockRow[] }) {
+  const { home: m, blocks: mb } = useM();
+  const now = useNow();
+  const rows = blocks?.slice(-CHAIN).reverse();
+  return (
+    <section aria-label={m.latestBlocks}>
+      <div className="mb-4 flex items-baseline justify-between gap-6">
+        <h2 className="heading text-lg">{m.latestBlocks}</h2>
+        <Link to={to.blocks()} className="link text-fg-2">
+          {m.allBlocks}
+        </Link>
+      </div>
+      {rows?.length === 0 ? (
+        <p className="chain-block block text-fg-2">
+          <span className="font-semibold text-fg">{mb.empty}</span> {mb.emptyHint}
+        </p>
+      ) : (
+        <ol className="chain" aria-busy={!rows}>
+          {rows
+            ? rows.map((b, i) => {
+                const txs = b.tx_count === 0 ? m.noTxs : m.blockTxs(b.tx_count);
+                return (
+                  <li key={b.height} className={cx(i === 0 && "animate-block-in")}>
+                    <Link to={to.block(b.height)} aria-label={m.blockLabel(formatInt(b.height), txs)} className="chain-block">
+                      <span className="num chain-height">{formatInt(b.height)}</span>
+                      <span className="num text-fg-2">{timeAgo(b.time_ms, now)}</span>
+                      <span className={cx("num", b.tx_count === 0 && "text-fg-2")}>{txs}</span>
+                      <span className="num chain-size text-fg-2">{formatBytes(b.block_bytes)}</span>
+                      <ChainBytes b={b} />
+                    </Link>
+                  </li>
+                );
+              })
+            : Array.from({ length: CHAIN }, (_, i) => (
+                <li key={i}>
+                  <span className="chain-block" />
+                </li>
+              ))}
+        </ol>
+      )}
+    </section>
+  );
+}
+
+/** 区块底边的一条：里面的交易由哪些字节组成。空块只有底色。 */
+function ChainBytes({ b }: { b: BlockRow }) {
+  const ml = b.sig_bytes[ML] ?? 0;
+  const slh = b.sig_bytes[SLH] ?? 0;
+  return (
+    <span aria-hidden className="chain-bytes">
+      {b.tx_count > 0 && (
+        <>
+          <span className="bg-body-bytes" style={{ flexGrow: Math.max(0, b.tx_bytes - ml - slh) }} />
+          <span className="bg-mldsa" style={{ flexGrow: ml }} />
+          <span className="bg-slhdsa" style={{ flexGrow: slh }} />
+        </>
+      )}
+    </span>
   );
 }
 
@@ -146,63 +200,35 @@ function SigPolicy({ s }: { s: Summary }) {
   const pct = (n: number) => (t.tx_bytes > 0 ? `${((n / t.tx_bytes) * 100).toFixed(1)}%` : "—");
   const avg = (bytes: number, n: number) => (n > 0 ? formatBytes(Math.round(bytes / n)) : "—");
   const days = s.params.dual_sig_min_days;
+  const note = (n: number) => (
+    <>
+      {pct(n)} <span className="ml-1 font-normal text-fg-2">{formatBytes(n)}</span>
+    </>
+  );
   return (
-    <div>
-      <p className="text-sm text-fg-2">
-        {days === 0
-          ? m.policyOff
-          : days === 1
-            ? m.policyAll
-            : m.policyFrom(days, retentionLabel(days))}
-      </p>
-      <dl className="mt-4 grid grid-cols-2 gap-4">
-        {(
-          [
-            ["single", t.single_txs, t.single_bytes],
-            ["dual", t.dual_txs, t.dual_bytes],
-          ] as const
-        ).map(([tier, n, bytes]) => (
-          <div key={tier}>
-            <dt>
-              <TierBadge tier={tier} />
-            </dt>
-            <dd className="mt-1.5">
-              <span className="num text-xl font-medium">{common.txCount(n)}</span>
-              <span className="num block text-sm text-fg-2">{m.avg(avg(bytes, n))}</span>
-            </dd>
-          </div>
-        ))}
-      </dl>
-      <div className="mt-5">
-        <p className="mb-1.5 text-sm text-fg-2">{m.bytesGo}</p>
-        <div
-          role="img"
-          aria-label={m.bytesLabel(pct(body), pct(ml), pct(slh))}
-          className="flex h-3 gap-px overflow-hidden rounded-full bg-line"
-        >
-          <span className="bg-body-bytes" style={{ flexGrow: body }} />
-          <span className="bg-mldsa" style={{ flexGrow: ml }} />
-          <span className="bg-slhdsa" style={{ flexGrow: slh }} />
-        </div>
-        <ul className="mt-2 grid grid-cols-3 gap-2 text-sm">
+    <Section title={m.policy} aside={<Link to={to.params()} className="link">{m.params}</Link>} flush>
+      <div className="split">
+        <p className="lede">{days === 0 ? m.policyOff : days === 1 ? m.policyAll : m.policyFrom(days, retentionLabel(days))}</p>
+        <dl className="grid grid-cols-2 gap-6 lg:justify-self-end lg:gap-16">
           {(
             [
-              [m.body, body, "bg-body-bytes"],
-              [m.sigOf(sigAlg(ML).short), ml, "bg-mldsa"],
-              [m.sigOf(sigAlg(SLH).short), slh, "bg-slhdsa"],
+              ["single", t.single_txs, t.single_bytes],
+              ["dual", t.dual_txs, t.dual_bytes],
             ] as const
-          ).map(([label, n, fill]) => (
-            <li key={label}>
-              <span className="flex items-center gap-1.5 text-fg-2">
-                <span aria-hidden className={`size-2 shrink-0 rounded-[2px] ${fill}`} />
-                <span className="truncate">{label}</span>
-              </span>
-              <span className="num">{pct(n)}</span>
-              <span className="num ml-1.5 text-fg-3">{formatBytes(n)}</span>
-            </li>
+          ).map(([tier, n, bytes]) => (
+            <Stat key={tier} label={<TierBadge tier={tier} />} value={common.txCount(n)} note={m.avg(avg(bytes, n))} />
           ))}
-        </ul>
+        </dl>
       </div>
-    </div>
+      <h3 className="mt-10 font-semibold">{m.bytesGo}</h3>
+      <BytesBar
+        label={m.bytesLabel(pct(body), pct(ml), pct(slh))}
+        parts={[
+          { label: m.body, bytes: body, note: note(body) },
+          { alg: ML, label: m.sigOf(sigAlg(ML).short), bytes: ml, note: note(ml) },
+          { alg: SLH, label: m.sigOf(sigAlg(SLH).short), bytes: slh, note: note(slh) },
+        ]}
+      />
+    </Section>
   );
 }

@@ -1,10 +1,10 @@
 import { txTypeLabel, type TxType } from "@eondeed/sdk";
-import { Panel, Segmented, SizeLegend } from "@eondeed/ui";
+import { Segmented, SizeLegend } from "@eondeed/ui";
 import { useSearchParams } from "react-router";
 import { useApi } from "../api";
 import { useM } from "../i18n";
+import { PageTitle, Section } from "../layout";
 import { PagedTable, txColumns } from "../lists";
-import { PageTitle } from "../shell";
 
 const TYPES: readonly (TxType | "")[] = ["", "PAY", "ISSUE", "TRANSFER", "REDEEM", "REGISTER"];
 
@@ -27,7 +27,8 @@ export function TxsPage() {
           />
         }
       />
-      <Panel aside={<SizeLegend />} flush>
+      <Section>
+        <SizeLegend className="mb-4 justify-end" />
         <PagedTable
           queryKey={["txs", "list", type]}
           fetchPage={(before) => api.txs({ before, limit: 30, type })}
@@ -37,7 +38,7 @@ export function TxsPage() {
           emptyTitle={type ? m.noneOfType : m.empty}
           emptyHint={type ? m.noneOfTypeHint : m.emptyHint}
         />
-      </Panel>
+      </Section>
     </>
   );
 }

@@ -22,12 +22,6 @@ const zh = {
   total: (size: number) => `共 ${formatBytes(size)}`,
   emptyBlock: (h: string) => `高度 ${h}，空块`,
   block: (h: string, n: number, bytes: number) => `高度 ${h}，${n} 笔交易，${formatBytes(bytes)}`,
-  confirming: "正在确认高度",
-  round: (n: number) => `第 ${n} 轮`,
-  roundChanged: (n: number) => `第 ${n} 轮（换过提议者）`,
-  prevote: "预投票",
-  precommit: "预提交",
-  votePower: (step: string) => `${step}投票权`,
 };
 
 const en: typeof zh = {
@@ -51,12 +45,6 @@ const en: typeof zh = {
   total: (size) => `${formatBytes(size)} total`,
   emptyBlock: (h) => `Height ${h}, empty block`,
   block: (h, n, bytes) => `Height ${h}, ${plural(n, "transaction")}, ${formatBytes(bytes)}`,
-  confirming: "Confirming height",
-  round: (n) => `Round ${n}`,
-  roundChanged: (n) => `Round ${n} (proposer changed)`,
-  prevote: "Prevote",
-  precommit: "Precommit",
-  votePower: (step) => `${step} voting power`,
 };
 
 export const uiText: Dict<typeof zh> = { zh, en };

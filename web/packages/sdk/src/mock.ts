@@ -327,8 +327,9 @@ export function createMockApi(opts: MockOptions = {}): Api {
   function consensus(i: number): ConsensusState {
     const h = head();
     const phase = Math.min(0.999, Math.max(0, (Date.now() - h.time_ms) / interval));
-    const stepName = (["propose", "prevote", "precommit", "commit"] as const)[Math.floor(phase * 4)] ?? "commit";
-    const at = { propose: 0, prevote: 1, precommit: 2, commit: 3 }[stepName];
+    // 和真的节点一样，先等到出块时间，再提议和投票。
+    const at = Math.floor(phase * 8) - 4;
+    const stepName = at < 0 ? "new-height" : ((["propose", "prevote", "precommit", "commit"] as const)[at] ?? "commit");
     return {
       height: h.height + 1,
       round: 0,

@@ -9,7 +9,8 @@
     "build": "vite build",
     "preview": "vite preview",
     "typecheck": "tsc -p tsconfig.json",
-    "test": "vitest run --passWithNoTests"
+    "test": "vitest run",
+    "font": "node scripts/heading-font.mjs"
   },
   "dependencies": {
     "@eondeed/sdk": "workspace:*",

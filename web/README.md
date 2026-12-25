@@ -72,6 +72,14 @@ go run ./cmd/rwascan --rpc http://127.0.0.1:8545 --static web/apps/explorer/dist
 
 然后打开 <http://127.0.0.1:8088>。
 
+版面和官网 www.eondeed.com 一致：内容铺满屏幕宽度，段落之间换底色，用细线分隔，不套卡片。结构在 `apps/explorer/src/layout.tsx`，样式在 `src/index.css`。
+
+中文大标题用思源黑体 Bold，只带词典里出现过的字。改了中文词典以后，如果测试提示缺字，就重新裁一次（参数是本机的思源黑体可变字体）：
+
+```bash
+pnpm --filter @eondeed/explorer font ~/Library/Fonts/NotoSansSC-VariableFont_wght.ttf
+```
+
 ## 钱包
 
 钱包分三层，密钥只在最里面一层：

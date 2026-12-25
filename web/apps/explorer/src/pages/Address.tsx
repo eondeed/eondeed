@@ -1,9 +1,10 @@
-import { ApiError, apiErrorText, formatAmount, isHash } from "@eondeed/sdk";
-import { EmptyState, ErrorState, HashText, Identicon, Panel, Segmented, Skeleton, StatusPill } from "@eondeed/ui";
+import { ApiError, formatAmount, isHash } from "@eondeed/sdk";
+import { HashText, Identicon, Segmented, Skeleton, StatusPill } from "@eondeed/ui";
 import { useQuery } from "@tanstack/react-query";
 import { useParams, useSearchParams } from "react-router";
 import { useApi } from "../api";
 import { useM } from "../i18n";
+import { Empty, Failed, Section } from "../layout";
 import { assetColumns, PagedTable, txColumns } from "../lists";
 
 const TABS = ["txs", "held", "issued"] as const;
@@ -18,48 +19,48 @@ export function AddressPage() {
 
   if (!isHash(addr)) {
     return (
-      <Panel>
-        <EmptyState title={m.invalid} hint={m.invalidHint} />
-      </Panel>
+      <Section>
+        <Empty page title={m.invalid} hint={m.invalidHint} />
+      </Section>
     );
   }
   if (q.isError && !(q.error instanceof ApiError && q.error.notFound)) {
     return (
-      <Panel>
-        <ErrorState title={m.loadError} detail={apiErrorText(q.error)} onRetry={() => void q.refetch()} />
-      </Panel>
+      <Section>
+        <Failed page title={m.loadError} error={q.error} onRetry={() => void q.refetch()} />
+      </Section>
     );
   }
   const a = q.data;
 
   return (
-    <div className="grid gap-5">
-      <section className="rounded-panel border border-line bg-surface p-6 shadow-panel">
-        <div className="flex flex-wrap items-start gap-x-5 gap-y-4">
-          <Identicon value={addr} size={52} />
+    <>
+      <Section>
+        <div className="flex flex-wrap items-end gap-x-6 gap-y-5">
+          <Identicon value={addr} size={72} />
           <div className="min-w-0 flex-1">
-            <h1 className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[1.35rem] leading-tight font-semibold tracking-tight">
+            <h1 className="heading t-1 flex flex-wrap items-center gap-x-4 gap-y-1">
               {m.title}
               {a?.validator_power ? (
-                <span className="rounded-chip bg-line px-2 py-0.5 text-sm font-normal text-fg-2">
+                <span className="rounded-chip bg-line px-2.5 py-1 font-sans text-base leading-normal font-normal tracking-normal text-fg-2">
                   {m.validator(<span className="num text-fg">{a.validator_power}</span>)}
                 </span>
               ) : null}
             </h1>
-            <HashText value={addr} full className="mt-1.5 text-fg-2" />
+            <HashText value={addr} full className="mt-2 text-fg-2" />
           </div>
           <div className="text-right max-sm:w-full max-sm:text-left">
-            <p className="text-sm text-fg-2">{m.balance}</p>
+            <p className="text-fg-2">{m.balance}</p>
             {a ? (
-              <p className="num text-[1.9rem] leading-tight font-semibold tracking-tight">
-                {formatAmount(a.balance)} <span className="text-base font-normal text-fg-2">RWC</span>
+              <p className="num heading t-1">
+                {formatAmount(a.balance)} <span className="text-[0.45em] tracking-normal text-fg-2">RWC</span>
               </p>
             ) : (
               <Skeleton className="mt-1 ml-auto h-9 w-40" />
             )}
           </div>
         </div>
-        <dl className="mt-6 grid grid-cols-2 gap-x-6 gap-y-4 border-t border-line pt-5 sm:grid-cols-3 lg:grid-cols-5">
+        <dl className="mt-9 grid grid-cols-2 gap-x-6 gap-y-5 border-t border-line-strong pt-6 sm:grid-cols-3 lg:grid-cols-5">
           <Item label={m.registration}>
             {a ? (
               a.registered ? (
@@ -88,28 +89,24 @@ export function AddressPage() {
           <Item label={m.tabs.issued}>{a ? <span className="num">{common.receiptCount(a.issued)}</span> : <Skeleton className="h-5 w-16" />}</Item>
         </dl>
         {a?.keys && (
-          <p className="mt-5 text-sm text-fg-2">
+          <p className="mt-7 text-fg-2">
             {m.keys(a.keys.mldsa44, a.keys.slhdsa_sha2_128s, a.keys.mlkem768)}
           </p>
         )}
         {a && !a.registered && (
-          <p className="mt-5 max-w-[70ch] text-sm text-fg-2">
-            {m.unregisteredText}
-          </p>
+          <p className="lede mt-7">{m.unregisteredText}</p>
         )}
-      </section>
+      </Section>
 
-      <Panel
-        title={
+      <Section tone="band">
+        <div className="mb-5">
           <Segmented
             label={m.list}
             options={TABS.map((value) => ({ value, label: m.tabs[value] }))}
             value={tab}
             onChange={(v) => setParams(v === "txs" ? {} : { tab: v }, { replace: true })}
           />
-        }
-        flush
-      >
+        </div>
         {tab === "txs" && (
           <PagedTable
             queryKey={["txs", "addr", addr]}
@@ -141,15 +138,15 @@ export function AddressPage() {
             emptyTitle={m.issuedEmpty}
           />
         )}
-      </Panel>
-    </div>
+      </Section>
+    </>
   );
 }
 
 function Item({ label, hint, children }: { label: string; hint?: string; children: React.ReactNode }) {
   return (
     <div>
-      <dt className="text-sm text-fg-2" title={hint}>
+      <dt className="text-fg-2" title={hint}>
         {label}
       </dt>
       <dd className="mt-1">{children}</dd>

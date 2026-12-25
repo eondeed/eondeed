@@ -1,11 +1,11 @@
 import { statusLabel, tierLabel } from "@eondeed/sdk";
-import { Panel, Segmented } from "@eondeed/ui";
+import { Segmented } from "@eondeed/ui";
 import { useQuery } from "@tanstack/react-query";
 import { useSearchParams } from "react-router";
 import { useApi } from "../api";
 import { useM } from "../i18n";
+import { PageTitle, Section } from "../layout";
 import { assetColumns, PagedTable } from "../lists";
-import { PageTitle } from "../shell";
 
 const STATUS = ["", "active", "redeemed"] as const;
 const TIER = ["", "single", "dual"] as const;
@@ -52,7 +52,7 @@ export function AssetsPage() {
           </div>
         }
       />
-      <Panel flush>
+      <Section>
         <PagedTable
           queryKey={["assets", "list", status, tier]}
           fetchPage={(before) => api.assets({ before, limit: 30, status, tier })}
@@ -62,7 +62,7 @@ export function AssetsPage() {
           emptyTitle={status || tier ? m.none : m.empty}
           emptyHint={status || tier ? m.noneHint : m.emptyHint}
         />
-      </Panel>
+      </Section>
     </>
   );
 }

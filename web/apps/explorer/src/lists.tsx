@@ -1,5 +1,4 @@
 import {
-  apiErrorText,
   formatAmount,
   formatBytes,
   formatInt,
@@ -14,8 +13,6 @@ import {
 import {
   AddressTag,
   DataTable,
-  EmptyState,
-  ErrorState,
   HashText,
   LoadMore,
   SizeBar,
@@ -29,6 +26,7 @@ import { ArrowRight } from "lucide-react";
 import { Link } from "react-router";
 import { useNow } from "./api";
 import { currentMessages, useM } from "./i18n";
+import { Empty, Failed } from "./layout";
 import { to } from "./routes";
 
 // 一笔带双签的 REGISTER 约 12.9 KB，是链上最大的交易。交易列表里的字节条以它为满格。
@@ -60,20 +58,6 @@ export function blockColumns(now: number): Column<BlockRow>[] {
       header: common.size,
       align: "right",
       cell: (b) => <span className="num whitespace-nowrap">{formatBytes(b.block_bytes)}</span>,
-    },
-    {
-      key: "commit",
-      header: m.commit,
-      hideBelow: "sm",
-      cell: (b) =>
-        b.total_power > 0 ? (
-          <span className="whitespace-nowrap text-fg-2">
-            {m.signedBy(b.signers, b.total_power)}
-            {b.round > 0 && <span className="ml-1.5 text-warn">{m.round(b.round)}</span>}
-          </span>
-        ) : (
-          <span className="text-fg-3">{m.noCommit}</span>
-        ),
     },
   ];
 }
@@ -153,7 +137,7 @@ export function assetColumns(now: number): Column<AssetRow>[] {
       cell: (a) => (
         <span className="whitespace-nowrap">
           {retentionLabel(a.retention_days)}
-          {a.retention_days % 365 === 0 && <span className="num ml-1.5 text-fg-3">{common.days(a.retention_days)}</span>}
+          {a.retention_days % 365 === 0 && <span className="num ml-1.5 text-fg-3 max-sm:hidden">{common.days(a.retention_days)}</span>}
         </span>
       ),
     },
@@ -175,6 +159,7 @@ export function assetColumns(now: number): Column<AssetRow>[] {
       key: "time",
       header: m.updated,
       align: "right",
+      hideBelow: "sm",
       cell: (a) => <span className="whitespace-nowrap text-fg-2">{timeAgo(a.updated_time_ms, now)}</span>,
     },
   ];
@@ -209,7 +194,7 @@ export function PagedTable<T>({
     getNextPageParam: (last) => last.next_before,
   });
   if (q.isError) {
-    return <ErrorState title={m.loadError} detail={apiErrorText(q.error)} onRetry={() => void q.refetch()} />;
+    return <Failed title={m.loadError} error={q.error} onRetry={() => void q.refetch()} />;
   }
   const rows = q.data?.pages.flatMap((p) => p.items);
   return (
@@ -219,7 +204,7 @@ export function PagedTable<T>({
         columns={columns(now)}
         rows={rows}
         rowKey={rowKey}
-        empty={<EmptyState title={emptyTitle} hint={emptyHint} />}
+        empty={<Empty title={emptyTitle} hint={emptyHint} />}
       />
       <LoadMore hasMore={!!q.hasNextPage} loading={q.isFetchingNextPage} onClick={() => void q.fetchNextPage()} />
     </>

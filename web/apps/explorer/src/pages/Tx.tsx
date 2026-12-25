@@ -12,28 +12,14 @@ import {
   txTypeLabel,
   type TxDetail,
 } from "@eondeed/sdk";
-import {
-  AddressTag,
-  EmptyState,
-  ErrorState,
-  Field,
-  Fields,
-  HashText,
-  Panel,
-  SigAlgChip,
-  SizeBar,
-  Skeleton,
-  StatusPill,
-  TierBadge,
-  TxTypeTag,
-} from "@eondeed/ui";
+import { AddressTag, HashText, Skeleton, StatusPill, TierBadge, TxTypeTag } from "@eondeed/ui";
 import { useQuery } from "@tanstack/react-query";
 import { useState } from "react";
 import { Link, useParams } from "react-router";
 import { useApi, useNow } from "../api";
 import { useM } from "../i18n";
+import { BytesBar, Empty, Failed, Field, Fields, Loading, PageTitle, Section } from "../layout";
 import { to } from "../routes";
-import { PageTitle } from "../shell";
 
 export function TxPage() {
   const { common, tx: m } = useM();
@@ -49,23 +35,23 @@ export function TxPage() {
   if (q.isError) {
     const missing = q.error instanceof ApiError && q.error.notFound;
     return (
-      <Panel>
+      <Section>
         {missing ? (
-          <EmptyState
+          <Empty
+            page
             title={m.missing}
             hint={m.missingHint}
-            action={<Link to={to.txs()} className="link">{m.seeAll}</Link>}
+            action={<Link to={to.txs()} className="button">{m.seeAll}</Link>}
           />
         ) : (
-          <ErrorState title={m.loadError} detail={apiErrorText(q.error)} onRetry={() => void q.refetch()} />
+          <Failed page title={m.loadError} error={q.error} onRetry={() => void q.refetch()} />
         )}
-      </Panel>
+      </Section>
     );
   }
   const t = q.data;
-  if (!t) return <Skeleton className="h-96 w-full rounded-panel" />;
+  if (!t) return <Loading />;
   const confirmed = t.status === "confirmed";
-  const sigBytes = t.sig_algs.reduce((n, a) => n + sigAlg(a).sigBytes, 0);
 
   return (
     <>
@@ -80,61 +66,70 @@ export function TxPage() {
           )
         }
       />
-      <div className="grid gap-5">
-        <Panel flush>
-          <Fields>
-            <Field label={m.id}>
-              <HashText value={t.txid} full />
+      <Section>
+        <Fields>
+          <Field label={m.id}>
+            <HashText value={t.txid} full />
+          </Field>
+          <Field label={m.type}>
+            <TxTypeTag type={t.type} />
+          </Field>
+          <Field label={m.sender}>
+            <AddressTag address={t.sender} href={to.address(t.sender)} copy />
+          </Field>
+          <Payload t={t} />
+          <Field label={m.fee} hint={m.feeHint}>
+            <span className="num">{formatAmount(t.fee)} RWC</span>
+            <span className="num ml-2 text-fg-3">{common.minUnit(Number(t.fee))}</span>
+          </Field>
+          <Field label="Nonce" hint={m.nonceHint}>
+            <span className="num">{t.nonce}</span>
+          </Field>
+          {confirmed && t.height !== undefined && (
+            <Field label={m.block}>
+              <Link to={to.block(t.height)} className="link num">
+                {formatInt(t.height)}
+              </Link>
+              {t.block_tx_count !== undefined && <span className="ml-2 text-fg-2">{m.position(t.index + 1, t.block_tx_count)}</span>}
             </Field>
-            <Field label={m.type}>
-              <TxTypeTag type={t.type} />
-            </Field>
-            <Field label={m.sender}>
-              <AddressTag address={t.sender} href={to.address(t.sender)} copy />
-            </Field>
-            <Payload t={t} />
-            <Field label={m.fee} hint={m.feeHint}>
-              <span className="num">{formatAmount(t.fee)} RWC</span>
-              <span className="num ml-2 text-fg-3">{common.minUnit(Number(t.fee))}</span>
-            </Field>
-            <Field label="Nonce" hint={m.nonceHint}>
-              <span className="num">{t.nonce}</span>
-            </Field>
-            {confirmed && t.height !== undefined && (
-              <Field label={m.block}>
-                <Link to={to.block(t.height)} className="link num">
-                  {formatInt(t.height)}
-                </Link>
-                {t.block_tx_count !== undefined && <span className="ml-2 text-fg-2">{m.position(t.index + 1, t.block_tx_count)}</span>}
-              </Field>
-            )}
-          </Fields>
-        </Panel>
+          )}
+        </Fields>
+      </Section>
 
-        <Panel title={m.sigs}>
-          <div className="grid gap-5 md:grid-cols-[minmax(0,1fr)_minmax(0,1.2fr)] md:items-center">
-            <ul className="grid gap-2">
-              {t.sig_algs.map((a) => (
-                <li key={a} className="flex items-baseline justify-between gap-4">
-                  <SigAlgChip alg={a} />
-                  <span className="text-sm text-fg-2">{sigAlgRole(a)}</span>
-                </li>
-              ))}
-            </ul>
-            <div>
-              <p className="num text-xl font-medium">{formatBytes(t.size)}</p>
-              <SizeBar size={t.size} sigAlgs={t.sig_algs} className="mt-2 h-2.5" />
-              <p className="mt-2 text-sm text-fg-2">
-                {m.split(formatBytes(sigBytes), formatBytes(Math.max(0, t.size - sigBytes)))}
-              </p>
-            </div>
-          </div>
-        </Panel>
-
-        {confirmed && <Inclusion t={t} />}
-        <RawBytes id={t.txid} />
-      </div>
+      <SigBytes t={t} />
+      {confirmed && <Inclusion t={t} />}
+      <RawBytes id={t.txid} tone={confirmed ? "band" : "ink"} />
     </>
+  );
+}
+
+/** 这笔交易的字节：总数在左，构成按比例铺在底边。 */
+function SigBytes({ t }: { t: TxDetail }) {
+  const { home, tx: m } = useM();
+  const sigs = t.sig_algs.map((alg) => ({ alg, bytes: sigAlg(alg).sigBytes }));
+  const sigBytes = sigs.reduce((n, s) => n + s.bytes, 0);
+  const body = Math.max(0, t.size - sigBytes);
+  const parts = [
+    { label: home.body, bytes: body, note: formatBytes(body) },
+    ...sigs.map((s) => ({
+      alg: s.alg,
+      label: home.sigOf(sigAlg(s.alg).short),
+      bytes: s.bytes,
+      note: (
+        <>
+          {formatBytes(s.bytes)} <span className="ml-1 font-normal text-fg-2">{sigAlgRole(s.alg)}</span>
+        </>
+      ),
+    })),
+  ];
+  return (
+    <Section tone="band" title={m.sigs} flush>
+      <div className="flex flex-wrap items-baseline gap-x-6 gap-y-1">
+        <p className="num heading t-1">{formatBytes(t.size)}</p>
+        <p className="text-fg-2">{m.split(formatBytes(sigBytes), formatBytes(body))}</p>
+      </div>
+      <BytesBar parts={parts} label={parts.map((p) => `${p.label} ${formatBytes(p.bytes)}`).join(", ")} />
+    </Section>
   );
 }
 
@@ -148,7 +143,7 @@ function Payload({ t }: { t: TxDetail }) {
             <AddressTag address={t.payload.to} href={to.address(t.payload.to)} copy />
           </Field>
           <Field label={m.amount}>
-            <span className="num text-lg font-medium">{formatAmount(t.payload.amount)} RWC</span>
+            <span className="num heading t-3">{formatAmount(t.payload.amount)} RWC</span>
           </Field>
         </>
       );
@@ -199,7 +194,7 @@ function Payload({ t }: { t: TxDetail }) {
     case "REGISTER":
       return (
         <Field label={m.registeredKeys}>
-          <ul className="grid gap-1 text-sm">
+          <ul className="grid gap-1">
             <li>
               ML-DSA-44 <span className="num text-fg-2">{common.bytes(t.payload.mldsa44.length / 2)}</span>
             </li>
@@ -219,31 +214,32 @@ function Inclusion({ t }: { t: TxDetail }) {
   const m = useM().tx;
   const proof = t.inclusion_proof ?? [];
   return (
-    <Panel title={m.proof} aside={m.siblings(proof.length)}>
-      <p className="max-w-[68ch] text-sm text-fg-2">
+    <Section title={m.proof} aside={m.siblings(proof.length)}>
+      <p className="lede">
         {proof.length === 0 ? m.proofSingle : m.proofText}
       </p>
       {proof.length > 0 && (
-        <ol className="mt-3 grid gap-1.5">
+        <ol className="mt-5 grid gap-1.5">
           {proof.map((h, i) => (
             <li key={h} className="flex items-baseline gap-3">
-              <span className="num w-5 shrink-0 text-right text-sm text-fg-3">{i + 1}</span>
+              <span className="num w-5 shrink-0 text-right text-fg-2">{i + 1}</span>
               <HashText value={h} head={32} tail={16} />
             </li>
           ))}
         </ol>
       )}
-    </Panel>
+    </Section>
   );
 }
 
-function RawBytes({ id }: { id: string }) {
+function RawBytes({ id, tone }: { id: string; tone: "ink" | "band" }) {
   const m = useM().tx;
   const api = useApi();
   const [open, setOpen] = useState(false);
   const q = useQuery({ queryKey: ["tx", id, "raw"], queryFn: () => api.tx(id, true), enabled: open });
   return (
-    <Panel
+    <Section
+      tone={tone}
       title={m.raw}
       aside={
         <button type="button" onClick={() => setOpen((v) => !v)} className="link" aria-expanded={open}>
@@ -252,18 +248,18 @@ function RawBytes({ id }: { id: string }) {
       }
     >
       {!open ? (
-        <p className="text-sm text-fg-2">{m.rawText}</p>
+        <p className="lede">{m.rawText}</p>
       ) : q.data?.raw ? (
-        <pre className="max-h-72 overflow-auto rounded-control bg-sunken p-3 font-mono text-xs leading-relaxed break-all whitespace-pre-wrap text-fg-2">
+        <pre className="max-h-80 overflow-auto rounded-control bg-sunken p-5 font-mono text-sm leading-relaxed break-all whitespace-pre-wrap text-fg-2">
           {q.data.raw}
         </pre>
       ) : q.isError ? (
-        <p className="text-sm text-bad">{m.rawError(apiErrorText(q.error))}</p>
+        <p className="text-bad">{m.rawError(apiErrorText(q.error))}</p>
       ) : q.data ? (
-        <p className="text-sm text-fg-2">{m.rawNone}</p>
+        <p className="text-fg-2">{m.rawNone}</p>
       ) : (
         <Skeleton className="h-24 w-full" />
       )}
-    </Panel>
+    </Section>
   );
 }
