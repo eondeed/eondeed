@@ -305,11 +305,19 @@ func (r *runner) sameChain() error {
 //
 // 只比较本机记下的两个时刻，不看节点对提交的答复：提交的答复丢了以后，同一笔
 // 交易再交一次，节点答“已确认”是正常的，不能凭它作废。
+//
+// 负载里的一笔在区块里看到了，本次运行却根本没有提交过它，也是一样：窗口结束时还
+// 没轮到的交易，被别的程序提交了。它不在逐笔的结果里，却算进了区块的笔数和字节数。
 func (r *runner) submittedFirst() error {
+	const why = "有别的程序在提交同一份负载，或者链上留着上一次运行的交易，这次运行作废"
 	for g := range r.tx {
 		st := &r.tx[g]
-		if !st.sent || st.height == 0 {
+		if st.height == 0 {
 			continue
+		}
+		if !st.sent {
+			return fmt.Errorf("负载的第 %d 笔（序列 %d，账户 %s）在高度 %d 的区块里，本次运行却没有提交过它。%s",
+				g, r.w.Entries[g].Lane, r.senderOf(g), st.height, why)
 		}
 		first := time.Duration(-1)
 		for _, t := range r.blocks[st.height].seen {
@@ -320,15 +328,19 @@ func (r *runner) submittedFirst() error {
 		if first < 0 || first >= st.submit {
 			continue
 		}
-		sender := "未知"
-		if tx, err := types.DecodeTx(r.w.Entries[g].Raw); err == nil {
-			sender = tx.Body.Sender.String()
-		}
-		return fmt.Errorf("负载的第 %d 笔（序列 %d，账户 %s）确认早于提交：本次运行在 %.1f 毫秒时才提交它，它所在的高度 %d 的区块在 %.1f 毫秒时就已经看到了。"+
-			"有别的程序在提交同一份负载，或者链上留着上一次运行的交易，这次运行作废",
-			g, r.w.Entries[g].Lane, sender, ms(st.submit), st.height, ms(first))
+		return fmt.Errorf("负载的第 %d 笔（序列 %d，账户 %s）确认早于提交：本次运行在 %.1f 毫秒时才提交它，它所在的高度 %d 的区块在 %.1f 毫秒时就已经看到了。%s",
+			g, r.w.Entries[g].Lane, r.senderOf(g), ms(st.submit), st.height, ms(first), why)
 	}
 	return nil
+}
+
+// senderOf 返回负载第 g 笔的账户，写在报错里。
+func (r *runner) senderOf(g int) string {
+	tx, err := types.DecodeTx(r.w.Entries[g].Raw)
+	if err != nil {
+		return "未知"
+	}
+	return tx.Body.Sender.String()
 }
 
 // preflight 确认各节点跑的是负载对应的那条链、是同一条链上的不同节点，

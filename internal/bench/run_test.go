@@ -532,6 +532,18 @@ func TestRunPreflightBoundsConcurrentQueries(t *testing.T) {
 // 场景：只有一条序列，每两秒发一笔。第 1 笔（签发）确认之后，测试自己把第 2 笔
 // （转让）交给节点，它在下一块就确认了；本次运行要到两秒那一刻才提交它。
 func TestRunFailsWhenConfirmedBeforeSubmit(t *testing.T) {
+	runWithIntruder(t, 2500*time.Millisecond, "确认早于提交")
+}
+
+// 同样的场景，窗口在第 2 笔轮到之前就结束了：本次运行没有提交过它，它却在区块里。
+func TestRunFailsWhenConfirmedWithoutSubmit(t *testing.T) {
+	runWithIntruder(t, 1100*time.Millisecond, "本次运行却没有提交过它")
+}
+
+// runWithIntruder 运行 window 这么久，当中有人抢先提交了负载的第 2 笔。运行应当作废，
+// 报错里有 want。
+func runWithIntruder(t *testing.T, window time.Duration, want string) {
+	t.Helper()
 	spec := smallSpec(0, 0)
 	spec.Lanes, spec.Txs = 1, 6
 	w := mustGenerate(t, spec)
@@ -567,18 +579,18 @@ func TestRunFailsWhenConfirmedBeforeSubmit(t *testing.T) {
 
 	began := time.Now()
 	_, err = Run(context.Background(), w, RunConfig{
-		RPC: []string{url}, Rate: 0.5, Duration: 2500 * time.Millisecond, Drain: 2 * time.Second, Poll: 10 * time.Millisecond,
+		RPC: []string{url}, Rate: 0.5, Duration: window, Drain: 2 * time.Second, Poll: 10 * time.Millisecond,
 	})
 	if problem := <-intruded; problem != "" {
 		t.Fatalf("场景没有搭起来：%s", problem)
 	}
-	if time.Since(began) < 2*time.Second {
-		t.Fatalf("场景没有搭起来：运行只持续了 %s，第 2 笔还没有轮到提交", time.Since(began).Round(time.Millisecond))
+	if took := time.Since(began); took < window {
+		t.Fatalf("场景没有搭起来：运行只持续了 %s", took.Round(time.Millisecond))
 	}
 	if err == nil {
-		t.Fatal("第 2 笔在本次运行提交它之前就确认了，这次运行应当作废")
+		t.Fatal("第 2 笔是别人提交的，这次运行应当作废")
 	}
-	for _, want := range []string{"确认早于提交", "负载的第 1 笔", "序列 0", "账户 " + first.Body.Sender.String(), "这次运行作废"} {
+	for _, want := range []string{want, "负载的第 1 笔", "序列 0", "账户 " + first.Body.Sender.String(), "这次运行作废"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Fatalf("报错里应当有“%s”，实际 %v", want, err)
 		}
