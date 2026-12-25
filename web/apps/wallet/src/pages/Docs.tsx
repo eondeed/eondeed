@@ -340,7 +340,9 @@ export function AuditModal({ assetId: initial = "", onClose }: { assetId?: strin
   const [root, setRoot] = useState("");
   const [out, setOut] = useState("");
   const { busy, error, result, run, reset } = useRun<AuditResult>();
-  const ready = (file || isHash(assetId)) && (!root || isHash(root));
+  // 状态根只用来核对证据包。直接按仓单 ID 审计取的是最新高度，手上的状态根对不到那个高度。
+  const trusted = file ? root : "";
+  const ready = (file || isHash(assetId)) && (!trusted || isHash(trusted));
 
   return (
     <Modal
@@ -366,7 +368,7 @@ export function AuditModal({ assetId: initial = "", onClose }: { assetId?: strin
               type="button"
               className="btn btn-primary"
               disabled={!ready || busy}
-              onClick={() => void run(() => t.call("asset.audit", { asset_id: file ? undefined : assetId, file: file || undefined, root: root || undefined, out: out || undefined }))}
+              onClick={() => void run(() => t.call("asset.audit", { asset_id: file ? undefined : assetId, file: file || undefined, root: trusted || undefined, out: out || undefined }))}
             >
               {busy ? m.docs.audit.busy : m.docs.audit.start}
             </button>
@@ -446,8 +448,9 @@ export function AuditModal({ assetId: initial = "", onClose }: { assetId?: strin
               </>
             )}
           </div>
-          <RootField value={root} onChange={setRoot} />
-          {!file && (
+          {file ? (
+            <RootField value={root} onChange={setRoot} />
+          ) : (
             <div className="flex flex-wrap items-center gap-3 text-sm">
               <button type="button" className="btn btn-sm" onClick={() => void t.pickSavePath(m.docs.audit.bundleFile(assetId.slice(0, 8))).then((p) => p && setOut(p))}>
                 {m.docs.audit.saveBundle}

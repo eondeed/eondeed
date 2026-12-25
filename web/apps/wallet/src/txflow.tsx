@@ -1,14 +1,15 @@
 // 所有交易共用的流程：填表 → 摘要 → 签名 → 结果。
 // “签名”这一步逐个列出要带的签名：SLH-DSA 比较慢，过程看得见。
-import { formatBytes, formatInt, retentionLabel, sigAlg, sigAlgRole, txTypeLabel } from "@eondeed/sdk";
+import { formatBytes, formatInt, formatTime, retentionLabel, sigAlg, sigAlgRole, timeAgo, txTypeLabel, type TxType } from "@eondeed/sdk";
 import { cx, HashText, SizeBar, TierBadge } from "@eondeed/ui";
+import { useQueryClient } from "@tanstack/react-query";
 import { Check, CircleCheckBig, CircleX, ExternalLink, LoaderCircle } from "lucide-react";
 import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { useM } from "./i18n";
 import { errorText, Modal, Money, Notice, Who } from "./kit";
 import { useExplorer } from "./overlay";
 import { useWallet } from "./store";
-import type { Confirmation, Preview, ProgressEvent, Sent, TxRequest, WalletError } from "./types";
+import type { Activity, Confirmation, Preview, ProgressEvent, Sent, TxRequest, WalletError } from "./types";
 
 export interface FormStep {
   label: string;
@@ -39,9 +40,12 @@ export function TxWizard({
 }) {
   const m = useM();
   const { t, on, toast } = useWallet();
+  const qc = useQueryClient();
   const [formAt, setFormAt] = useState(0);
   const [phase, setPhase] = useState<Phase>(formSteps.length ? "form" : "summary");
   const [preview, setPreview] = useState<Preview | null>(null);
+  /** 用户看过之前断线的那几笔，仍要再发。 */
+  const [ack, setAck] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<WalletError | null>(null);
   const [stage, setStage] = useState<ProgressEvent["stage"] | null>(null);
@@ -56,6 +60,7 @@ export function TxWizard({
   async function review() {
     setBusy(true);
     setError(null);
+    setAck(false);
     try {
       setPreview(await t.call("tx.preview", request()));
       setPhase("summary");
@@ -107,6 +112,8 @@ export function TxWizard({
       setError(err);
       setPhase("failed");
     }
+    // 被拒绝、断线的也会记进活动里。
+    void qc.invalidateQueries({ queryKey: ["activity"] });
   }
 
   function close() {
@@ -115,6 +122,7 @@ export function TxWizard({
   }
 
   const explorer = useExplorer();
+  const unresolved = preview?.unresolved ?? [];
 
   let body: ReactNode;
   let footer: ReactNode;
@@ -159,6 +167,7 @@ export function TxWizard({
   } else if (phase === "summary") {
     body = preview ? (
       <div className="grid gap-4">
+        {unresolved.length > 0 && <Unresolved items={unresolved} ack={ack} onAck={setAck} />}
         <Summary p={preview} />
         {summaryNote}
         {preview.omits_required_sig && (
@@ -186,7 +195,7 @@ export function TxWizard({
             {m.common.cancel}
           </button>
         )}
-        <button type="button" className="btn btn-primary" disabled={!preview || !preview.enough} onClick={() => void sign()}>
+        <button type="button" className="btn btn-primary" disabled={!preview || !preview.enough || (unresolved.length > 0 && !ack)} onClick={() => void sign()}>
           {m.flow.signAndSubmit}
         </button>
       </>
@@ -278,6 +287,38 @@ export function TxWizard({
     <Modal title={title} onClose={close} steps={steps} step={at} footer={footer} locked={phase === "signing"}>
       {body}
     </Modal>
+  );
+}
+
+/**
+ * 之前断线时提交的交易，和现在向节点问到的结果。放在摘要最前面，勾选之后才能签名：
+ * 上一笔其实已经生效的话，再签一次就是另一笔，会付两次款或签发两张仓单。
+ */
+function Unresolved({ items, ack, onAck }: { items: Activity[]; ack: boolean; onAck: (v: boolean) => void }) {
+  const m = useM();
+  return (
+    <Notice tone="warn">
+      <p className="font-medium">{m.flow.earlier(items.length)}</p>
+      <ul className="mt-2 grid gap-2.5">
+        {items.map((a) => (
+          <li key={a.txid}>
+            <span className="flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5">
+              <span>{txTypeLabel(a.kind.toUpperCase() as TxType)}</span>
+              {a.amount && <Money value={a.amount} className="font-medium" />}
+              {a.to && <Who address={a.to} />}
+              <span className="text-fg-2" title={formatTime(a.time_ms)}>
+                {timeAgo(a.time_ms)}
+              </span>
+            </span>
+            <span className="mt-0.5 block">{a.status === "rejected" ? null : m.flow.earlierNow[a.status]}</span>
+          </li>
+        ))}
+      </ul>
+      <label className="mt-3 flex items-start gap-2.5 border-t border-warn/25 pt-2.5">
+        <input type="checkbox" checked={ack} onChange={(e) => onAck(e.target.checked)} className="mt-1 size-4 shrink-0 accent-[var(--text)]" />
+        <span>{m.flow.earlierAck}</span>
+      </label>
+    </Notice>
   );
 }
 

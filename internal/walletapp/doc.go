@@ -51,9 +51,20 @@ func (s *Service) packageFor(assetID, path string) (string, *material.Package, e
 		if err != nil {
 			return "", nil, errf(CodeInvalid, "资产 ID 无效")
 		}
-		path = s.PackagePath(id)
-		if _, err := os.Stat(path); err != nil {
+		paths := s.packagePaths(id)
+		if len(paths) == 0 {
 			return "", nil, errf(CodeNotFound, "本机没有这张仓单的资料包。资料包由发行人保存，可以请对方发一份过来")
+		}
+		path = paths[0]
+		if len(paths) > 1 {
+			// 同一个资产 ID 签发过不止一次，只有一次上了链。以链上的承诺为准，不猜。
+			as, err := s.fetchAsset(id, nil)
+			if err != nil {
+				return "", nil, err
+			}
+			if match, pkg := s.packageOf(id, as.Commitment); pkg != nil {
+				return match, pkg, nil
+			}
 		}
 	}
 	pkg, err := material.LoadPackage(path)
@@ -196,7 +207,7 @@ func (s *Service) DocGrant(req DocGrantRequest) (*DocGrantResult, error) {
 	if req.Out != "" {
 		path = req.Out
 	}
-	if err := pkg.Save(path); err != nil {
+	if err := writeJSON(path, pkg, 0o600); err != nil {
 		return nil, AsError(err)
 	}
 	out := &DocGrantResult{Package: path, AssetID: pkg.AssetID, GrantedTo: to}

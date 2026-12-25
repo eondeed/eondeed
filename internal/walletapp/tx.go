@@ -4,7 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
-	"path/filepath"
+	"slices"
 	"time"
 
 	"eondeed/internal/codec"
@@ -77,6 +77,9 @@ type Preview struct {
 	AssetVersion *uint64 `json:"asset_version,omitempty"`
 	// OmitsRequired 表示这笔交易按演示开关少带了仓单要求的签名，节点应当拒绝。
 	OmitsRequired bool `json:"omits_required_sig,omitempty"`
+	// Unresolved 是这个账户之前断线时提交的交易，Status 是现在向节点问到的结果。
+	// 不为空时，界面要让用户看过并确认之后才能签名：这一次会另发一笔新的。
+	Unresolved []Activity `json:"unresolved,omitempty"`
 }
 
 // plan 是一笔交易在签名之前确定下来的全部内容。
@@ -297,7 +300,11 @@ func (s *Service) PreviewTx(req TxRequest) (*Preview, error) {
 	if err != nil {
 		return nil, err
 	}
-	return p.preview(), nil
+	out := p.preview()
+	if out.Unresolved, err = s.unresolved(p); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // Sent 是一笔已经被节点接受的交易。
@@ -333,14 +340,12 @@ const (
 // Progress 在发送交易的过程中被调用。
 type Progress func(stage string, detail map[string]any)
 
-// PackagePath 返回一张仓单的资料包在本机的默认位置。
-func (s *Service) PackagePath(id codec.Hash) string {
-	return filepath.Join(s.home, "packages", id.String()+".json")
-}
-
 // SendTx 签名并提交一笔交易。账户必须已经解锁。
 //
 // 返回时交易已被节点接受（进了交易池），还没有确认。等确认用 WaitConfirmed。
+//
+// 提交时断了线，不知道节点是否收到，返回 CodeUncertain 错误，同时仍返回这笔交易，
+// 调用方可以接着等它确认。其他错误都表示交易没有发出去或被拒绝，返回的交易为 nil。
 func (s *Service) SendTx(req TxRequest, progress Progress) (*Sent, error) {
 	if progress == nil {
 		progress = func(string, map[string]any) {}
@@ -356,6 +361,10 @@ func (s *Service) SendTx(req TxRequest, progress Progress) (*Sent, error) {
 	if p.account.Balance < p.total() {
 		return nil, errf(CodeInvalid, "余额不足：这笔交易要 %s，账户里只有 %s",
 			types.FormatAmount(p.total()), types.FormatAmount(p.account.Balance))
+	}
+	earlier, err := s.unresolved(p)
+	if err != nil {
+		return nil, err
 	}
 
 	names := make([]string, len(p.algs))
@@ -412,19 +421,13 @@ func (s *Service) SendTx(req TxRequest, progress Progress) (*Sent, error) {
 	// 就再也无法证明资料与承诺相符。
 	var pkgPath string
 	if pkg != nil {
-		// 默认路径以资产 ID 命名。同名文件只可能来自同一个 Nonce 上没有成功的
-		// 上一次尝试，可以覆盖。
-		pkgPath = s.PackagePath(*p.assetID)
-		if err := os.MkdirAll(filepath.Dir(pkgPath), 0o700); err != nil {
-			return nil, AsError(err)
-		}
-		if err := pkg.Save(pkgPath); err != nil {
+		if pkgPath, err = s.savePackage(pkg); err != nil {
 			return nil, errf(CodeInternal, "保存资料包失败：%v", err)
 		}
 	}
 
 	act := Activity{
-		TxID: tx.ID(), Kind: req.Kind, Account: acc.Name, Sender: acc.Address, To: p.to,
+		TxID: tx.ID(), ChainID: p.chainID, Nonce: nonce, Kind: req.Kind, Account: acc.Name, Sender: acc.Address, To: p.to,
 		AssetID: p.assetID, Fee: Amount(tx.Body.Fee), Size: tx.Size(), SigAlgs: names,
 		TimeMs: time.Now().UnixMilli(), Status: ActivityPending,
 	}
@@ -436,31 +439,8 @@ func (s *Service) SendTx(req TxRequest, progress Progress) (*Sent, error) {
 		act.Tier = p.tier.String()
 	}
 
-	progress(StageSubmitting, nil)
-	var res rpc.SubmitResult
-	if err := s.rpc().Call(rpc.MethodSubmit, rpc.SubmitParam{Tx: tx.Raw()}, &res); err != nil {
-		var rpcErr *rpc.Error
-		if errors.As(err, &rpcErr) {
-			// 节点明确拒绝，这笔交易不会上链，资料包没有用处。
-			if pkgPath != "" {
-				_ = os.Remove(pkgPath)
-			}
-			act.Status, act.Error = ActivityRejected, rpcErr.Message
-			_ = s.record(act)
-			return nil, errf(CodeRejected, "节点拒绝了交易：%s", rpcErr.Message)
-		}
-		// 连接中断之类：交易可能已经到了节点。资料包留着，宁可多留一个文件。
-		act.Status, act.Error = ActivityUnknown, err.Error()
-		_ = s.record(act)
-		if pkgPath != "" {
-			return nil, errf(CodeUncertain, "提交交易时连接出了问题，无法确定节点是否已经收到：%v。资料包保留在 %s", err, pkgPath)
-		}
-		return nil, errf(CodeUncertain, "提交交易时连接出了问题，无法确定节点是否已经收到：%v", err)
-	}
-	_ = s.record(act)
-
 	out := &Sent{
-		TxID: res.TxID, Kind: req.Kind, Type: tx.Body.Type.String(), Sender: acc.Address, To: p.to,
+		TxID: act.TxID, Kind: req.Kind, Type: tx.Body.Type.String(), Sender: acc.Address, To: p.to,
 		Amount: act.Amount, Fee: Amount(tx.Body.Fee), Size: tx.Size(), SigAlgs: names, SignMs: signMs,
 		Status: rpc.TxPending, AssetID: p.assetID, Tier: act.Tier, Package: pkgPath,
 	}
@@ -472,6 +452,36 @@ func (s *Service) SendTx(req TxRequest, progress Progress) (*Sent, error) {
 		v := p.asset.Version
 		out.AssetVersion = &v
 	}
+
+	progress(StageSubmitting, nil)
+	var res rpc.SubmitResult
+	if err := s.rpc().Call(rpc.MethodSubmit, rpc.SubmitParam{Tx: tx.Raw()}, &res); err != nil {
+		var rpcErr *rpc.Error
+		if errors.As(err, &rpcErr) {
+			// 节点明确拒绝，这笔交易不会上链。pkgPath 是这一次新建的文件，没有用处了；
+			// 同一个资产 ID 的其他资料包不能动。
+			if pkgPath != "" {
+				_ = os.Remove(pkgPath)
+			}
+			// 例外：这正是之前断线的那一笔，原样又发了一次。这个节点这次不收，
+			// 不说明上一次没有到别的节点，所以那条记录照旧留着。
+			if slices.ContainsFunc(earlier, func(a Activity) bool { return a.TxID == act.TxID }) {
+				return out, errf(CodeUncertain, "节点这次没有收下：%s。同一笔交易之前提交过，仍可能上链", rpcErr.Message)
+			}
+			act.Status, act.Error = ActivityRejected, rpcErr.Message
+			_ = s.record(act)
+			return nil, errf(CodeRejected, "节点拒绝了交易：%s", rpcErr.Message)
+		}
+		// 连接中断之类：交易可能已经到了节点。资料包留着，宁可多留一个文件。
+		act.Status, act.Error, act.NoReply = ActivityUnknown, err.Error(), true
+		_ = s.record(act)
+		if pkgPath != "" {
+			return out, errf(CodeUncertain, "提交交易时连接出了问题，无法确定节点是否已经收到：%v。资料包保留在 %s", err, pkgPath)
+		}
+		return out, errf(CodeUncertain, "提交交易时连接出了问题，无法确定节点是否已经收到：%v", err)
+	}
+	_ = s.record(act)
+	s.told(earlier)
 	return out, nil
 }
 

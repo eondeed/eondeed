@@ -63,8 +63,10 @@ interface Chain {
 /**
  * fresh 为真时本机一个账户也没有，用来演示第一次打开钱包的引导。
  * lang 决定演示数据（联系人、仓单资料）用哪种语言写，打开之后不再变。
+ * drop 让第一次提交断线：received 表示节点其实收到了，lost 表示没有收到。
  */
-export function createMockTransport(opts: { fresh?: boolean; lang?: Lang } = {}): Transport {
+export function createMockTransport(opts: { fresh?: boolean; lang?: Lang; drop?: string | null } = {}): Transport {
+  let drop = opts.drop === "received" || opts.drop === "lost" ? opts.drop : null;
   const say = <T,>(zh: T, en: T): T => (opts.lang === "en" ? en : zh);
   const rand = rng(20270122);
   const hex = (n = 48) => Array.from({ length: n * 2 }, () => Math.floor(rand() * 16).toString(16)).join("");
@@ -224,6 +226,9 @@ export function createMockTransport(opts: { fresh?: boolean; lang?: Lang } = {})
 
   const issueIds = new Map<string, string>();
 
+  /** 断线提交、但节点其实收到了的交易。 */
+  const received = new Set<string>();
+
   interface Plan {
     preview: Preview;
     apply: (txid: string) => void;
@@ -296,6 +301,9 @@ export function createMockTransport(opts: { fresh?: boolean; lang?: Lang } = {})
       retention_days: req.kind === "issue" ? req.days : asset?.retention_days,
       dual_sig_min_days: PARAMS.dual_sig_min_days, asset_version: asset?.version, omits_required_sig: omits || undefined,
     };
+    const waiting = activity.filter((a) => a.no_reply && a.sender === acc.address);
+    // 节点收到的那种，确认之前就已经查得到。
+    if (waiting.length) preview.unresolved = waiting.map((a) => ({ ...a, status: received.has(a.txid) && a.status === "unknown" ? "pending" : a.status }));
     const apply = (txid: string) => {
       me.balance -= total;
       me.nonce++;
@@ -361,12 +369,35 @@ export function createMockTransport(opts: { fresh?: boolean; lang?: Lang } = {})
       fail("rejected", `节点拒绝了交易：${message}`, `The node rejected the transaction. ${en}`);
     }
     activity.unshift(act);
-    setTimeout(() => {
-      apply(txid);
-      act.status = "confirmed";
-      act.height = height;
-      emit("tx.confirmed", { txid, status: "confirmed", height, kind: req.kind, account: acc.name, asset_id: p.asset_id });
-    }, 2300);
+    const confirm = () =>
+      setTimeout(() => {
+        apply(txid);
+        act.status = "confirmed";
+        act.height = height;
+        delete act.error;
+        delete act.error_en;
+        // 没被收到的那些用的是同一个序号，这一笔确认之后就不可能再上链了。
+        for (const a of activity) {
+          if (a.sender !== acc.address || a.status !== "unknown" || received.has(a.txid)) continue;
+          Object.assign(a, { status: "rejected", no_reply: undefined, error: "没有上链：它的序号已经被另一笔交易用掉", error_en: "Not on chain: another transaction used its nonce" });
+        }
+        emit("tx.confirmed", { txid, status: "confirmed", height, kind: req.kind, account: acc.name, asset_id: p.asset_id });
+      }, 2300);
+    if (drop) {
+      Object.assign(act, { status: "unknown", no_reply: true, error: "无法连接节点 http://127.0.0.1:8545: EOF", error_en: "Can't reach node http://127.0.0.1:8545: EOF" });
+      if (drop === "received") {
+        received.add(txid);
+        confirm();
+      }
+      drop = null;
+      fail("uncertain", `提交交易时连接出了问题，无法确定节点是否已经收到：${act.error}`, `The connection failed while submitting, so it isn't certain whether the node received the transaction: ${act.error_en}`);
+    }
+    // 提醒过了，结果也清楚的，以后不再提醒。
+    for (const u of p.unresolved ?? []) {
+      const a = activity.find((x) => x.txid === u.txid);
+      if (a && u.status !== "unknown") delete a.no_reply;
+    }
+    confirm();
     return {
       txid, kind: req.kind, type: p.type, sender: acc.address, to: p.to, amount: p.amount, fee: p.fee, size: p.size,
       sig_algs: algs, sign_ms: signMs, status: "pending" as const, asset_id: p.asset_id, tier: p.tier,

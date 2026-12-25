@@ -9,7 +9,6 @@ import (
 
 	"eondeed/internal/audit"
 	"eondeed/internal/codec"
-	"eondeed/internal/material"
 	"eondeed/internal/rpc"
 	"eondeed/internal/smt"
 	"eondeed/internal/types"
@@ -18,7 +17,7 @@ import (
 // AssetView 是一张仓单的链上记录，加上本机有没有它的资料包。
 type AssetView struct {
 	rpc.Asset
-	// Package 是本机资料包的位置；没有时为空。
+	// Package 是本机上与链上承诺相符的资料包的位置；没有时为空。
 	Package string `json:"package,omitempty"`
 	// Recipients 是资料包的授权名单；没有资料包时为空。
 	Recipients []types.Address `json:"recipients,omitempty"`
@@ -26,8 +25,7 @@ type AssetView struct {
 
 func (s *Service) view(a *rpc.Asset) AssetView {
 	out := AssetView{Asset: *a}
-	path := s.PackagePath(a.ID)
-	if pkg, err := material.LoadPackage(path); err == nil && pkg.AssetID == a.ID {
+	if path, pkg := s.packageOf(a.ID, a.Commitment); pkg != nil {
 		out.Package = path
 		for _, r := range pkg.Recipients {
 			out.Recipients = append(out.Recipients, r.Address)
@@ -213,7 +211,7 @@ type AuditRequest struct {
 	File string `json:"file,omitempty"`
 	// Height：取到哪个高度为止，默认链头。只和 AssetID 一起用。
 	Height *uint64 `json:"height,omitempty"`
-	// Root：从可信渠道取得的状态根。只和 File 一起用。
+	// Root：从可信渠道取得的状态根。给了就与证据里最终高度的状态根比对，对不上不算通过。
 	Root string `json:"root,omitempty"`
 	// Out：把证据包写到这个文件。
 	Out string `json:"out,omitempty"`
@@ -304,13 +302,14 @@ func (s *Service) Audit(req AuditRequest) (*AuditResult, error) {
 	// 核验确认了证据与区块头相符。区块头本身是否可信，还要找一个依据。
 	var anchor string
 	switch {
-	case req.File == "":
-		anchor = fmt.Sprintf("节点 %s（证据刚从它取得，共 %d 个区块头）", url, len(rep.Anchors))
+	// 状态根要最先看：只要给了就必须比对，不能因为证据来自节点就略过。
 	case req.Root != "":
 		if anchor, err = s.trustRoot(rep.FinalHeight, rep.StateRoot, req.Root); err != nil {
 			return nil, err
 		}
 		anchor = fmt.Sprintf("%s。各步所在的区块头没有另外核对", anchor)
+	case req.File == "":
+		anchor = fmt.Sprintf("节点 %s（证据刚从它取得，共 %d 个区块头）", url, len(rep.Anchors))
 	default:
 		for _, an := range rep.Anchors {
 			var b rpc.Block
@@ -358,7 +357,7 @@ func (s *Service) trustRoot(height uint64, root codec.Hash, rootHex string) (str
 			return "", errf(CodeInvalid, "状态根无效")
 		}
 		if want != root {
-			return "", errf(CodeCheckFailed, "校验失败：证明里的状态根与给出的状态根不同")
+			return "", errf(CodeCheckFailed, "校验失败：证据里的状态根与给出的状态根不同")
 		}
 		return "手工给出的状态根", nil
 	}

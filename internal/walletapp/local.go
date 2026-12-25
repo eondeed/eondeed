@@ -3,6 +3,7 @@ package walletapp
 import (
 	"errors"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -109,7 +110,10 @@ const (
 
 // Activity 是这个钱包提交过的一笔交易。只存在本机。
 type Activity struct {
-	TxID    codec.Hash     `json:"txid"`
+	TxID codec.Hash `json:"txid"`
+	// ChainID、Nonce 用来判断一笔结果未知的交易还有没有可能上链。
+	ChainID string         `json:"chain_id,omitempty"`
+	Nonce   uint64         `json:"nonce"`
 	Kind    string         `json:"kind"`
 	Account string         `json:"account"`
 	Sender  types.Address  `json:"sender"`
@@ -124,6 +128,9 @@ type Activity struct {
 	Status  string         `json:"status"`
 	Height  uint64         `json:"height,omitempty"`
 	Error   string         `json:"error,omitempty"`
+	// NoReply 表示提交时没有得到节点的答复，而且还没有把后来的结果告诉用户。
+	// 有这样的交易时，下一次签名之前要提醒。
+	NoReply bool `json:"no_reply,omitempty"`
 	// ErrorEN 是 Error 的英文，列出时现算，不存盘。
 	ErrorEN string `json:"error_en,omitempty"`
 }
@@ -140,6 +147,9 @@ func (s *Service) loadActivity() ([]Activity, error) {
 }
 
 // record 把一笔活动放到记录的最前面。写不进去不影响交易本身，所以只返回错误不中断。
+//
+// 同样的内容用同样的 Nonce 再发一次，签出来的是同一笔交易（签发除外，它每次用新的盐）。
+// 这时只留新的一条。
 func (s *Service) record(a Activity) error {
 	s.fileMu.Lock()
 	defer s.fileMu.Unlock()
@@ -147,6 +157,7 @@ func (s *Service) record(a Activity) error {
 	if err != nil {
 		return err
 	}
+	list = slices.DeleteFunc(list, func(old Activity) bool { return old.TxID == a.TxID })
 	list = append([]Activity{a}, list...)
 	if len(list) > maxActivity {
 		list = list[:maxActivity]
@@ -164,7 +175,7 @@ func (s *Service) settle(id codec.Hash, status string, height uint64) (*Activity
 	}
 	for i := range list {
 		if list[i].TxID == id && list[i].Status != ActivityRejected {
-			list[i].Status, list[i].Height = status, height
+			list[i].Status, list[i].Height, list[i].Error = status, height, ""
 			if err := writeJSON(s.path("activity.json"), list, 0o600); err != nil {
 				return nil, AsError(err)
 			}

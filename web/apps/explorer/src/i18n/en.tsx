@@ -328,6 +328,7 @@ export const en: Messages = {
     votes: "voting",
     follows: "following only",
     id: "Node ID",
+    noId: "None (single node, not networked)",
     latency: "Response time",
     ms: (n) => `${n} ms`,
     uptime: "Uptime",

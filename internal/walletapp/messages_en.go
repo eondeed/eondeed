@@ -70,6 +70,8 @@ var messagesEN = [][2]string{
 	{"节点拒绝了交易：%s", "The node rejected the transaction: {1}"},
 	{"提交交易时连接出了问题，无法确定节点是否已经收到：%v", "The connection failed while submitting, so it isn't certain whether the node received the transaction: {1}"},
 	{"提交交易时连接出了问题，无法确定节点是否已经收到：%v。资料包保留在 %s", "The connection failed while submitting, so it isn't certain whether the node received the transaction: {1}. The document package was kept at {2}"},
+	{"节点这次没有收下：%s。同一笔交易之前提交过，仍可能上链", "The node didn't accept it this time: {1}. The same transaction was submitted before and may still go on chain"},
+	{"没有上链：它的序号已经被另一笔交易用掉", "Not on chain: another transaction used its nonce"},
 	{"等了 %s，交易还没有确认", "The transaction still isn't confirmed after {1}"},
 
 	// 审计、资料与证明
@@ -87,7 +89,7 @@ var messagesEN = [][2]string{
 	{"手工给出的状态根", "The state root you entered"},
 	{"节点 %s 上高度 %d 的区块头", "Block header at height {2} on node {1}"},
 	{"校验失败：%v", "Check failed: {1}"},
-	{"校验失败：证明里的状态根与给出的状态根不同", "Check failed: the state root in the proof differs from the one you entered"},
+	{"校验失败：证据里的状态根与给出的状态根不同", "Check failed: the state root in the evidence differs from the one you entered"},
 	{"校验失败：证明里的状态根与节点上高度 %d 的区块头不同", "Check failed: the state root in the proof differs from the node's block header at height {1}"},
 	{"高度 0 没有区块头可比对，请给出创世状态根", "Height 0 has no block header to compare with. Enter the genesis state root"},
 	{"资产 ID 和资料包文件至少给一个", "Give a receipt ID or a document package file"},

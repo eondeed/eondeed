@@ -2,7 +2,10 @@
 
 export type Lang = "zh" | "en";
 
-let current: Lang = "zh";
+/** 没选过语言时用英文，不看系统语言。 */
+export const DEFAULT_LANG: Lang = "en";
+
+let current: Lang = DEFAULT_LANG;
 const listeners = new Set<() => void>();
 
 export function getLang(): Lang {
@@ -19,11 +22,6 @@ export function setLang(lang: Lang): void {
 export function subscribeLang(listener: () => void): () => void {
   listeners.add(listener);
   return () => listeners.delete(listener);
-}
-
-/** 系统语言是中文就用中文，其余用英文。 */
-export function systemLang(languages: readonly string[] = navigator.languages): Lang {
-  return languages[0]?.toLowerCase().startsWith("zh") ? "zh" : "en";
 }
 
 /** 一份词典。en 的类型取自 zh，漏译一条类型检查就过不去。 */

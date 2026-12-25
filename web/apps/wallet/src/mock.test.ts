@@ -101,6 +101,35 @@ describe("假后台", () => {
     expect(latest).toMatchObject({ kind: "transfer", status: "rejected" });
   });
 
+  it("断线时节点其实收到了：下一次的摘要里带着上一笔，再发之后不再提醒", async () => {
+    const t = createMockTransport({ drop: "received" });
+    const seen = collect(t);
+    const [a, b] = await t.call("keys.list");
+    await t.call("session.unlock", { name: a!.name, password: MOCK_PASSWORD });
+    const pay = { kind: "pay" as const, from: a!.name, to: b!.address, amount: "1rwc" };
+    expect((await t.call("tx.preview", pay)).unresolved).toBeUndefined();
+    await expect(t.call("tx.send", pay)).rejects.toMatchObject({ code: "uncertain" });
+    expect((await t.call("tx.preview", pay)).unresolved).toMatchObject([{ kind: "pay", status: "pending" }]);
+    await waitFor(() => seen.find((e) => e.event === "tx.confirmed"));
+    expect((await t.call("tx.preview", pay)).unresolved).toMatchObject([{ status: "confirmed" }]);
+    await t.call("tx.send", pay);
+    expect((await t.call("tx.preview", pay)).unresolved).toBeUndefined();
+  });
+
+  it("断线时节点没有收到：一直提醒，直到序号被下一笔用掉", async () => {
+    const t = createMockTransport({ drop: "lost" });
+    const seen = collect(t);
+    const [a, b] = await t.call("keys.list");
+    await t.call("session.unlock", { name: a!.name, password: MOCK_PASSWORD });
+    const pay = { kind: "pay" as const, from: a!.name, to: b!.address, amount: "1rwc" };
+    await expect(t.call("tx.send", pay)).rejects.toMatchObject({ code: "uncertain" });
+    await t.call("tx.send", pay);
+    expect((await t.call("tx.preview", pay)).unresolved).toMatchObject([{ status: "unknown" }]);
+    await waitFor(() => seen.find((e) => e.event === "tx.confirmed"));
+    expect((await t.call("tx.preview", pay)).unresolved).toBeUndefined();
+    expect((await t.call("activity.list", { account: a!.name }))[1]).toMatchObject({ status: "rejected" });
+  });
+
   it("返回的是副本，界面改了它不会改到后台", async () => {
     const t = createMockTransport();
     const list = await t.call("book.list");

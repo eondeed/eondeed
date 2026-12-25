@@ -1,4 +1,4 @@
-import { messages, setLang, systemLang, type Dict, type Lang } from "@eondeed/sdk";
+import { DEFAULT_LANG, messages, setLang, type Dict, type Lang } from "@eondeed/sdk";
 import { useMessages } from "@eondeed/ui";
 import { en } from "./en";
 import { zh, type Messages } from "./zh";
@@ -17,10 +17,10 @@ export function currentMessages(): Messages {
 
 const LANG_KEY = "eondeed.lang";
 
-/** 首次渲染之前定语言：选过就用选的，没选过跟随系统。 */
+/** 首次渲染之前定语言：选过就用选的，没选过用英文。 */
 export function initLang(): void {
   const saved = localStorage.getItem(LANG_KEY);
-  setLang(saved === "zh" || saved === "en" ? saved : systemLang());
+  setLang(saved === "zh" || saved === "en" ? saved : DEFAULT_LANG);
 }
 
 export function chooseLang(lang: Lang): void {
