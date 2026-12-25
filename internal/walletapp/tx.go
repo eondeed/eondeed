@@ -77,7 +77,7 @@ type Preview struct {
 	AssetVersion *uint64 `json:"asset_version,omitempty"`
 	// OmitsRequired 表示这笔交易按演示开关少带了仓单要求的签名，节点应当拒绝。
 	OmitsRequired bool `json:"omits_required_sig,omitempty"`
-	// Unresolved 是这个账户之前断线时提交的交易，Status 是现在向节点问到的结果。
+	// Unresolved 是这个账户之前提交后没有等到答复的交易，Status 是现在向节点问到的结果。
 	// 不为空时，界面要让用户看过并确认之后才能签名：这一次会另发一笔新的。
 	Unresolved []Activity `json:"unresolved,omitempty"`
 }
@@ -429,7 +429,7 @@ func (s *Service) SendTx(req TxRequest, progress Progress) (*Sent, error) {
 	act := Activity{
 		TxID: tx.ID(), ChainID: p.chainID, Nonce: nonce, Kind: req.Kind, Account: acc.Name, Sender: acc.Address, To: p.to,
 		AssetID: p.assetID, Fee: Amount(tx.Body.Fee), Size: tx.Size(), SigAlgs: names,
-		TimeMs: time.Now().UnixMilli(), Status: ActivityPending,
+		TimeMs: time.Now().UnixMilli(), Status: ActivityUnknown, NoReply: true,
 	}
 	if p.amount > 0 {
 		a := Amount(p.amount)
@@ -453,6 +453,15 @@ func (s *Service) SendTx(req TxRequest, progress Progress) (*Sent, error) {
 		out.AssetVersion = &v
 	}
 
+	// 发出之前先记下来，状态是“结果未知”，得到答复之后再改。提交途中钱包被关掉或崩溃的话，
+	// 重新打开时就靠这条记录去查结果、提醒用户。写不进去就不发。
+	if err := s.record(act); err != nil {
+		if pkgPath != "" {
+			_ = os.Remove(pkgPath)
+		}
+		return nil, errf(CodeInternal, "交易没有发出：写不了本机的活动记录：%v", err)
+	}
+
 	progress(StageSubmitting, nil)
 	var res rpc.SubmitResult
 	if err := s.rpc().Call(rpc.MethodSubmit, rpc.SubmitParam{Tx: tx.Raw()}, &res); err != nil {
@@ -464,23 +473,33 @@ func (s *Service) SendTx(req TxRequest, progress Progress) (*Sent, error) {
 				_ = os.Remove(pkgPath)
 			}
 			// 例外：这正是之前断线的那一笔，原样又发了一次。这个节点这次不收，
-			// 不说明上一次没有到别的节点，所以那条记录照旧留着。
+			// 不说明上一次没有到别的节点，所以结果仍是未知。
 			if slices.ContainsFunc(earlier, func(a Activity) bool { return a.TxID == act.TxID }) {
 				return out, errf(CodeUncertain, "节点这次没有收下：%s。同一笔交易之前提交过，仍可能上链", rpcErr.Message)
 			}
-			act.Status, act.Error = ActivityRejected, rpcErr.Message
-			_ = s.record(act)
+			_ = s.updateActivity(act.TxID, func(a *Activity) {
+				a.Status, a.Error, a.NoReply = ActivityRejected, rpcErr.Message, false
+			})
 			return nil, errf(CodeRejected, "节点拒绝了交易：%s", rpcErr.Message)
 		}
 		// 连接中断之类：交易可能已经到了节点。资料包留着，宁可多留一个文件。
-		act.Status, act.Error, act.NoReply = ActivityUnknown, err.Error(), true
-		_ = s.record(act)
+		_ = s.updateActivity(act.TxID, func(a *Activity) {
+			if a.Status == ActivityUnknown {
+				a.Error = err.Error()
+			}
+		})
 		if pkgPath != "" {
 			return out, errf(CodeUncertain, "提交交易时连接出了问题，无法确定节点是否已经收到：%v。资料包保留在 %s", err, pkgPath)
 		}
 		return out, errf(CodeUncertain, "提交交易时连接出了问题，无法确定节点是否已经收到：%v", err)
 	}
-	_ = s.record(act)
+	_ = s.updateActivity(act.TxID, func(a *Activity) {
+		a.NoReply = false
+		// 原样重发的那种，可能有人正等着它确认，并且已经等到了。
+		if a.Status == ActivityUnknown {
+			a.Status = ActivityPending
+		}
+	})
 	s.told(earlier)
 	return out, nil
 }

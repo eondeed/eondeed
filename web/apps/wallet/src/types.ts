@@ -88,7 +88,7 @@ export interface Preview {
   dual_sig_min_days: number;
   asset_version?: number;
   omits_required_sig?: boolean;
-  /** 这个账户之前断线时提交的交易，status 是现在向节点问到的结果。用户看过之后才能签名。 */
+  /** 这个账户之前提交后没有等到答复的交易，status 是现在向节点问到的结果。用户看过之后才能签名。 */
   unresolved?: Activity[];
 }
 

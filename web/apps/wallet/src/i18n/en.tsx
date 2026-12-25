@@ -176,7 +176,7 @@ export const en: Messages = {
     verb: { register: "Registered keys", pay: "Sent to", issue: "Issued receipt to", transfer: "Transferred receipt to", redeem: "Redeemed receipt" },
     status: { pending: "Pending", confirmed: "Confirmed", rejected: "Rejected", unknown: "Unknown" },
     empty: "No activity yet",
-    unknownNote: "The connection dropped while submitting, and it hasn't been confirmed yet. It may still be queued, or the node may not have received it. Don't resend it yet.",
+    unknownNote: "The node never replied to this transaction, and it hasn't been confirmed yet. It may still be queued, or the node may not have received it. Don't resend it yet.",
     txid: "Transaction ID",
     account: "Account",
     payee: "Payee",
@@ -355,7 +355,7 @@ export const en: Messages = {
     uncertainText: "The connection dropped while submitting. Don't resend it yet. Check your activity in a while to see if it was confirmed.",
     notSentText: "The transaction was not submitted.",
     revise: "Go back and edit",
-    earlier: (n) => (n === 1 ? "The connection dropped while submitting your last transaction" : `The connection dropped while submitting ${formatInt(n)} earlier transactions`),
+    earlier: (n) => (n === 1 ? "The node never replied to your last transaction" : `The node never replied to ${formatInt(n)} earlier transactions`),
     earlierNow: {
       confirmed: "It's on chain. Signing now sends another, separate transaction.",
       pending: "The node received it and it's waiting for confirmation. Signing now sends another, separate transaction.",

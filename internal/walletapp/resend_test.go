@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -411,4 +412,76 @@ func TestUnresolvedReminder(t *testing.T) {
 			t.Fatalf("别的链上的交易不该改动: %+v", a)
 		}
 	})
+}
+
+// 交易发出之后、得到答复之前钱包被关掉或崩溃：重新打开时要知道有这么一笔。
+func TestCrashWhileSubmitting(t *testing.T) {
+	e := newEnv(t)
+	e.fund(e.create("alice"), e.create("bob"))
+	e.send(TxRequest{Kind: KindRegister, From: "alice"})
+	a, _ := e.twoNodes()
+	pay := TxRequest{Kind: KindPay, From: "alice", To: "bob", Amount: "5rwc"}
+
+	// 节点收到请求的那一刻，本机的记录是什么样，崩溃之后留下的就是什么样。
+	file := filepath.Join(e.home, "activity.json")
+	var atSubmit []byte
+	a.onSubmit(func(w http.ResponseWriter, pass func() []byte) {
+		atSubmit, _ = os.ReadFile(file)
+		_, _ = w.Write(pass())
+	})
+	sent, err := e.svc.SendTx(pay, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pre, err := e.svc.PreviewTx(pay); err != nil || len(pre.Unresolved) != 0 {
+		t.Fatalf("正常得到答复的不该提醒: %v %+v", err, pre)
+	}
+
+	if err := os.WriteFile(file, atSubmit, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	again, err := Open(e.home, a.srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pre, err := again.PreviewTx(pay)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pre.Unresolved) != 1 || pre.Unresolved[0].TxID != sent.TxID || pre.Unresolved[0].Status != ActivityPending {
+		t.Fatalf("重新打开后应提醒崩溃前那一笔: %+v", pre.Unresolved)
+	}
+	if list := again.Pending(); len(list) != 1 || list[0] != sent.TxID {
+		t.Fatalf("重新打开后应接着等它确认: %v", list)
+	}
+}
+
+// 记录写不进去就不发：发出去而没有记录，正是要避免的情况。
+func TestNoRecordNoSubmit(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("目录权限拦不住写入")
+	}
+	e := newEnv(t)
+	e.fund(e.create("alice"))
+	e.send(TxRequest{Kind: KindRegister, From: "alice"})
+	a, _ := e.twoNodes()
+	if err := os.MkdirAll(filepath.Join(e.home, "packages"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	reached := false
+	a.onSubmit(func(w http.ResponseWriter, pass func() []byte) {
+		reached = true
+		_, _ = w.Write(pass())
+	})
+	if err := os.Chmod(e.home, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(e.home, 0o700)
+	_, err := e.svc.SendTx(TxRequest{Kind: KindIssue, From: "alice", To: "alice", Days: 30, Doc: json.RawMessage(`{"数量":"1"}`)}, nil)
+	if code(err) != CodeInternal || reached {
+		t.Fatalf("记录写不进去时不该提交: 已提交=%v %v", reached, err)
+	}
+	if got := e.packages(); len(got) != 0 {
+		t.Fatalf("没发出去的签发不该留下资料包: %v", got)
+	}
 }
