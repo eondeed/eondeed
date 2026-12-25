@@ -14,9 +14,10 @@
 # 需要 python3（只用标准库）。所有数据写在临时目录里，结束后自动删除。
 # 环境变量见 e2e_lib.sh。这里节点的默认端口是 28545，rwascan 用它加 100，
 # 避开四节点测试网和实验脚本占用的 18545 到 18548。另外：
-#   RWA_E2E_HOLD   通过之后让节点和 rwascan 再运行这么多秒，便于打开浏览器页面
-#                  对着这条链看；浏览器前端打过包（web/apps/explorer/dist）时
-#                  rwascan 会一并提供页面
+#   RWA_E2E_HOLD    通过之后让节点和 rwascan 再运行这么多秒，便于打开浏览器页面
+#                   对着这条链看
+#   RWA_E2E_STATIC  浏览器前端打包结果所在的目录，默认 web/apps/explorer/dist；
+#                   目录里有 index.html 时 rwascan 会一并提供页面
 
 export RWA_E2E_PORT="${RWA_E2E_PORT:-28545}"
 E2E_NAME=ui-e2e
@@ -54,8 +55,9 @@ start_node
 ok "节点在 127.0.0.1:$PORT，发行人、持有人、受让人、审计方各有 100 RWC"
 
 step "启动 rwascan"
+STATIC_DIR="${RWA_E2E_STATIC:-$ROOT/web/apps/explorer/dist}"
 STATIC=()
-if [[ -f "$ROOT/web/apps/explorer/dist/index.html" ]]; then STATIC=(--static "$ROOT/web/apps/explorer/dist"); fi
+if [[ -f "$STATIC_DIR/index.html" ]]; then STATIC=(--static "$STATIC_DIR"); fi
 "$ROOT/bin/rwascan" --rpc "http://127.0.0.1:$PORT" --listen "127.0.0.1:$SCAN_PORT" ${STATIC[@]+"${STATIC[@]}"} >>"$WORK/scan.log" 2>&1 &
 SCAN_PID=$!
 for _ in $(seq 1 100); do
@@ -68,13 +70,25 @@ ok "rwascan 在 127.0.0.1:$SCAN_PORT"
 
 # 之后的步骤由 ui_e2e.py 驱动钱包后台完成。口令经环境变量 RWA_PASSWORD 传过去，
 # 不出现在命令行里。
+# 退出码 3 表示各步都跑到了，但记下了不影响后续步骤的问题：链上的数据是齐的，
+# 照样可以留着节点看页面，最后仍按失败退出。
+rc=0
 python3 "$ROOT/scripts/ui_e2e.py" \
   --rwa "$ROOT/bin/rwa" --scan "http://127.0.0.1:$SCAN_PORT" --work "$WORK" --first-step "$((STEP + 1))" \
-  || fail "钱包后台或 rwascan 的验收没有通过（rwascan 的日志在 $WORK/scan.log）"
+  || rc=$?
+if [[ "$rc" -ne 0 && "$rc" -ne 3 ]]; then
+  fail "钱包后台或 rwascan 的验收没有通过（rwascan 的日志在 $WORK/scan.log）"
+fi
 
-printf '\n图形界面的后台全部通过。\n'
+if [[ "$rc" -eq 0 ]]; then
+  printf '\n图形界面的后台全部通过。\n'
+else
+  printf '\n各步都跑到了，但上面列出的问题还没有解决。\n'
+fi
 
 if [[ "${RWA_E2E_HOLD:-0}" -gt 0 ]]; then
   printf '节点和 rwascan 再运行 %s 秒：http://127.0.0.1:%s\n' "$RWA_E2E_HOLD" "$SCAN_PORT"
   sleep "$RWA_E2E_HOLD"
 fi
+
+[[ "$rc" -eq 0 ]] || exit 1

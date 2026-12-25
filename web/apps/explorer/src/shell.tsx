@@ -1,14 +1,13 @@
-import { apiErrorText, shortHash, type SearchMatch } from "@eondeed/sdk";
-import { cx, LangSwitch, Logo, Mark, ThemeToggle, useTheme } from "@eondeed/ui";
-import { Search } from "lucide-react";
-import { useEffect, useId, useRef, useState, type FormEvent } from "react";
-import { Link, NavLink, Outlet, useLocation, useNavigate } from "react-router";
-import { MOCK, useApi, useLive } from "./api";
+import { CourseIdentity, cx, LangSwitch, Logo, StatusPill, ThemeToggle, useTheme } from "@eondeed/ui";
+import { useEffect, useLayoutEffect, useRef } from "react";
+import { Link, Outlet, useLocation, useNavigationType } from "react-router";
+import { MOCK, useLive } from "./api";
 import { chooseLang, useM } from "./i18n";
-import { to, toSearchHit } from "./routes";
+import { to } from "./routes";
+import { SearchBox } from "./search";
 
 const NAV = [
-  { href: to.home(), key: "home", end: true },
+  { href: to.home(), key: "home" },
   { href: to.blocks(), key: "blocks" },
   { href: to.txs(), key: "txs" },
   { href: to.assets(), key: "assets" },
@@ -17,206 +16,125 @@ const NAV = [
   { href: to.params(), key: "params" },
 ] as const;
 
-function SearchBox() {
+const SITE_URL = "https://www.eondeed.com";
+
+/** 和后端的推送连接。通着时只在首页显示“实时”，断了在每一页的顶栏都提示。 */
+export function LiveStatus() {
   const m = useM().shell;
-  const api = useApi();
-  const navigate = useNavigate();
-  const location = useLocation();
-  const listId = useId();
-  const [q, setQ] = useState("");
-  const [matches, setMatches] = useState<SearchMatch[]>([]);
-  // 没搜到时是 {}，出错时带着错误。存原始错误而不存文字，切换语言才会跟着变。
-  const [problem, setProblem] = useState<{ error?: unknown } | null>(null);
-  const message = problem && (problem.error === undefined ? m.searchNone : apiErrorText(problem.error));
-  const [open, setOpen] = useState(false);
-  const box = useRef<HTMLFormElement>(null);
+  const { connected } = useLive();
+  return <StatusPill tone={connected ? "ok" : "warn"}>{connected ? m.live : m.reconnecting}</StatusPill>;
+}
 
-  // 换页后收起结果。
+function Header() {
+  const m = useM().shell;
+  const [theme, setTheme] = useTheme();
+  const { pathname } = useLocation();
+  const home = pathname === to.home();
+  const section = pathname.match(/^\/(block|tx|asset)\//)?.[1];
+  const nav = useRef<HTMLElement>(null);
+
+  // 手机上导航比屏幕宽，换页后把当前项滚到中间。
   useEffect(() => {
-    setOpen(false);
-    setQ("");
-  }, [location.pathname]);
-
-  // 输入停顿后查前缀。
-  useEffect(() => {
-    const term = q.trim().toLowerCase();
-    setProblem(null);
-    if (term.length < 4 || !/^[0-9a-f]+$/.test(term)) {
-      setMatches([]);
-      return;
-    }
-    let stale = false;
-    const t = setTimeout(() => {
-      api
-        .search(term)
-        .then((r) => {
-          if (stale) return;
-          setMatches(r.kind && r.matches.length === 0 ? [{ kind: r.kind, ref: r.ref }] : r.matches);
-          setOpen(true);
-        })
-        .catch(() => undefined);
-    }, 180);
-    return () => {
-      stale = true;
-      clearTimeout(t);
-    };
-  }, [q, api]);
-
-  useEffect(() => {
-    const close = (e: MouseEvent) => {
-      if (!box.current?.contains(e.target as Node)) setOpen(false);
-    };
-    document.addEventListener("mousedown", close);
-    return () => document.removeEventListener("mousedown", close);
-  }, []);
-
-  async function submit(e: FormEvent) {
-    e.preventDefault();
-    const term = q.trim();
-    if (!term) return;
-    try {
-      const r = await api.search(term);
-      if (r.kind) {
-        navigate(toSearchHit(r.kind, r.ref));
-      } else if (r.matches.length > 0) {
-        setMatches(r.matches);
-        setOpen(true);
-      } else {
-        setMatches([]);
-        setProblem({});
-        setOpen(true);
-      }
-    } catch (err) {
-      setProblem({ error: err });
-      setOpen(true);
-    }
-  }
+    const list = nav.current;
+    const current = list?.querySelector("[aria-current]");
+    if (!list || !current) return;
+    const resize = new ResizeObserver(() => {
+      const a = list.getBoundingClientRect();
+      const b = current.getBoundingClientRect();
+      list.scrollLeft += b.left + b.width / 2 - (a.left + a.width / 2);
+    });
+    resize.observe(list);
+    return () => resize.disconnect();
+  }, [pathname, m]);
 
   return (
-    <form ref={box} onSubmit={submit} role="search" className="relative w-full max-w-xl">
-      <Search aria-hidden size={16} className="pointer-events-none absolute top-1/2 left-3.5 -translate-y-1/2 text-fg-3" />
-      <input
-        value={q}
-        onChange={(e) => setQ(e.target.value)}
-        onFocus={() => (matches.length > 0 || message) && setOpen(true)}
-        onKeyDown={(e) => e.key === "Escape" && setOpen(false)}
-        aria-label={m.search}
-        aria-controls={listId}
-        placeholder={m.searchPlaceholder}
-        spellCheck={false}
-        autoComplete="off"
-        className="h-10 w-full rounded-control border border-line bg-sunken pr-3 pl-10 text-sm placeholder:text-fg-3 hover:border-line-strong focus:border-line-strong"
-      />
-      {open && (matches.length > 0 || message) && (
-        <div
-          id={listId}
-          className="absolute inset-x-0 top-full z-20 mt-1.5 animate-fade-in overflow-hidden rounded-control border border-line-strong bg-raised shadow-panel"
-        >
-          {message && <p className="px-4 py-3 text-sm text-fg-2">{message}</p>}
-          {matches.length > 0 && (
-            <ul>
-              {matches.map((hit) => (
-                <li key={hit.kind + hit.ref}>
-                  <Link
-                    to={toSearchHit(hit.kind, hit.ref)}
-                    className="flex items-center gap-3 px-4 py-2 text-sm hover:bg-line"
-                  >
-                    <span className="min-w-8 shrink-0 text-fg-2">{m.kind[hit.kind]}</span>
-                    <span className="truncate font-mono text-[0.86em]">
-                      {hit.kind === "block" ? m.atHeight(Number(hit.ref)) : shortHash(hit.ref, 20, 12)}
-                    </span>
-                  </Link>
-                </li>
-              ))}
-            </ul>
-          )}
+    <header className={cx("header", home && "header-home")}>
+      <Link to={to.home()} className="header-logo flex w-fit items-center" aria-label={m.home}>
+        <Logo height={33} className="max-sm:h-[1.5rem] max-sm:w-auto" />
+      </Link>
+      <CourseIdentity className="header-course" />
+      {!home && (
+        <div className="header-search">
+          <SearchBox key={pathname} />
         </div>
       )}
-    </form>
+      <nav ref={nav} aria-label={m.mainNav} className="header-nav">
+        <ul>
+          {NAV.map((n) => (
+            <li key={n.href}>
+              <Link to={n.href} aria-current={pathname === n.href ? "page" : section && section + "s" === n.key ? "location" : undefined} className="nav-link">
+                {m.nav[n.key]}
+              </Link>
+            </li>
+          ))}
+        </ul>
+      </nav>
+      <div className="header-tools flex items-center gap-2">
+        <LangSwitch onChange={chooseLang} />
+        <ThemeToggle theme={theme} onChange={setTheme} />
+      </div>
+    </header>
   );
 }
 
-function LiveDot() {
+function Footer() {
   const m = useM().shell;
-  const { connected } = useLive();
   return (
-    <span className="inline-flex items-center gap-1.5 text-sm whitespace-nowrap text-fg-2" role="status">
-      <span aria-hidden className={cx("size-1.5 rounded-full", connected ? "bg-ok" : "bg-warn")} />
-      {connected ? m.live : m.reconnecting}
-    </span>
+    <footer className="mt-auto flex flex-wrap items-center gap-x-12 gap-y-6 px-(--pad) py-12">
+      <Logo height={36} />
+      <nav aria-label={m.footerLinks}>
+        <ul className="flex flex-wrap gap-x-7 gap-y-2 text-fg-2">
+          {(
+            [
+              [SITE_URL, m.site],
+              [`${SITE_URL}/#download`, m.wallet],
+              [`${SITE_URL}/faucet`, m.faucet],
+            ] as const
+          ).map(([href, label]) => (
+            <li key={href}>
+              <a href={href} className="transition-colors hover:text-fg">
+                {label}
+              </a>
+            </li>
+          ))}
+        </ul>
+      </nav>
+      <p className="max-w-[44ch] text-sm text-fg-2 lg:ml-auto">{m.footer}</p>
+    </footer>
   );
 }
 
 export function Shell() {
   const m = useM().shell;
-  const [theme, setTheme] = useTheme();
+  const { pathname } = useLocation();
+  const { connected } = useLive();
+  const navigation = useNavigationType();
+  useLayoutEffect(() => {
+    if (navigation === "PUSH") window.scrollTo(0, 0);
+  }, [pathname, navigation]);
   useEffect(() => {
     document.title = m.docTitle;
   }, [m]);
   return (
     <div className="flex min-h-dvh flex-col">
-      <header className="sticky top-0 z-10 border-b border-line bg-ink/85 backdrop-blur-md">
-        <div className="mx-auto flex max-w-[1240px] items-center gap-4 px-5 py-3">
-          <Link to={to.home()} className="flex shrink-0 items-center" aria-label={m.home}>
-            <Logo height={26} className="max-md:hidden" />
-            <Mark size={26} className="md:hidden" />
-          </Link>
-          <div className="flex flex-1 justify-center">
-            <SearchBox />
-          </div>
-          <div className="flex shrink-0 items-center gap-3">
-            <span className="max-sm:hidden">
-              <LiveDot />
-            </span>
-            <LangSwitch onChange={chooseLang} />
-            <ThemeToggle theme={theme} onChange={setTheme} />
-          </div>
-        </div>
-        <nav aria-label={m.mainNav} className="mx-auto max-w-[1240px] overflow-x-auto px-3">
-          <ul className="flex gap-1">
-            {NAV.map((n) => (
-              <li key={n.href}>
-                <NavLink
-                  to={n.href}
-                  end={"end" in n}
-                  className={({ isActive }) =>
-                    cx(
-                      "block border-b-2 px-3 pt-1 pb-2.5 text-sm whitespace-nowrap transition-colors",
-                      isActive ? "border-fg text-fg" : "border-transparent text-fg-2 hover:text-fg",
-                    )
-                  }
-                >
-                  {m.nav[n.key]}
-                </NavLink>
-              </li>
-            ))}
-          </ul>
-        </nav>
-      </header>
-      {MOCK && (
-        <p role="note" className="border-b border-warn/30 bg-warn/10 px-5 py-2 text-center text-sm">
-          {m.mock}
+      <a href="#main" className="skip-link">
+        {m.skip}
+      </a>
+      <Header />
+      {!connected && pathname !== to.home() && (
+        <p role="status" className="bg-warn/10 px-4 py-1 text-center">
+          <LiveStatus />
         </p>
       )}
-      <main className="mx-auto w-full max-w-[1240px] min-w-0 flex-1 px-5 py-7">
+      {MOCK && (
+        <p role="note" title={m.mock} className="border-b border-warn/20 bg-warn/10 px-4 py-1 text-center text-sm text-warn">
+          {m.demo}
+        </p>
+      )}
+      <main id="main" className="w-full min-w-0 flex-1">
         <Outlet />
       </main>
-      <footer className="border-t border-line px-5 py-5 text-center text-sm text-fg-3">
-        {m.footer}
-      </footer>
-    </div>
-  );
-}
-
-/** 页面标题。 */
-export function PageTitle({ title, sub, aside }: { title: React.ReactNode; sub?: React.ReactNode; aside?: React.ReactNode }) {
-  return (
-    <div className="mb-5 flex flex-wrap items-end justify-between gap-x-6 gap-y-3">
-      <div className="min-w-0">
-        <h1 className="text-[1.6rem] leading-tight font-semibold tracking-tight">{title}</h1>
-        {sub && <p className="mt-1 text-fg-2">{sub}</p>}
-      </div>
-      {aside}
+      <Footer />
     </div>
   );
 }

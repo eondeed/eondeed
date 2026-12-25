@@ -1,5 +1,4 @@
 import {
-  apiErrorText,
   formatAmount,
   formatBytes,
   formatInt,
@@ -14,8 +13,6 @@ import {
 import {
   AddressTag,
   DataTable,
-  EmptyState,
-  ErrorState,
   HashText,
   LoadMore,
   SizeBar,
@@ -29,10 +26,21 @@ import { ArrowRight } from "lucide-react";
 import { Link } from "react-router";
 import { useNow } from "./api";
 import { currentMessages, useM } from "./i18n";
+import { Empty, Failed } from "./layout";
 import { to } from "./routes";
 
 // 一笔带双签的 REGISTER 约 12.9 KB，是链上最大的交易。交易列表里的字节条以它为满格。
 const TX_BAR_MAX = 13_200;
+
+// 小屏给时间和签名信息留出位置，完整 ID 可在详情页查看。
+function ListId({ value, href }: { value: string; href: string }) {
+  return (
+    <>
+      <HashText value={value} href={href} copy={false} className="max-sm:hidden" />
+      <HashText value={value} href={href} copy={false} head={4} tail={3} className="sm:hidden" />
+    </>
+  );
+}
 
 // 列在每次渲染时重建，所以直接取当前语言的文字。
 export function blockColumns(now: number): Column<BlockRow>[] {
@@ -61,27 +69,22 @@ export function blockColumns(now: number): Column<BlockRow>[] {
       align: "right",
       cell: (b) => <span className="num whitespace-nowrap">{formatBytes(b.block_bytes)}</span>,
     },
-    {
-      key: "commit",
-      header: m.commit,
-      hideBelow: "sm",
-      cell: (b) =>
-        b.total_power > 0 ? (
-          <span className="whitespace-nowrap text-fg-2">
-            {m.signedBy(b.signers, b.total_power)}
-            {b.round > 0 && <span className="ml-1.5 text-warn">{m.round(b.round)}</span>}
-          </span>
-        ) : (
-          <span className="text-fg-3">{m.noCommit}</span>
-        ),
-    },
   ];
 }
 
 export function txColumns(now: number, opts: { self?: string } = {}): Column<TxRow>[] {
   const { common, list: m } = currentMessages();
   return [
-    { key: "id", header: m.tx, cell: (t) => <HashText value={t.txid} href={to.tx(t.txid)} copy={false} /> },
+    {
+      key: "id",
+      header: m.tx,
+      cell: (t) => (
+        <>
+          <ListId value={t.txid} href={to.tx(t.txid)} />
+          <span className="block text-sm text-fg-2 sm:hidden">{timeAgo(t.time_ms, now)}</span>
+        </>
+      ),
+    },
     { key: "type", header: m.type, cell: (t) => <TxTypeTag type={t.type} /> },
     {
       key: "parties",
@@ -130,6 +133,7 @@ export function txColumns(now: number, opts: { self?: string } = {}): Column<TxR
       key: "time",
       header: common.time,
       align: "right",
+      hideBelow: "sm",
       cell: (t) => (
         <span className="whitespace-nowrap text-fg-2">
           {timeAgo(t.time_ms, now)}
@@ -145,15 +149,25 @@ export function txColumns(now: number, opts: { self?: string } = {}): Column<TxR
 export function assetColumns(now: number): Column<AssetRow>[] {
   const { common, list: m } = currentMessages();
   return [
-    { key: "id", header: m.asset, cell: (a) => <HashText value={a.id} href={to.asset(a.id)} copy={false} /> },
-    { key: "tier", header: m.tier, cell: (a) => <TierBadge tier={a.tier} /> },
+    { key: "id", header: m.asset, cell: (a) => <ListId value={a.id} href={to.asset(a.id)} /> },
+    {
+      key: "tier",
+      header: m.tier,
+      cell: (a) => (
+        <>
+          <TierBadge tier={a.tier} />
+          <span className="block text-sm text-fg-2 sm:hidden">{retentionLabel(a.retention_days)}</span>
+        </>
+      ),
+    },
     {
       key: "days",
       header: common.retention,
+      hideBelow: "sm",
       cell: (a) => (
         <span className="whitespace-nowrap">
           {retentionLabel(a.retention_days)}
-          {a.retention_days % 365 === 0 && <span className="num ml-1.5 text-fg-3">{common.days(a.retention_days)}</span>}
+          {a.retention_days % 365 === 0 && <span className="num ml-1.5 text-fg-3 max-sm:hidden">{common.days(a.retention_days)}</span>}
         </span>
       ),
     },
@@ -175,6 +189,7 @@ export function assetColumns(now: number): Column<AssetRow>[] {
       key: "time",
       header: m.updated,
       align: "right",
+      hideBelow: "sm",
       cell: (a) => <span className="whitespace-nowrap text-fg-2">{timeAgo(a.updated_time_ms, now)}</span>,
     },
   ];
@@ -208,8 +223,8 @@ export function PagedTable<T>({
     initialPageParam: undefined as number | undefined,
     getNextPageParam: (last) => last.next_before,
   });
-  if (q.isError) {
-    return <ErrorState title={m.loadError} detail={apiErrorText(q.error)} onRetry={() => void q.refetch()} />;
+  if (q.isError && !q.data) {
+    return <Failed title={m.loadError} error={q.error} onRetry={() => void q.refetch()} />;
   }
   const rows = q.data?.pages.flatMap((p) => p.items);
   return (
@@ -219,9 +234,17 @@ export function PagedTable<T>({
         columns={columns(now)}
         rows={rows}
         rowKey={rowKey}
-        empty={<EmptyState title={emptyTitle} hint={emptyHint} />}
+        empty={<Empty title={emptyTitle} hint={emptyHint} />}
       />
-      <LoadMore hasMore={!!q.hasNextPage} loading={q.isFetchingNextPage} onClick={() => void q.fetchNextPage()} />
+      {q.isError ? (
+        <Failed
+          title={m.loadError}
+          error={q.error}
+          onRetry={() => void (q.isFetchNextPageError ? q.fetchNextPage() : q.refetch())}
+        />
+      ) : (
+        <LoadMore hasMore={!!q.hasNextPage} loading={q.isFetchingNextPage} onClick={() => void q.fetchNextPage()} />
+      )}
     </>
   );
 }

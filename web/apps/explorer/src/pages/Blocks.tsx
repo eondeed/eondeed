@@ -1,8 +1,7 @@
-import { Panel } from "@eondeed/ui";
 import { useApi } from "../api";
 import { useM } from "../i18n";
+import { PageTitle, Section } from "../layout";
 import { blockColumns, PagedTable } from "../lists";
-import { PageTitle } from "../shell";
 
 export function BlocksPage() {
   const m = useM().blocks;
@@ -10,7 +9,7 @@ export function BlocksPage() {
   return (
     <>
       <PageTitle title={m.title} sub={m.sub} />
-      <Panel flush>
+      <Section>
         <PagedTable
           queryKey={["blocks", "list"]}
           fetchPage={(before) => api.blocks({ before, limit: 30 })}
@@ -20,7 +19,7 @@ export function BlocksPage() {
           emptyTitle={m.empty}
           emptyHint={m.emptyHint}
         />
-      </Panel>
+      </Section>
     </>
   );
 }

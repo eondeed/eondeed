@@ -158,33 +158,6 @@ export function ErrorState({ title, detail, onRetry }: { title: string; detail?:
   );
 }
 
-export function Panel({
-  title,
-  aside,
-  children,
-  className,
-  flush = false,
-}: {
-  title?: ReactNode;
-  aside?: ReactNode;
-  children: ReactNode;
-  className?: string;
-  /** 内容贴边（放表格时用）。 */
-  flush?: boolean;
-}) {
-  return (
-    <section className={cx("min-w-0 rounded-panel border border-line bg-surface shadow-panel", className)}>
-      {(title || aside) && (
-        <header className="flex min-h-13 items-center justify-between gap-4 border-b border-line px-5 py-3">
-          <h2 className="font-medium">{title}</h2>
-          {aside && <div className="flex items-center gap-2 text-sm text-fg-2">{aside}</div>}
-        </header>
-      )}
-      <div className={flush ? undefined : "p-5"}>{children}</div>
-    </section>
-  );
-}
-
 /** 详情页的字段列表：左边是名称，右边是值。 */
 export function Fields({ children, className }: { children: ReactNode; className?: string }) {
   return <dl className={cx("divide-y divide-line", className)}>{children}</dl>;
@@ -272,12 +245,12 @@ export function LoadMore({ onClick, loading, hasMore }: { onClick: () => void; l
   const m = useMessages(uiText);
   if (!hasMore) return null;
   return (
-    <div className="border-t border-line p-3 text-center">
+    <div className="border-t border-line-strong pt-6">
       <button
         type="button"
         onClick={onClick}
         disabled={loading}
-        className="rounded-control border border-line px-4 py-1.5 text-sm text-fg-2 transition-colors hover:border-line-strong hover:text-fg disabled:opacity-50"
+        className="min-h-11 rounded-control border border-line-strong px-5 font-semibold transition-colors hover:bg-line disabled:opacity-50"
       >
         {loading ? m.loading : m.loadMore}
       </button>
