@@ -8,7 +8,7 @@ const ROOTS = ["apps/explorer/src", "apps/wallet/src", "packages/sdk/src", "pack
 // 词典、演示数据和测试里可以有中文。
 const SKIP = /(\/i18n\/|\/text\.ts$|\/mock\.ts$|\.test\.tsx?$)/;
 // 两种语言下都照原样显示的名字。
-const NAMES = ["中文", "Language / 语言", "EonDeed 恒契链", "MSE25263050046 陶莉"];
+const NAMES = ["中文", "Language / 语言", "EonDeed 恒契链"];
 
 function stripComments(code: string): string {
   return code.replace(/\/\*[\s\S]*?\*\//g, (c) => c.replace(/[^\n]/g, "")).replace(/(^|\s)\/\/.*$/gm, "$1");

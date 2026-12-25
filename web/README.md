@@ -20,7 +20,7 @@ apps/wallet       钱包界面（Vite + React）和 src-tauri/ 里的 Tauri 外�
 
 logo 用 `@eondeed/ui` 的 `Mark`（只有图形）和 `Logo`（横版，中文界面带“恒契链”），不要另外画。保持等比，四周至少留图形高度的四分之一，不加阴影和描边，小尺寸只用 `Mark`。
 
-钱包在欢迎、解锁和建户页左下角显示课程设计署名，登录后隐藏。组件为 `@eondeed/ui` 的 `CourseIdentity`，课程名与署名在 `packages/ui/src/i18n/course.ts`。校徽取自[复旦大学标识系统](https://www.fudan.edu.cn/bsxt/)，原图随前端打包在 `packages/ui/brand/fudan-emblems.png`，页面只显示左侧蓝色校徽。
+区块浏览器在顶栏显示课程设计署名，钱包在欢迎、解锁和建户页左下角，登录后隐藏。组件为 `@eondeed/ui` 的 `CourseIdentity`，课程名与署名在 `packages/ui/src/i18n/course.ts`。校徽取自[复旦大学标识系统](https://www.fudan.edu.cn/bsxt/)，原图随前端打包在 `packages/ui/brand/fudan-emblems.png`，页面只显示左侧蓝色校徽。
 
 钱包欢迎页和解锁页右侧的仓单动画在 `apps/wallet/src/stack.tsx`，样式在 `src/index.css` 的 `.receipt-*`。新仓单落到一叠上，签字用墨蓝灰，朱印的左右两半合拢后压下，再整叠下沉一层。系统设了减少动态效果时不动。
 
