@@ -32,6 +32,16 @@ import { to } from "./routes";
 // 一笔带双签的 REGISTER 约 12.9 KB，是链上最大的交易。交易列表里的字节条以它为满格。
 const TX_BAR_MAX = 13_200;
 
+// 小屏给时间和签名信息留出位置，完整 ID 可在详情页查看。
+function ListId({ value, href }: { value: string; href: string }) {
+  return (
+    <>
+      <HashText value={value} href={href} copy={false} className="max-sm:hidden" />
+      <HashText value={value} href={href} copy={false} head={4} tail={3} className="sm:hidden" />
+    </>
+  );
+}
+
 // 列在每次渲染时重建，所以直接取当前语言的文字。
 export function blockColumns(now: number): Column<BlockRow>[] {
   const { common, list: m } = currentMessages();
@@ -65,7 +75,16 @@ export function blockColumns(now: number): Column<BlockRow>[] {
 export function txColumns(now: number, opts: { self?: string } = {}): Column<TxRow>[] {
   const { common, list: m } = currentMessages();
   return [
-    { key: "id", header: m.tx, cell: (t) => <HashText value={t.txid} href={to.tx(t.txid)} copy={false} /> },
+    {
+      key: "id",
+      header: m.tx,
+      cell: (t) => (
+        <>
+          <ListId value={t.txid} href={to.tx(t.txid)} />
+          <span className="block text-sm text-fg-2 sm:hidden">{timeAgo(t.time_ms, now)}</span>
+        </>
+      ),
+    },
     { key: "type", header: m.type, cell: (t) => <TxTypeTag type={t.type} /> },
     {
       key: "parties",
@@ -114,6 +133,7 @@ export function txColumns(now: number, opts: { self?: string } = {}): Column<TxR
       key: "time",
       header: common.time,
       align: "right",
+      hideBelow: "sm",
       cell: (t) => (
         <span className="whitespace-nowrap text-fg-2">
           {timeAgo(t.time_ms, now)}
@@ -129,11 +149,21 @@ export function txColumns(now: number, opts: { self?: string } = {}): Column<TxR
 export function assetColumns(now: number): Column<AssetRow>[] {
   const { common, list: m } = currentMessages();
   return [
-    { key: "id", header: m.asset, cell: (a) => <HashText value={a.id} href={to.asset(a.id)} copy={false} /> },
-    { key: "tier", header: m.tier, cell: (a) => <TierBadge tier={a.tier} /> },
+    { key: "id", header: m.asset, cell: (a) => <ListId value={a.id} href={to.asset(a.id)} /> },
+    {
+      key: "tier",
+      header: m.tier,
+      cell: (a) => (
+        <>
+          <TierBadge tier={a.tier} />
+          <span className="block text-sm text-fg-2 sm:hidden">{retentionLabel(a.retention_days)}</span>
+        </>
+      ),
+    },
     {
       key: "days",
       header: common.retention,
+      hideBelow: "sm",
       cell: (a) => (
         <span className="whitespace-nowrap">
           {retentionLabel(a.retention_days)}
@@ -193,7 +223,7 @@ export function PagedTable<T>({
     initialPageParam: undefined as number | undefined,
     getNextPageParam: (last) => last.next_before,
   });
-  if (q.isError) {
+  if (q.isError && !q.data) {
     return <Failed title={m.loadError} error={q.error} onRetry={() => void q.refetch()} />;
   }
   const rows = q.data?.pages.flatMap((p) => p.items);
@@ -206,7 +236,15 @@ export function PagedTable<T>({
         rowKey={rowKey}
         empty={<Empty title={emptyTitle} hint={emptyHint} />}
       />
-      <LoadMore hasMore={!!q.hasNextPage} loading={q.isFetchingNextPage} onClick={() => void q.fetchNextPage()} />
+      {q.isError ? (
+        <Failed
+          title={m.loadError}
+          error={q.error}
+          onRetry={() => void (q.isFetchNextPageError ? q.fetchNextPage() : q.refetch())}
+        />
+      ) : (
+        <LoadMore hasMore={!!q.hasNextPage} loading={q.isFetchingNextPage} onClick={() => void q.fetchNextPage()} />
+      )}
     </>
   );
 }

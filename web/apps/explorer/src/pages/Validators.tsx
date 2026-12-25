@@ -1,5 +1,5 @@
 import { formatBytes, formatInt, type ValidatorRow } from "@eondeed/sdk";
-import { AddressTag, DataTable, Meter, type Column } from "@eondeed/ui";
+import { AddressTag, DataTable, HashText, Meter, type Column } from "@eondeed/ui";
 import { useQuery } from "@tanstack/react-query";
 import { useApi } from "../api";
 import { useM } from "../i18n";
@@ -14,13 +14,22 @@ export function ValidatorsPage() {
   const need = data ? Math.floor((data.total_power * 2) / 3) + 1 : 0;
 
   const columns: Column<ValidatorRow>[] = [
-    { key: "who", header: m.who, cell: (v) => <AddressTag address={v.operator} href={to.address(v.operator)} /> },
+    {
+      key: "who",
+      header: m.who,
+      cell: (v) => (
+        <>
+          <AddressTag address={v.operator} href={to.address(v.operator)} className="max-sm:hidden" />
+          <HashText value={v.operator} href={to.address(v.operator)} copy={false} head={3} tail={3} className="sm:hidden" />
+        </>
+      ),
+    },
     {
       key: "power",
       header: m.power,
       className: "sm:w-52",
       cell: (v) => (
-        <span className="grid grid-cols-[auto_1fr] items-center gap-3">
+        <span className="grid items-center sm:grid-cols-[auto_1fr] sm:gap-3">
           <span className="num">
             {v.power}
             <span className="ml-1.5 text-fg-3">
@@ -41,7 +50,12 @@ export function ValidatorsPage() {
     },
     {
       key: "signed",
-      header: m.signed,
+      header: (
+        <>
+          <span className="max-sm:hidden">{m.signed}</span>
+          <span className="sm:hidden">{m.signedShort}</span>
+        </>
+      ),
       align: "right",
       cell: (v) =>
         data && data.blocks > 0 ? (

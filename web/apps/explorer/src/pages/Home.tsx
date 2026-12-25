@@ -1,6 +1,7 @@
 import { formatBytes, formatDuration, formatInt, nodeErrorText, retentionLabel, sigAlg, timeAgo, type BlockRow, type Summary } from "@eondeed/sdk";
 import { BlockRibbon, cx, DataTable, SizeLegend, Skeleton, TierBadge } from "@eondeed/ui";
 import { useQuery } from "@tanstack/react-query";
+import { ArrowUpRight } from "lucide-react";
 import type { CSSProperties } from "react";
 import { Link } from "react-router";
 import { useApi, useNow } from "../api";
@@ -9,7 +10,8 @@ import { BytesBar, Empty, Failed, Section, Stat } from "../layout";
 import { txColumns } from "../lists";
 import { NextBlock } from "../next-block";
 import { to } from "../routes";
-import { LiveStatus, SearchBox } from "../shell";
+import { LiveStatus } from "../shell";
+import { SearchBox } from "../search";
 
 const ML = "ML-DSA-44";
 const SLH = "SLH-DSA-SHA2-128s";
@@ -17,7 +19,7 @@ const SLH = "SLH-DSA-SHA2-128s";
 const CHAIN = 6;
 
 export function HomePage() {
-  const { shell, home: m, txs: mt } = useM();
+  const { shell, home: m, txs: mt, list, nodes: nodeText, validators: validatorText } = useM();
   const api = useApi();
   const now = useNow();
   const summary = useQuery({ queryKey: ["summary"], queryFn: () => api.summary() });
@@ -27,48 +29,63 @@ export function HomePage() {
   // 共识状态变得比出块快，单独每秒取一次。
   const nodes = useQuery({ queryKey: ["nodes"], queryFn: () => api.nodes(), refetchInterval: 1000, staleTime: 0 });
 
+  const search = (
+    <div className="hero-search">
+      <h1 className="heading">{shell.explorer}</h1>
+      <SearchBox large />
+    </div>
+  );
+
   if (summary.isError) {
     return (
       <Section>
-        <Failed page title={m.backendDown} error={summary.error} onRetry={() => void summary.refetch()} />
+        {search}
+        <Failed title={m.backendDown} error={summary.error} onRetry={() => void summary.refetch()} />
       </Section>
     );
   }
   const s = summary.data;
   const consensus = nodes.data?.items.find((n) => n.consensus)?.consensus;
-  const blocks = series.data?.items;
+  const blocks = series.isError ? undefined : series.data?.items;
   // 没有交易时柱子都是一条线，不留一大片空白，也不放用不上的图例。
   const quiet = blocks?.every((b) => b.tx_count === 0);
 
   return (
     <>
-      <h1 className="sr-only">{shell.docTitle}</h1>
       <div className="hero">
-        <div className="my-auto grid gap-(--hero-gap)">
-          <div className="hero-top">
-            <Head s={s} />
-            {s && consensus && validators.data && blocks ? (
-              <NextBlock state={consensus} summary={s} validators={validators.data.items} blocks={blocks} />
-            ) : !s || nodes.isPending || validators.isPending || series.isPending ? (
-              <Skeleton className="min-h-48 w-full" />
-            ) : (
-              <p className="self-end text-fg-2">{m.noConsensus}</p>
-            )}
-          </div>
-          <SearchBox large />
-          <Numbers s={s} />
+        {search}
+        <div className="hero-top">
+          <Head s={s} blocks={blocks} />
+          {nodes.isError ? (
+            <Failed title={nodeText.loadError} error={nodes.error} onRetry={() => void nodes.refetch()} />
+          ) : validators.isError ? (
+            <Failed title={validatorText.loadError} error={validators.error} onRetry={() => void validators.refetch()} />
+          ) : s && consensus && validators.data ? (
+            <NextBlock state={consensus} summary={s} validators={validators.data.items} blocks={blocks ?? []} />
+          ) : !s || nodes.isPending || validators.isPending ? (
+            <Skeleton className="min-h-44 w-full" />
+          ) : (
+            <p className="self-center text-fg-2">{m.noConsensus}</p>
+          )}
         </div>
-        <LatestBlocks blocks={blocks} />
+        <Numbers s={s} />
+        {series.isError ? (
+          <Failed title={list.loadError} error={series.error} onRetry={() => void series.refetch()} />
+        ) : (
+          <LatestBlocks blocks={blocks} />
+        )}
       </div>
 
-      <Section tone="band" title={m.ribbon} aside={!quiet && <SizeLegend />}>
-        <p className="-mt-4 mb-6 text-fg-2">{quiet ? m.ribbonEmpty(blocks?.length ?? 0) : m.ribbonNote}</p>
-        {blocks ? (
-          <BlockRibbon blocks={blocks} hrefOf={to.block} height={quiet ? 12 : 150} className="ribbon" />
-        ) : (
-          <Skeleton className="h-[150px] w-full" />
-        )}
-      </Section>
+      {!series.isError && (
+        <Section tone="band" title={m.ribbon} aside={!quiet && <SizeLegend />}>
+          <p className="-mt-4 mb-6 text-fg-2">{quiet ? m.ribbonEmpty(blocks?.length ?? 0) : m.ribbonNote}</p>
+          {blocks ? (
+            <BlockRibbon blocks={blocks} hrefOf={to.block} height={quiet ? 12 : 150} className="ribbon" />
+          ) : (
+            <Skeleton className="h-[150px] w-full" />
+          )}
+        </Section>
+      )}
 
       {s ? (
         <SigPolicy s={s} />
@@ -78,32 +95,51 @@ export function HomePage() {
         </Section>
       )}
 
-      <Section tone="band" title={m.latestTxs} aside={<Link to={to.txs()} className="link">{m.allTxs}</Link>}>
-        <DataTable
-          caption={m.latestTxs}
-          columns={txColumns(now)}
-          rows={txs.data?.items}
-          rowKey={(t) => t.txid}
-          empty={<Empty title={mt.empty} hint={mt.emptyHint} />}
-        />
+      <Section
+        tone="band"
+        title={m.latestTxs}
+        aside={
+          <Link to={to.txs()} className="link inline-flex items-center gap-2">
+            {m.allTxs} <ArrowUpRight aria-hidden size={17} />
+          </Link>
+        }
+      >
+        {txs.isError ? (
+          <Failed title={list.loadError} error={txs.error} onRetry={() => void txs.refetch()} />
+        ) : (
+          <DataTable
+            caption={m.latestTxs}
+            columns={txColumns(now)}
+            rows={txs.data?.items}
+            rowKey={(t) => t.txid}
+            empty={<Empty title={mt.empty} hint={mt.emptyHint} />}
+          />
+        )}
       </Section>
     </>
   );
 }
 
 /** 首屏左上：当前高度。 */
-function Head({ s }: { s?: Summary }) {
+function Head({ s, blocks }: { s?: Summary; blocks?: BlockRow[] }) {
   const m = useM().home;
   const height = s ? formatInt(s.height) : "—";
   return (
-    <div>
-      <p className="flex flex-wrap items-center gap-x-5 gap-y-1 text-fg-2">
+    <div className="head-block">
+      <p className="flex flex-wrap items-center gap-x-4 gap-y-1 text-fg-2">
         <span>{m.head(s ? s.chain_id : <Skeleton className="inline-block h-4 w-24 align-middle" />)}</span>
         <LiveStatus />
       </p>
-      <p className="num heading hero-height" style={{ "--digits": Math.max(height.length, 5) } as CSSProperties}>
-        {height}
-      </p>
+      <div className="head-history">
+        <p className="num heading hero-height" style={{ "--digits": Math.max(height.length, 3) } as CSSProperties}>
+          {s && s.height > 0 ? <Link to={to.block(s.height)} title={m.latestBlocks}>{height}</Link> : height}
+        </p>
+        {blocks && blocks.length > 0 && (
+          <div className="head-chart" role="group" aria-label={m.ribbon} title={m.ribbonNote}>
+            <BlockRibbon blocks={blocks.slice(-16)} hrefOf={to.block} height={68} />
+          </div>
+        )}
+      </div>
       {s ? (
         <p className="text-fg-2">{m.pace(s.avg_interval_ms > 0 ? formatDuration(s.avg_interval_ms) : "—", s.validators)}</p>
       ) : (
@@ -136,9 +172,9 @@ function LatestBlocks({ blocks }: { blocks?: BlockRow[] }) {
   return (
     <section aria-label={m.latestBlocks}>
       <div className="mb-4 flex items-baseline justify-between gap-6">
-        <h2 className="heading text-lg">{m.latestBlocks}</h2>
-        <Link to={to.blocks()} className="link text-fg-2">
-          {m.allBlocks}
+        <h2 className="heading t-2">{m.latestBlocks}</h2>
+        <Link to={to.blocks()} className="link inline-flex items-center gap-2 text-fg-2">
+          {m.allBlocks}<ArrowUpRight aria-hidden size={17} />
         </Link>
       </div>
       {rows?.length === 0 ? (

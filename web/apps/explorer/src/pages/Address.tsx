@@ -36,7 +36,7 @@ export function AddressPage() {
   return (
     <>
       <Section>
-        <div className="flex flex-wrap items-end gap-x-6 gap-y-5">
+        <div className="flex flex-wrap items-start gap-x-5 gap-y-5 max-sm:[&>svg]:size-11">
           <Identicon value={addr} size={72} />
           <div className="min-w-0 flex-1">
             <h1 className="heading t-1 flex flex-wrap items-center gap-x-4 gap-y-1">
@@ -99,7 +99,7 @@ export function AddressPage() {
       </Section>
 
       <Section tone="band">
-        <div className="mb-5">
+        <div className="mb-5 -m-1 overflow-x-auto p-1">
           <Segmented
             label={m.list}
             options={TABS.map((value) => ({ value, label: m.tabs[value] }))}

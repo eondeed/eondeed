@@ -20,6 +20,8 @@ apps/wallet       钱包界面（Vite + React）和 src-tauri/ 里的 Tauri 外�
 
 logo 用 `@eondeed/ui` 的 `Mark`（只有图形）和 `Logo`（横版，中文界面带“恒契链”），不要另外画。保持等比，四周至少留图形高度的四分之一，不加阴影和描边，小尺寸只用 `Mark`。
 
+区块浏览器在顶栏显示课程设计署名。组件为 `@eondeed/ui` 的 `CourseIdentity`，课程名与署名在 `packages/ui/src/i18n/course.ts`。校徽取自[复旦大学标识系统](https://www.fudan.edu.cn/bsxt/)，原图随前端打包在 `packages/ui/brand/fudan-emblems.png`，页面只显示左侧蓝色校徽。
+
 钱包欢迎页右侧是一段动画（`apps/wallet/src/stack.tsx`，样式在 `src/index.css` 的 `.receipt-*`）：新仓单落到一叠上，签字用墨蓝灰，朱印的左右两半合拢后压下，再整叠下沉一层。系统设了减少动态效果时不动。
 
 钱包图标改 `apps/wallet/src-tauri/icons/source.svg`，再用 `pnpm --filter @eondeed/wallet exec tauri icon src-tauri/icons/source.svg` 重新生成。它会多生成手机和 Windows 商店用的尺寸，仓库里只留 `tauri.conf.json` 列出的几个。
@@ -70,7 +72,7 @@ pnpm --filter @eondeed/explorer build
 go run ./cmd/rwascan --rpc http://127.0.0.1:8545 --static web/apps/explorer/dist
 ```
 
-然后打开 <http://127.0.0.1:8088>。
+然后打开 <http://127.0.0.1:8088>。按 `/` 定位到搜索框，方向键选择匹配项，回车打开详情，Esc 收起结果。
 
 版面和官网 www.eondeed.com 一致：内容铺满屏幕宽度，段落之间换底色，用细线分隔，不套卡片。结构在 `apps/explorer/src/layout.tsx`，样式在 `src/index.css`。
 

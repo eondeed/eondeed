@@ -67,7 +67,7 @@ export function Stat({ label, value, note }: { label: ReactNode; value?: ReactNo
     <div>
       <dt className="text-fg-2">{label}</dt>
       <dd className="mt-0.5">
-        {value ? <span className="num heading t-3 whitespace-nowrap">{value}</span> : <Skeleton className="h-8 w-28" />}
+        {value != null ? <span className="num heading t-3">{value}</span> : <Skeleton className="h-8 w-28" />}
         {note && <span className="num mt-0.5 block text-sm text-fg-2">{note}</span>}
       </dd>
     </div>
@@ -150,4 +150,3 @@ export function BytesBar({ parts, label }: { parts: BytesPart[]; label: string }
     </>
   );
 }
-

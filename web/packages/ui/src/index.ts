@@ -1,6 +1,7 @@
 export * from "./core";
 export * from "./i18n";
 export * from "./brand";
+export * from "./course";
 export * from "./identity";
 export * from "./signature";
 export * from "./table";
