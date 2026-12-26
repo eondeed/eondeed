@@ -6,7 +6,13 @@
 
 [English](README.md) · [接入文档](https://docs.eondeed.com/zh/) · [官网](https://www.eondeed.com) · [区块浏览器](https://explorer.eondeed.com) · [TypeScript SDK](https://github.com/eondeed/sdk)
 
-恒契链记录仓单的签发、转让和核销。每笔交易都使用 ML-DSA-44 签名，存证期达到 3,650 天的仓单还需要 SLH-DSA-SHA2-128s 签名。
+恒契链以电子仓单为首个场景，目标是支持多种现实世界资产（RWA）的独立公链。测试链支持账户登记、付款、签发、转让和核销。每笔交易使用 ML-DSA-44，账户登记和双签等级仓单另需 SLH-DSA-SHA2-128s。仓单双签的默认门槛为存证 3,650 天。
+
+## 协议与设计
+
+- 项目概览见[文档索引](docs/README.md)、[技术白皮书](docs/whitepaper.md)、[路线图](docs/roadmap.md)与[版本记录](docs/releases.md)。
+- 现行实现见[系统架构](docs/core/architecture.md)、[一致性测试](docs/core/conformance.md)和[独立核验](docs/core/evidence.md)。链上核销后仍需单独核实实物交付。
+- [通用资产模型](docs/drafts/asset-model.md)、[可配置规则](docs/drafts/asset-policies.md)与[主网准备条件](docs/mainnet/readiness.md)供研发和机构评审。提案尚未在测试链激活。
 
 应用接入测试网时，请参考[接入文档](https://docs.eondeed.com/zh/)和 [TypeScript SDK](https://github.com/eondeed/sdk)。可以在官网[领取测试币](https://www.eondeed.com/faucet)，然后在[区块浏览器](https://explorer.eondeed.com)查询交易。测试币没有实际价值。
 
@@ -15,6 +21,7 @@
 | 仓库 | 内容 |
 |---|---|
 | 这里 | 节点 `rwad`、命令行钱包 `rwa`、压测 `rwabench`、浏览器后端 `rwascan`、发测试币的 `rwafaucet`、本地测试脚本 |
+| [docs](https://github.com/eondeed/docs) | 中英文接入、接口参考与运维指南 |
 | [explorer](https://github.com/eondeed/explorer) | 区块浏览器 [explorer.eondeed.com](https://explorer.eondeed.com) |
 | [wallet](https://github.com/eondeed/wallet) | 桌面钱包，它的后台直接使用这里的代码 |
 | [web-kit](https://github.com/eondeed/web-kit) | 区块浏览器和钱包共用的组件和文字 |

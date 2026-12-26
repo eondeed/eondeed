@@ -6,7 +6,13 @@
 
 [简体中文](README.zh-CN.md) · [Integration guide](https://docs.eondeed.com/en/) · [Website](https://www.eondeed.com) · [Explorer](https://explorer.eondeed.com) · [TypeScript SDK](https://github.com/eondeed/sdk)
 
-EonDeed records the issuance, transfer and redemption of warehouse receipts. Every transaction carries an ML-DSA-44 signature. Receipts with a retention period of 3,650 days or more also carry an SLH-DSA-SHA2-128s signature.
+EonDeed is developing a general-purpose L1 for real-world assets, starting with warehouse receipts. Its testnet supports registration, payment, issuance, transfer and redemption. All transactions use ML-DSA-44. Account registration and dual-signature receipts also require SLH-DSA-SHA2-128s. The default threshold for a dual-signature receipt is 3,650 days.
+
+## Protocol and design
+
+- Start with the [documentation index](docs/README.md), [technical white paper](docs/whitepaper.md), [roadmap](docs/roadmap.md) and [version notes](docs/releases.md). These documents are in Chinese.
+- For the current implementation, see [architecture](docs/core/architecture.md), [conformance tests](docs/core/conformance.md) and [independent verification](docs/core/evidence.md). On-chain redemption alone does not establish physical delivery.
+- Review the proposed [asset model](docs/drafts/asset-model.md), [configurable rules](docs/drafts/asset-policies.md) and [mainnet readiness criteria](docs/mainnet/readiness.md). These proposals are not active on the testnet.
 
 To connect an application to the testnet, follow the [integration guide](https://docs.eondeed.com/en/) and use the [TypeScript SDK](https://github.com/eondeed/sdk). You can [claim test coins](https://www.eondeed.com/faucet) and [look up the resulting transaction](https://explorer.eondeed.com). Test coins have no monetary value.
 
@@ -15,6 +21,7 @@ To connect an application to the testnet, follow the [integration guide](https:/
 | Repository | Purpose |
 | --- | --- |
 | This repository | Node (`rwad`), command-line wallet (`rwa`), benchmarks (`rwabench`), explorer backend (`rwascan`), faucet (`rwafaucet`) and local test scripts |
+| [docs](https://github.com/eondeed/docs) | Bilingual testnet guides, API reference and operational procedures |
 | [explorer](https://github.com/eondeed/explorer) | Frontend for the [block explorer](https://explorer.eondeed.com) |
 | [wallet](https://github.com/eondeed/wallet) | Desktop wallet whose backend uses the chain implementation in this repository |
 | [web-kit](https://github.com/eondeed/web-kit) | Shared components and translations for the explorer and wallet |
